@@ -13,6 +13,8 @@
     "CommonHooksMixin",
     "CompoundContainerAccessor",
     "DamageCommandScopeMixin",
+    "EntityRemovalInteractMixin",
+    "EntityRemovalObserverMixin",
     "ExplosionMixin",
     "FakePlayerAttackScopeMixin",
     "FakePlayerEngineCreditMixin",

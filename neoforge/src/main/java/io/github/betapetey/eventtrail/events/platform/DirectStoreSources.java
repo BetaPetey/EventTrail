@@ -1,0 +1,387 @@
+package io.github.betapetey.eventtrail.events.platform;
+
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
+import net.minecraft.world.Container;
+import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.items.IItemHandler;
+import net.neoforged.neoforge.items.ItemStackHandler;
+import net.neoforged.neoforge.items.wrapper.InvWrapper;
+import net.neoforged.neoforge.items.wrapper.SidedInvWrapper;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * GF-DIRECTSTORE (ML-4): the item stores of a clicked block entity, read at the click's start and again at its end.
+ *
+ * <p>Sources, from the block entity's own class chain below the stop class ({@code BlockEntity} in production),
+ * final or not; static fields are never read:</p>
+ * <ul>
+ *     <li>plain item fields: an {@link ItemStack}, an {@code ItemStack[]}, a {@link List} whose declared element type
+ *     is {@link ItemStack} (a {@code NonNullList<ItemStack>}). These are proven stores of the block entity.</li>
+ *     <li>owned leaf handlers: an {@link ItemStackHandler} or {@link SimpleContainer} subclass that declares none of the
+ *     read methods below the base, whose own fields hold only plain values or the block entity itself, at least one of
+ *     them the block entity (an anonymous {@code new ItemStackHandler(n) {...}} of the block entity); or a
+ *     {@code SimpleContainer} whose every listener is the block entity. A strict stand-in for GF-OWNEDBACKING's leaf
+ *     proof, which has not landed: an exact plain class, or one shared with anything else, is not proven.</li>
+ *     <li>unproven views: the block entity itself when it is a {@link Container}, and every other
+ *     {@link IItemHandler} or {@link Container} field. They are read only to see whether they changed.</li>
+ * </ul>
+ *
+ * <p>An {@code Item} field (an item type, not a stack) is never a store and is not read. A candidate field that cannot
+ * be made accessible refuses the whole class (fail closed). Each field is read again at each snapshot, so a reassigned
+ * field is seen. Bounds: {@link #MAX_FIELDS} candidates, {@link #MAX_SLOTS} slots per source.</p>
+ *
+ * <p>Two sources are one store when their stack references are element-wise identical, with the same size above
+ * zero, at both snapshots (a {@code Container} block entity's {@code getItem} reading its own list). Exactly one
+ * changed store is selected, and it must contain a proven source.</p>
+ */
+final class DirectStoreSources {
+    static final int MAX_FIELDS = 32;
+    static final int MAX_SLOTS = 1024;
+
+    enum Shape { SINGLE, ARRAY, LIST, HANDLER, CONTAINER }
+
+    record Candidate(Field field, Shape shape) {
+    }
+
+    /** One class's candidate fields; {@code refused} when one cannot be read or the bound is passed. */
+    record Layout(List<Candidate> candidates, boolean refused) {
+        static final Layout REFUSED = new Layout(List.of(), true);
+    }
+
+    /** One source read once: the live stack references, their copies, and whether it is a proven store. */
+    record Reading(List<ItemStack> refs, List<ItemStack> copies, boolean proven) {
+    }
+
+    /** What the selection found. */
+    enum Outcome {
+        /** No store changed. */
+        NONE,
+        /** Exactly one changed store, proven. */
+        ONE,
+        /** Two or more distinct stores changed. */
+        MANY,
+        /** The one changed store has no proven source. */
+        UNPROVEN
+    }
+
+    record Selection(Outcome outcome, int index) {
+    }
+
+    /** Source sizes or contents could not be read: the action is refused. */
+    static final class Unreadable extends Exception {
+        Unreadable(String message) {
+            super(message, null, false, false);
+        }
+    }
+
+    private static final Map<Class<?>, Layout> LAYOUTS = new ConcurrentHashMap<>();
+    private static final int MAX_CACHED = 4096;
+
+    private static final Set<String> HANDLER_READS = Set.of("getStackInSlot", "getSlots", "setStackInSlot");
+    private static final Set<String> CONTAINER_READS = Set.of("getItem", "getContainerSize", "setItem", "getItems");
+
+    private DirectStoreSources() {
+    }
+
+    /** {@link #layout(Class, Class)} cached per class, for the production stop class. */
+    static Layout cachedLayout(Class<?> type, Class<?> stop) {
+        Layout cached = LAYOUTS.get(type);
+        if (cached != null) return cached;
+        Layout layout = layout(type, stop);
+        if (LAYOUTS.size() < MAX_CACHED) LAYOUTS.put(type, layout);
+        return layout;
+    }
+
+    /** The candidate fields of {@code type}'s chain below {@code stop}, nearest class first. */
+    static Layout layout(Class<?> type, Class<?> stop) {
+        if (type == null || stop == null || !stop.isAssignableFrom(type)) return Layout.REFUSED;
+        List<Candidate> candidates = new ArrayList<>();
+        for (Class<?> at = type; at != null && at != stop; at = at.getSuperclass()) {
+            Field[] fields;
+            try {
+                fields = at.getDeclaredFields();
+            } catch (Throwable unreadable) {
+                return Layout.REFUSED;
+            }
+            Arrays.sort(fields, (a, b) -> a.getName().compareTo(b.getName()));
+            for (Field field : fields) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                Shape shape = shape(field);
+                if (shape == null) continue;
+                if (candidates.size() >= MAX_FIELDS) return Layout.REFUSED;
+                try {
+                    if (!field.trySetAccessible()) return Layout.REFUSED;
+                } catch (Throwable denied) {
+                    return Layout.REFUSED;
+                }
+                candidates.add(new Candidate(field, shape));
+            }
+        }
+        return new Layout(List.copyOf(candidates), false);
+    }
+
+    /** The shape of a candidate field by its declared type; null when it is no item store (an {@code Item} field). */
+    static Shape shape(Field field) {
+        Class<?> type = field.getType();
+        if (type == ItemStack.class) return Shape.SINGLE;
+        if (type == ItemStack[].class) return Shape.ARRAY;
+        if (List.class.isAssignableFrom(type)) return stackList(field.getGenericType()) ? Shape.LIST : null;
+        if (IItemHandler.class.isAssignableFrom(type)) return Shape.HANDLER;
+        if (Container.class.isAssignableFrom(type)) return Shape.CONTAINER;
+        return null;
+    }
+
+    private static boolean stackList(Type generic) {
+        if (!(generic instanceof ParameterizedType parameterized)) return false;
+        Type[] arguments = parameterized.getActualTypeArguments();
+        return arguments.length == 1 && arguments[0] == ItemStack.class;
+    }
+
+    /**
+     * Every source of {@code owner} now: its candidate fields in layout order, then the owner itself when it is a
+     * {@link Container} (an unproven view).
+     */
+    static List<Reading> read(Object owner, Layout layout) throws Unreadable {
+        if (owner == null || layout == null || layout.refused()) throw new Unreadable("layout");
+        List<Reading> readings = new ArrayList<>();
+        for (Candidate candidate : layout.candidates()) {
+            Object value;
+            try {
+                value = candidate.field().get(owner);
+            } catch (Throwable denied) {
+                throw new Unreadable("field");
+            }
+            readings.add(readValue(owner, candidate.shape(), value));
+        }
+        if (owner instanceof Container self) {
+            if (lootBehind(self)) throw new Unreadable("loot");
+            readings.add(readContainer(self, false));
+        }
+        return readings;
+    }
+
+    /**
+     * A loot table still to roll behind {@code value}: a {@link RandomizableContainer}, or an {@link InvWrapper} or
+     * {@link SidedInvWrapper} over one. Reading it would roll the loot with no player and change the game, so it is
+     * never read (the plan's loot-table refusal, as DirectPhysicalHandlerResolver's). A wrapper whose container cannot
+     * be reached counts as pending (fail closed). Other forwarding handlers are not looked through (NOTES, KL).
+     */
+    static boolean lootBehind(Object value) {
+        try {
+            Object inner = value;
+            if (value instanceof InvWrapper wrapper) {
+                inner = wrapper.getInv();
+            } else if (value instanceof SidedInvWrapper) {
+                Field field = SidedInvWrapper.class.getDeclaredField("inv");
+                if (!field.trySetAccessible()) return true;
+                inner = field.get(value);
+            }
+            return inner instanceof RandomizableContainer randomizable && randomizable.getLootTable() != null;
+        } catch (Throwable unreadable) {
+            return true;
+        }
+    }
+
+    static Reading readValue(Object owner, Shape shape, Object value) throws Unreadable {
+        if ((shape == Shape.HANDLER || shape == Shape.CONTAINER) && value != null && lootBehind(value)) {
+            throw new Unreadable("loot");
+        }
+        return switch (shape) {
+            case SINGLE -> stacks(List.of(value == null ? ItemStack.EMPTY : (ItemStack) value), true);
+            case ARRAY -> value == null ? stacks(List.of(), true) : stacks(Arrays.asList((ItemStack[]) value), true);
+            case LIST -> value == null ? stacks(List.of(), true) : stacks(listOf((List<?>) value), true);
+            case HANDLER -> value == null ? stacks(List.of(), false)
+                    : readHandler((IItemHandler) value, ownedHandler(owner, value));
+            case CONTAINER -> value == null ? stacks(List.of(), false)
+                    : readContainer((Container) value, ownedContainer(owner, value));
+        };
+    }
+
+    private static List<ItemStack> listOf(List<?> list) throws Unreadable {
+        int size = list.size();
+        if (size < 0 || size > MAX_SLOTS) throw new Unreadable("bound");
+        List<ItemStack> stacks = new ArrayList<>(size);
+        for (Object element : list) {
+            if (!(element instanceof ItemStack stack)) throw new Unreadable("element");
+            stacks.add(stack);
+        }
+        return stacks;
+    }
+
+    private static Reading readHandler(IItemHandler handler, boolean proven) throws Unreadable {
+        int slots = handler.getSlots();
+        if (slots < 0 || slots > MAX_SLOTS) throw new Unreadable("bound");
+        List<ItemStack> refs = new ArrayList<>(slots);
+        for (int slot = 0; slot < slots; slot++) refs.add(handler.getStackInSlot(slot));
+        return stacks(refs, proven);
+    }
+
+    private static Reading readContainer(Container container, boolean proven) throws Unreadable {
+        int slots = container.getContainerSize();
+        if (slots < 0 || slots > MAX_SLOTS) throw new Unreadable("bound");
+        List<ItemStack> refs = new ArrayList<>(slots);
+        for (int slot = 0; slot < slots; slot++) refs.add(container.getItem(slot));
+        return stacks(refs, proven);
+    }
+
+    private static Reading stacks(List<ItemStack> refs, boolean proven) throws Unreadable {
+        if (refs.size() > MAX_SLOTS) throw new Unreadable("bound");
+        List<ItemStack> copies = new ArrayList<>(refs.size());
+        for (ItemStack stack : refs) {
+            if (stack == null || stack.getCount() < 0) throw new Unreadable("stack");
+            copies.add(stack.copy());
+        }
+        return new Reading(List.copyOf(refs), List.copyOf(copies), proven);
+    }
+
+    /** An owned leaf {@link ItemStackHandler}: a proven subclass bound to the owner (see the class comment). */
+    static boolean ownedHandler(Object owner, Object value) {
+        return value instanceof ItemStackHandler && leafOwned(owner, value, ItemStackHandler.class, HANDLER_READS);
+    }
+
+    /** An owned leaf {@link SimpleContainer}: a proven bound subclass, or every listener the owner. */
+    static boolean ownedContainer(Object owner, Object value) {
+        if (!(value instanceof SimpleContainer container)) return false;
+        if (leafOwned(owner, value, SimpleContainer.class, CONTAINER_READS)) return true;
+        if (!readsUnchanged(value.getClass(), SimpleContainer.class, CONTAINER_READS)) return false;
+        if (!plainFields(owner, value, SimpleContainer.class, false)) return false;
+        return listenersAreOwner(owner, container);
+    }
+
+    private static boolean listenersAreOwner(Object owner, SimpleContainer container) {
+        try {
+            Field listeners = SimpleContainer.class.getDeclaredField("listeners");
+            if (!listeners.trySetAccessible()) return false;
+            Object list = listeners.get(container);
+            if (!(list instanceof List<?> entries) || entries.isEmpty()) return false;
+            for (Object entry : entries) if (entry != owner) return false;
+            return true;
+        } catch (Throwable unreadable) {
+            return false;
+        }
+    }
+
+    private static boolean leafOwned(Object owner, Object value, Class<?> base, Set<String> reads) {
+        if (owner == null || value.getClass() == base) return false;
+        return readsUnchanged(value.getClass(), base, reads) && plainFields(owner, value, base, true);
+    }
+
+    /** No class between {@code type} and {@code base} declares one of {@code reads}. */
+    static boolean readsUnchanged(Class<?> type, Class<?> base, Set<String> reads) {
+        try {
+            for (Class<?> at = type; at != null && at != base; at = at.getSuperclass()) {
+                for (Method method : at.getDeclaredMethods()) {
+                    if (!Modifier.isStatic(method.getModifiers()) && reads.contains(method.getName())) return false;
+                }
+            }
+            return true;
+        } catch (Throwable unreadable) {
+            return false;
+        }
+    }
+
+    /**
+     * The fields declared below {@code base} hold only null, primitives, boxed values, strings, enums or the owner;
+     * with {@code needOwner}, at least one holds the owner.
+     */
+    static boolean plainFields(Object owner, Object value, Class<?> base, boolean needOwner) {
+        boolean bound = false;
+        try {
+            for (Class<?> at = value.getClass(); at != null && at != base; at = at.getSuperclass()) {
+                for (Field field : at.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) continue;
+                    if (field.getType().isPrimitive()) continue;
+                    if (!field.trySetAccessible()) return false;
+                    Object held = field.get(value);
+                    if (held == null || plainValue(held)) continue;
+                    if (held == owner) {
+                        bound = true;
+                        continue;
+                    }
+                    return false;
+                }
+            }
+        } catch (Throwable unreadable) {
+            return false;
+        }
+        return bound || !needOwner;
+    }
+
+    private static boolean plainValue(Object held) {
+        return held instanceof String || held instanceof Number || held instanceof Boolean
+                || held instanceof Character || held instanceof Enum<?>;
+    }
+
+    /**
+     * Exactly one changed store (sources merged when they alias at both snapshots), and it must be proven. Readings
+     * are matched by index; a different number of sources at the two snapshots is unreadable.
+     */
+    static Selection select(List<Reading> before, List<Reading> after) throws Unreadable {
+        if (before == null || after == null || before.size() != after.size()) throw new Unreadable("sources");
+        int count = before.size();
+        int[] group = new int[count];
+        for (int i = 0; i < count; i++) group[i] = i;
+        for (int i = 0; i < count; i++) {
+            for (int j = 0; j < i; j++) {
+                if (group[j] != j) continue;
+                if (alias(before.get(i), before.get(j)) && alias(after.get(i), after.get(j))) {
+                    group[i] = j;
+                    break;
+                }
+            }
+        }
+        Map<Integer, Boolean> changed = new HashMap<>();
+        Map<Integer, Integer> provenMember = new HashMap<>();
+        for (int i = 0; i < count; i++) {
+            int root = group[i];
+            if (changed(before.get(i), after.get(i))) changed.put(root, true);
+            if (before.get(i).proven() && after.get(i).proven()) provenMember.putIfAbsent(root, i);
+        }
+        if (changed.isEmpty()) return new Selection(Outcome.NONE, -1);
+        if (changed.size() > 1) return new Selection(Outcome.MANY, -1);
+        int root = changed.keySet().iterator().next();
+        Integer proven = provenMember.get(root);
+        if (proven == null) return new Selection(Outcome.UNPROVEN, -1);
+        return new Selection(Outcome.ONE, proven);
+    }
+
+    /** Element-wise identical stack references, same size above zero. */
+    static boolean alias(Reading left, Reading right) {
+        List<ItemStack> a = left.refs();
+        List<ItemStack> b = right.refs();
+        if (a.isEmpty() || a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) if (a.get(i) != b.get(i)) return false;
+        return true;
+    }
+
+    static boolean changed(Reading before, Reading after) {
+        List<ItemStack> a = before.copies();
+        List<ItemStack> b = after.copies();
+        if (a.size() != b.size()) return true;
+        for (int i = 0; i < a.size(); i++) if (!ItemStack.matches(a.get(i), b.get(i))) return true;
+        return false;
+    }
+
+    /** The exact item totals of one reading's copies. */
+    static Map<InventoryItemIdentity, Long> totals(Reading reading) {
+        Map<InventoryItemIdentity, Long> totals = new HashMap<>();
+        for (ItemStack stack : reading.copies()) {
+            if (!stack.isEmpty()) totals.merge(InventoryItemIdentity.of(stack), (long) stack.getCount(), Math::addExact);
+        }
+        return totals;
+    }
+}

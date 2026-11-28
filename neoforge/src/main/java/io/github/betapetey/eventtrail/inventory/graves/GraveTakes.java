@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.adapters.hooks.HookGuard;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.inventory.access.TrashTargets;
 import io.github.betapetey.eventtrail.inventory.action.TrashMoveWriter;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -105,6 +106,11 @@ public final class GraveTakes {
      */
     public static <G, R> R take(GraveAdapterSpec<G> spec, String site, G grave, GraveIdentity identity, Level level,
             ServerPlayer taker, Operation<R> original, Object... args) {
+        // GF-DIRECTSTORE (Owner Q523): a grave take owns the grave's block; the generic direct-store writer refuses
+        // it, whatever this take then records (claimForAction never throws).
+        if (level != null && identity != null && identity.position() != null) {
+            DirectStoreClaims.claimForAction(level, identity.position());
+        }
         return HookGuard.wrap(spec.key(), site, original,
                 once -> body(LIVE, spec, site, grave, identity, level, taker, once::call), args);
     }

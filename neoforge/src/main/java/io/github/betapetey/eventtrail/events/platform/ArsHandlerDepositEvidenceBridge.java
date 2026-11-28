@@ -60,6 +60,9 @@ public final class ArsHandlerDepositEvidenceBridge {
 
     public static Boundary begin(ServerPlayer player, ServerLevel level, BlockHitResult hit,
             Direction capabilityFace, IItemHandler exactHandler, BooleanSupplier currentAuthority) {
+        // GF-DIRECTSTORE (Owner Q523): this bridge's handler action owns the hit block; the generic direct-store
+        // writer refuses it, whether or not this bridge then records (claimForAction never throws).
+        if (level != null && hit != null) DirectStoreClaims.claimForAction(level, hit.getBlockPos());
         Boundary active = ACTIVE.get();
         if (active != null) { active.invalid = true; return NONE; }
         try {

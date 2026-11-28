@@ -689,6 +689,11 @@ public final class NeoForgeEntityDeathAuditBridge {
                 : EntityIdentity.EntityKind.SYNTHETIC_PLAYER;
     }
 
+    /** The death path's own identity of an entity, for GF-ENTITYREMOVAL's kill rows (one identity rule). */
+    static EntityIdentity entityIdentity(Entity entity) {
+        return identity(entity);
+    }
+
     private static EntityIdentity identity(Entity entity) {
         EntityIdentity.EntityKind kind;
         if (entity instanceof Player player) {

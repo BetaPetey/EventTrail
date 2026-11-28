@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.github.betapetey.eventtrail.events.evidence.EntityDeathAuditSession;
+import io.github.betapetey.eventtrail.events.platform.EntityRemovalKills;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeEntityDeathAuditBridge;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.LivingEntity;
@@ -35,6 +36,9 @@ abstract class LivingEntityDeathMixin {
             DamageSource source,
             Operation<Void> original) {
         LivingEntity self = (LivingEntity) (Object) this;
+        // GF-ENTITYREMOVAL: a die() entered inside a player's attack or interaction frame is the death path's, so a
+        // removal of the same entity in that frame writes no second row (One Killer). Never throws.
+        EntityRemovalKills.dieEntered(self);
         EntityDeathAuditSession active = this.eventtrail$activeDeathAudit;
         if (active != null) {
             // A nested death of the same live object cannot be separated into

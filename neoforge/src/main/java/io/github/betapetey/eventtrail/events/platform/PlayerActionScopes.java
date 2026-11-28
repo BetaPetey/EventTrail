@@ -145,6 +145,10 @@ public final class PlayerActionScopes {
         final List<ItemStack> inventoryBefore;
         final Set<AuditLocation> blockRowsWritten = new HashSet<>();
         final Set<AuditLocation> withdrawalsWritten = new HashSet<>();
+        /** GF-DIRECTSTORE: another writer offered a container, drop or pickup row while the scope was open. */
+        boolean itemRows;
+        /** GF-DIRECTSTORE: the direct-store watch of the clicked block entity, or null. */
+        DirectStoreActions.Watch directStore;
         boolean closed;
 
         Open(PlayerActionScopeFrame frame, ServerPlayer player, String detail, List<ItemStack> inventoryBefore) {
@@ -247,7 +251,9 @@ public final class PlayerActionScopes {
     public static Scope openUseOn(ServerPlayer player, ServerboundUseItemOnPacket packet) {
         try {
             BlockPos clicked = packet.getHitResult().getBlockPos();
-            return open(PlayerActionScopeRules.Kind.USE_ON, player, clicked, packet.getHand(), null);
+            Scope scope = open(PlayerActionScopeRules.Kind.USE_ON, player, clicked, packet.getHand(), null);
+            watchDirectStore(scope, clicked);
+            return scope;
         } catch (Throwable failure) {
             report("open", failure);
             return NOOP;
@@ -270,11 +276,29 @@ public final class PlayerActionScopes {
             boolean destroy = action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK
                     || action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK
                     || action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK;
-            return open(PlayerActionScopeRules.Kind.PLAYER_ACTION, player, destroy ? packet.getPos() : null,
+            Scope scope = open(PlayerActionScopeRules.Kind.PLAYER_ACTION, player, destroy ? packet.getPos() : null,
                     InteractionHand.MAIN_HAND, null);
+            // GF-DIRECTSTORE: a left click's start only (abort and stop destroy never begin a direct store).
+            if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
+                watchDirectStore(scope, packet.getPos());
+            }
+            return scope;
         } catch (Throwable failure) {
             report("open", failure);
             return NOOP;
+        }
+    }
+
+    /**
+     * GF-DIRECTSTORE: a newly opened outermost scope watches the clicked block entity's own stores (a nested or
+     * foreign scope, or no scope, watches nothing).
+     */
+    private static void watchDirectStore(Scope scope, BlockPos clicked) {
+        if (!(scope instanceof Open open) || open.closed || open.directStore != null || clicked == null) return;
+        try {
+            open.directStore = DirectStoreActions.begin(open.player, open.player.serverLevel(), clicked);
+        } catch (Throwable failure) {
+            report("direct store", failure);
         }
     }
 
@@ -608,13 +632,21 @@ public final class PlayerActionScopes {
 
     private static void note(Open open, AuditRecord record) {
         try {
-            if (record == null || record.location() == null) return;
+            if (record == null) return;
+            // GF-DIRECTSTORE: any container, drop or pickup row, with or without a location, refuses the direct store.
+            switch (record.action()) {
+                case CONTAINER_ACCESS, CONTAINER_DEPOSIT, CONTAINER_WITHDRAWAL, ITEM_DROP, ITEM_PICKUP ->
+                        open.itemRows = true;
+                default -> { }
+            }
+            if (record.location() == null) return;
             switch (record.action()) {
                 case BLOCK_BREAK, BLOCK_PLACE, EXPLOSION -> open.blockRowsWritten.add(record.location());
                 case CONTAINER_WITHDRAWAL -> open.withdrawalsWritten.add(record.location());
                 default -> { }
             }
         } catch (Throwable failure) {
+            open.itemRows = true; // GF-DIRECTSTORE: a row that could not be noted refuses the direct store
             report("note", failure);
         }
     }
@@ -787,14 +819,44 @@ public final class PlayerActionScopes {
             report("close", failure);
         }
         OPEN.decrementAndGet();
+        // GF-DIRECTSTORE (fix round 1, MINOR-3): the observer's block rows first; the direct-store watch then refuses
+        // (OTHER_BLOCK_ROWS) when the observer planned a row at its clicked position, or when that is unknown.
+        boolean clickedRow;
         try {
-            finish(open);
+            clickedRow = finish(open);
         } catch (Throwable failure) {
+            clickedRow = true; // cannot tell: the side that writes no direct-store row
             report("close", failure);
+        }
+        finishDirectStore(open, clickedRow);
+    }
+
+    /** GF-DIRECTSTORE: the watch's close, with what this scope saw while it was open (DirectStoreActions' order). */
+    private static void finishDirectStore(Open open, boolean clickedRow) {
+        DirectStoreActions.Watch watch = open.directStore;
+        if (watch == null) return;
+        open.directStore = null;
+        try {
+            PlayerActionScopeFrame.Key clicked = new PlayerActionScopeFrame.Key(watch.level, watch.position);
+            DirectStoreActions.finish(watch, DirectStoreActions.scopeEvidence(open.frame, clicked, open.itemRows,
+                    !open.blockRowsWritten.isEmpty(), clickedRow));
+        } catch (Throwable failure) {
+            report("direct store", failure);
+            DirectStoreActions.finish(watch, null); // ends the watch once, writes nothing (never throws)
         }
     }
 
-    private static void finish(Open open) {
+    /** GF-DIRECTSTORE: the open direct-store watch's clicked key, or null when the scope has none. */
+    private static PlayerActionScopeFrame.Key watchedKey(Open open) {
+        DirectStoreActions.Watch watch = open.directStore;
+        return watch == null ? null : new PlayerActionScopeFrame.Key(watch.level, watch.position);
+    }
+
+    /**
+     * The observer's rows. Returns whether its plan had a row at the direct-store watch's clicked position (always
+     * false without a watch), whether or not that row is then written (a withheld location, the row cap or the gate).
+     */
+    private static boolean finish(Open open) {
         PlayerActionScopeFrame frame = open.frame;
         int notChecked = frame.touchesNotChecked() + frame.dropCellsNotKept();
         if (notChecked > 0) {
@@ -807,7 +869,7 @@ public final class PlayerActionScopes {
             warn("{} block changes of another player's action nested in one player action were refused (never"
                     + " credited to the outer player); not recorded", frame.foreignWrites());
         }
-        if (frame.touchCount() == 0) return;
+        if (frame.touchCount() == 0) return false;
         Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains = open.inventoryBefore == null
                 ? Map.of()
                 : PlayerActionScopeGains.gains(open.inventoryBefore, inventory(open.player));
@@ -815,6 +877,7 @@ public final class PlayerActionScopes {
                 key -> ((Level) key.level()).getBlockState(key.position()),
                 touch -> alreadyWritten(open, touch),
                 !gains.isEmpty());
+        boolean clickedRow = plan.rowAt(watchedKey(open));
         if (plan.harvestRefused() > 0) {
             RIGHT_CLICK_HARVESTS_REFUSED.add(plan.harvestRefused());
             warn("right-click harvest refused at {} positions in one player action (a use scope, a lower age or"
@@ -837,8 +900,8 @@ public final class PlayerActionScopes {
                         + " counted, not recorded", plan.liquidLevel());
             }
         }
-        if (plan.rows().isEmpty()) return;
-        if (!EventTrailManager.getInstance().admitCapture()) return;
+        if (plan.rows().isEmpty()) return clickedRow;
+        if (!EventTrailManager.getInstance().admitCapture()) return clickedRow;
 
         long now = System.currentTimeMillis();
         // Review-01 MINOR-9: one group per planned position (a harvest's break and place rows together) and per
@@ -895,8 +958,9 @@ public final class PlayerActionScopes {
             warn("{} rows of one player action were over the {}-row limit and were not recorded (a harvest's"
                     + " break and place rows are kept or dropped together)", capped.dropped(), MAX_ROWS);
         }
-        if (capped.kept().isEmpty()) return;
+        if (capped.kept().isEmpty()) return clickedRow;
         EventTrailManager.getInstance().tryLogAll(capped.kept());
+        return clickedRow;
     }
 
     /** The rows a scope offers under the cap, and the rows dropped. */

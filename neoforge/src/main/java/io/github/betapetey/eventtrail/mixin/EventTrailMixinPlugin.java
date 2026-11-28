@@ -48,6 +48,8 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "CommonHooksMixin",
             "CompoundContainerAccessor",
             "DamageCommandScopeMixin",
+            "EntityRemovalInteractMixin",
+            "EntityRemovalObserverMixin",
             "ExplosionMixin",
             "FakePlayerAttackScopeMixin",
             "FakePlayerEngineCreditMixin",

@@ -95,6 +95,12 @@ final class PlayerActionScopeFrame {
      * that is a liquid block's own level change (review-02 NIT 4: counted the same, logged at debug level).
      */
     record Plan(List<Planned> rows, int harvestRefused, int unproven, int liquidLevel) {
+        /** GF-DIRECTSTORE (fix round 1, MINOR-3): whether a row is planned at {@code key} (null: none). */
+        boolean rowAt(Key key) {
+            if (key == null) return false;
+            for (Planned planned : rows) if (planned.touch().key.equals(key)) return true;
+            return false;
+        }
     }
 
     final PlayerActionScopeRules.Kind kind;
@@ -112,6 +118,8 @@ final class PlayerActionScopeFrame {
     private boolean boneMeal;
     private boolean breakSession;
     private int touchesNotChecked;
+    /** GF-DIRECTSTORE: first touches not kept because a mask was on (read only by {@link #touchedOnlyAt}). */
+    private int touchesMasked;
     private int dropCellsNotKept;
 
     PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked, Thread thread) {
@@ -213,7 +221,12 @@ final class PlayerActionScopeFrame {
     boolean wantsTouch(Key key) {
         // Graves design r6, 4.1 (CK MINOR-2): a sneak take's frame keeps a first touch only at its own grave.
         if (kind == PlayerActionScopeRules.Kind.GRAVE_SNEAK && !isClicked(key)) return false;
-        if (suspended > 0 || foreign > 0 || boneMeal || touches.containsKey(key)) return false;
+        if (suspended > 0 || foreign > 0 || boneMeal) {
+            // GF-DIRECTSTORE (fix round 1, MINOR-2): a masked first touch is counted, read only by touchedOnlyAt.
+            if (!touches.containsKey(key)) touchesMasked++;
+            return false;
+        }
+        if (touches.containsKey(key)) return false;
         if (touches.size() >= MAX_TOUCHES) {
             touchesNotChecked++;
             return false;
@@ -289,6 +302,22 @@ final class PlayerActionScopeFrame {
 
     int dropCellsNotKept() {
         return dropCellsNotKept;
+    }
+
+    /** GF-DIRECTSTORE: whether any item entity joined while the scope was open (kept or over the bound). */
+    boolean anyDrop() {
+        return !dropCells.isEmpty() || dropCellsNotKept > 0;
+    }
+
+    /**
+     * GF-DIRECTSTORE: whether every kept block change is at {@code key}, none went unchecked (over the bound) and no
+     * first touch was masked (suspended, another player's nested action, after bone meal), wherever it was.
+     */
+    boolean touchedOnlyAt(Key key) {
+        if (touchesNotChecked > 0) return false;
+        if (touchesMasked > 0) return false;
+        for (Key touched : touches.keySet()) if (!touched.equals(key)) return false;
+        return true;
     }
 
     boolean isClicked(Key key) {

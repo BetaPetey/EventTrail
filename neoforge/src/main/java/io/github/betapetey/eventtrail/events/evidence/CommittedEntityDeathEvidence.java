@@ -78,8 +78,13 @@ public record CommittedEntityDeathEvidence(
                 attribution, victimPlayerTracked, proofKind, note);
     }
 
+    /** How the death was proved. Not stored: the row format is the same for every kind. */
     public enum ProofKind {
-        ACCEPTED_EVENT_AND_COMPLETED_DIE_OPERATION
+        ACCEPTED_EVENT_AND_COMPLETED_DIE_OPERATION,
+        /** GF-ENTITYREMOVAL: the attack target, removed KILLED or DISCARDED inside its real player's own attack. */
+        REMOVED_INSIDE_PLAYER_ATTACK,
+        /** GF-ENTITYREMOVAL: the clicked entity, removed KILLED inside its real player's own entity interaction. */
+        REMOVED_BY_PLAYER_INTERACTION
     }
 
     /** The last hitter a "last hit by" note names: their UUID and their name as captured at the death. */

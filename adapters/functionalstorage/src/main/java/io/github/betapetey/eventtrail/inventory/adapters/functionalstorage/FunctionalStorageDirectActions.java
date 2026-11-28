@@ -9,6 +9,7 @@ import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
+import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.inventory.action.AuthoritativeTransactionCollector;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator.Snapshot;
@@ -52,6 +53,43 @@ public final class FunctionalStorageDirectActions {
                 || action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK
                 || action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK;
     }
+
+    /**
+     * GF-DIRECTSTORE (Owner Q523, 3.2): an ordinary drawer's position is this adapter's for the whole packet, so the
+     * generic direct-store writer refuses it and no drawer action is written twice. Asked for every use and drawer dig
+     * packet outside the hook guard (fix round 1, MINOR-4, as GraveTakes claims), so the claim holds while this
+     * adapter is OFF or its hooks are stopped, before {@link #beginPacket}, whatever this adapter then records. Only on
+     * the server thread: the packet wrapper first runs on the network thread, where the game only schedules the
+     * packet and no direct-store watch exists. Fail closed: when the level cannot be read the claim covers every
+     * position ({@link DirectStoreClaims#claimEverywhere}); when the drawer check fails the position is claimed. Both
+     * failures go to {@link AdapterFailSafe#report} under FUNCTIONAL_STORAGE (a missing member switches the adapter
+     * OFF until restart, anything else is a de-duplicated warning); the claim does not depend on that. Never throws.
+     */
+    public static DirectStoreClaims.Claim claimDrawer(ServerPlayer player, BlockPos pos) {
+        if (player == null || pos == null) return NO_CLAIM;
+        ServerLevel level;
+        try {
+            if (player.server == null || !player.server.isSameThread()) return NO_CLAIM;
+            level = player.serverLevel();
+        } catch (Throwable failure) {
+            failed("adapter:FunctionalStorageDirectActions.claimDrawer", failure);
+            return DirectStoreClaims.claimEverywhere();
+        }
+        try {
+            if (!level.hasChunkAt(pos) || !ordinary(level.getBlockEntity(pos))) return NO_CLAIM;
+        } catch (Throwable failure) {
+            failed("adapter:FunctionalStorageDirectActions.claimDrawer", failure);
+        }
+        return DirectStoreClaims.claim(level, pos);
+    }
+
+    /** {@link #claimDrawer} for a dig packet: only a drawer dig ({@link #isDrawerDig}) claims. Never throws. */
+    public static DirectStoreClaims.Claim claimDrawerDig(ServerPlayer player,
+                                                         ServerboundPlayerActionPacket.Action action, BlockPos pos) {
+        return isDrawerDig(action) ? claimDrawer(player, pos) : NO_CLAIM;
+    }
+
+    private static final DirectStoreClaims.Claim NO_CLAIM = () -> { };
 
     public static Packet beginPacket(ServerPlayer player, BlockPos pos,
                                      InteractionHand hand, TransactionDirection direction) {
