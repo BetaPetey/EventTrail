@@ -88,6 +88,9 @@ final class PlayerActionScopeRules {
     /**
      * The kinds of scope. USE and USE_ON are the player's use scopes. GRAVE_SNEAK (graves design r6, 4.1; Q185) is a
      * sneak take from a grave: no use scope, so it takes no inventory snapshot and is never a withdrawal candidate.
+     * TICKET (GF-SCOPE-TICKET, Owner Q522) is a mod's own later-tick work opened from a player's recorded place: the
+     * masks of a USE_ON scope whose clicked block is the origin, but no use scope (no inventory snapshot, no
+     * withdrawal, no right-click harvest), so it writes place and break rows only.
      */
     enum Kind {
         USE,
@@ -96,7 +99,8 @@ final class PlayerActionScopeRules {
         DESTROY,
         INTERACT,
         STEERED,
-        GRAVE_SNEAK;
+        GRAVE_SNEAK,
+        TICKET;
 
         boolean isUse() {
             return this == USE || this == USE_ON;

@@ -27,10 +27,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
 
@@ -57,6 +59,34 @@ public final class NeoForgePlacementAuditBridge {
     /** GF-SCOPE: whether a placement boundary is open on this thread (its captured positions are its own). */
     static boolean capturing() {
         return ACTIVE.get() != null;
+    }
+
+    /** Q514 ({@link LaterTickPlacements}): the open boundary's own player on this thread, or null. */
+    static ServerPlayer boundaryPlayer() {
+        ActiveOperation operation = ACTIVE.get();
+        return operation == null ? null : operation.player;
+    }
+
+    /** Q514: the open boundary's own level on this thread, or null. */
+    static ServerLevel boundaryLevel() {
+        ActiveOperation operation = ACTIVE.get();
+        return operation == null ? null : operation.level;
+    }
+
+    /** Q514: whether the open boundary on this thread can hold one more stamp. */
+    static boolean stampRoom() {
+        ActiveOperation operation = ACTIVE.get();
+        return operation != null && operation.stamps.size() < LaterTickPlacements.MAX_STAMPS_PER_BOUNDARY;
+    }
+
+    /**
+     * Q514: holds a stamp in the open boundary on this thread; {@link #finish} confirms it only when its origin is
+     * a position of the published group, and every end of the boundary drops it.
+     */
+    static boolean addStamp(LaterTickPlacements.Stamp stamp) {
+        if (stamp == null || !stampRoom()) return false;
+        ACTIVE.get().stamps.add(stamp);
+        return true;
     }
 
     /** Opens one exact server-side BlockItem use without retaining mutable item data. */
@@ -94,7 +124,7 @@ public final class NeoForgePlacementAuditBridge {
                     actor.get(),
                     level.dimension().location(),
                     item.get());
-            ActiveOperation operation = new ActiveOperation(player, level, session, new HashMap<>());
+            ActiveOperation operation = new ActiveOperation(player, level, session, new HashMap<>(), new ArrayList<>());
             // The boundary is built before ACTIVE is set, so nothing that can fail lies between setting ACTIVE and
             // handing out the only object that ends it. Otherwise a failure there would leave ACTIVE set with no
             // boundary, and every later placement on this thread would be rejected as nested.
@@ -211,12 +241,16 @@ public final class NeoForgePlacementAuditBridge {
                     observations);
 
             ACTIVE.remove();
-            persist(completion, operation.frames);
+            Set<BlockPos> published = new HashSet<>();
+            persist(completion, operation.frames, published);
+            LaterTickPlacements.confirm(operation.stamps, published, operation.level.dimension().location(),
+                    operation.level.getGameTime());
         } catch (RuntimeException | LinkageError failure) {
             operation.session.abort();
             logFailure("finalize committed placement", failure);
         } finally {
             operation.frames.clear();
+            operation.stamps.clear();
             if (ACTIVE.get() == operation) {
                 ACTIVE.remove();
             }
@@ -233,6 +267,7 @@ public final class NeoForgePlacementAuditBridge {
             logFailure("abort placement", failure);
         } finally {
             operation.frames.clear();
+            operation.stamps.clear();
             if (ACTIVE.get() == operation) {
                 ACTIVE.remove();
             }
@@ -323,15 +358,26 @@ public final class NeoForgePlacementAuditBridge {
         return observations;
     }
 
-    private static void persist(PlacementAuditSession.Completion completion, Map<BlockPos, AuditBlockLocations.Frame> frames) {
+    /**
+     * Publishes the action. Q514: adds to {@code published} the positions of the group, only when the writer
+     * accepted it (nothing when it was refused or nothing was built).
+     */
+    private static void persist(PlacementAuditSession.Completion completion, Map<BlockPos, AuditBlockLocations.Frame> frames,
+                                Set<BlockPos> published) {
         List<CommittedPlacementEvidence> evidence = completion.evidence();
         PlacementAuditSession.Summary summary = completion.summary();
 
-        publishAction(
+        Set<BlockPos> built = new HashSet<>();
+        boolean accepted = publishAction(
                 evidence,
                 frames,
-                (value, location) -> PlacementEvidenceNormalizer.toAuditRecord(value, location),
+                (value, location) -> {
+                    AuditRecord row = PlacementEvidenceNormalizer.toAuditRecord(value, location);
+                    built.add(value.position());
+                    return row;
+                },
                 EventTrailManager.getInstance()::tryLogAll);
+        if (accepted) published.addAll(built);
 
         if (summary.truncated()) {
             TruncationWarningDecision warning =
@@ -401,7 +447,8 @@ public final class NeoForgePlacementAuditBridge {
             ServerPlayer player,
             ServerLevel level,
             PlacementAuditSession session,
-            Map<BlockPos, AuditBlockLocations.Frame> frames) {
+            Map<BlockPos, AuditBlockLocations.Frame> frames,
+            List<LaterTickPlacements.Stamp> stamps) {
     }
 
     /** Small process-local limiter; row-level truncation markers are never suppressed. */

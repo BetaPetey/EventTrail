@@ -29,6 +29,7 @@ import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -57,8 +58,10 @@ import net.neoforged.neoforge.items.IItemHandler;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.lang.ref.Reference;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -69,6 +72,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 /**
@@ -90,9 +95,17 @@ import java.util.stream.Stream;
  * blocks in that level (GF-EXPLOSIONSESSION's flag) and a Building or Mining Gadget in hand (that bridge owns the
  * action). Positions the placement boundary captured and positions another EventTrail writer wrote a block row at while
  * the scope was open are skipped. A FakePlayer's work inside the scope is credited to the scope player, because the
- * scope is the proof; with no scope there is no row. A masked write at a position he already touched never becomes
- * his: his row is planned from the state his own writes left, or the position writes no row and is counted
- * (review-01 MAJOR-1).</p>
+ * scope is the proof (never inside a TICKET scope: there a FakePlayer, or any player object other than the one the
+ * ticket was opened for, names no player for a break through the game's break call, a place the game announces as
+ * that player's place event, or any other nested scope open it reaches; its other work, which reaches none of these,
+ * stays the ticket's, see {@link #openTicket}); with no scope there is no row. A masked write at a position he
+ * already touched never becomes his: his row is planned from the state his own writes left, or the position writes
+ * no row and is counted (review-01 MAJOR-1).</p>
+ *
+ * <p>GF-SCOPE-TICKET (Owner Q522): a mod's own later-tick work may run inside a TICKET scope that it opens from the
+ * player's own recorded place ({@link #openTicket}); that scope's rows are place and break rows only, and nothing
+ * outside it is credited from the ticket. The adapter contract:
+ * Direct, immediate completion only; never a machine's list, queue or timer.</p>
  *
  * <p>EventTrail's own failures are caught as {@code HookGuard} does ({@link Throwable}), so the game's call and the
  * other writers' offers always run; every failure is counted and logged through its own rate gate.</p>
@@ -120,6 +133,7 @@ public final class PlayerActionScopes {
     private static final LongAdder ROWS_OVER_CAP = new LongAdder();
     private static final LongAdder NOT_CHECKED = new LongAdder();
     private static final LongAdder LOCATION_WITHHELD = new LongAdder();
+    private static final LongAdder TICKETS_REFUSED = new LongAdder();
 
     private static final StackWalker WALKER = StackWalker.getInstance();
 
@@ -136,13 +150,16 @@ public final class PlayerActionScopes {
 
     private static final Scope NOOP = () -> { };
 
-    private static final class Open implements Scope {
+    /** An open scope's state (package-private for the GF-SCOPE-TICKET tests; nothing outside this class opens one). */
+    static final class Open implements Scope {
         final PlayerActionScopeFrame frame;
         final ServerPlayer player;
         final UUID playerId;
         final String playerName;
         final String detail;
         final List<ItemStack> inventoryBefore;
+        /** GF-SCOPE-TICKET: the ticket a TICKET scope was opened with (its identity and row limit); null otherwise. */
+        final LaterTickPlacements.Stamp ticket;
         final Set<AuditLocation> blockRowsWritten = new HashSet<>();
         final Set<AuditLocation> withdrawalsWritten = new HashSet<>();
         /** GF-DIRECTSTORE: another writer offered a container, drop or pickup row while the scope was open. */
@@ -158,6 +175,18 @@ public final class PlayerActionScopes {
             this.playerName = player.getName().getString();
             this.detail = detail;
             this.inventoryBefore = inventoryBefore;
+            this.ticket = null;
+        }
+
+        /** GF-SCOPE-TICKET: credits the ticket's own recorded identity and detail, with no inventory snapshot. */
+        Open(PlayerActionScopeFrame frame, ServerPlayer player, LaterTickPlacements.Stamp ticket) {
+            this.frame = frame;
+            this.player = player;
+            this.playerId = ticket.actor().playerId();
+            this.playerName = ticket.actor().displayName();
+            this.detail = ticket.actor().detail();
+            this.inventoryBefore = null;
+            this.ticket = ticket;
         }
 
         @Override
@@ -172,11 +201,22 @@ public final class PlayerActionScopes {
      */
     private static final class Foreign implements Scope {
         private final PlayerActionScopeFrame outer;
+        /** GF-SCOPE-TICKET: this handle masks a mod's later-tick ticket work (counted apart), not a player's action. */
+        private final boolean ticketWork;
         private boolean closed;
 
         Foreign(PlayerActionScopeFrame outer) {
+            this(outer, false);
+        }
+
+        Foreign(PlayerActionScopeFrame outer, boolean ticketWork) {
             this.outer = outer;
-            outer.foreignBegin();
+            this.ticketWork = ticketWork;
+            if (ticketWork) {
+                outer.ticketWorkBegin();
+            } else {
+                outer.foreignBegin();
+            }
         }
 
         @Override
@@ -184,7 +224,11 @@ public final class PlayerActionScopes {
             if (closed) return;
             closed = true;
             try {
-                outer.foreignEnd();
+                if (ticketWork) {
+                    outer.ticketWorkEnd();
+                } else {
+                    outer.foreignEnd();
+                }
             } catch (Throwable failure) {
                 report("foreign", failure);
             }
@@ -220,16 +264,48 @@ public final class PlayerActionScopes {
 
     /** What a nested open does with the outer scope (review-01 MINOR-8). */
     enum Nesting {
-        /** The same player, or a FakePlayer (the scope is the proof): the inner call joins the outer scope. */
+        /**
+         * The same player, or a FakePlayer inside a player's own action (the scope is the proof): the inner call joins
+         * the outer scope.
+         */
         JOIN,
-        /** Another real player: never joins; refused and counted. */
+        /**
+         * Another real player, or a FakePlayer or any other player object than the ticket's own inside a ticket's
+         * later work: never joins; refused and counted.
+         */
         FOREIGN
     }
 
-    /** Whether a nested open of {@code inner} joins the scope of {@code outer} (both by UUID). */
-    static Nesting nesting(UUID outer, UUID inner, boolean innerSynthetic) {
+    /**
+     * Whether a nested open of {@code inner} joins the scope of {@code outer} (both by UUID), whose frame is of kind
+     * {@code outerKind}. A FakePlayer acting inside a TICKET scope is foreign and names no player: a machine's helper
+     * is never the player's direct, immediate completion (FU-247; the design's one-line refusal for Kind.TICKET).
+     */
+    static Nesting nesting(PlayerActionScopeRules.Kind outerKind, UUID outer, UUID inner, boolean innerSynthetic) {
+        if (innerSynthetic && outerKind == PlayerActionScopeRules.Kind.TICKET) return Nesting.FOREIGN;
         if (innerSynthetic || inner == null || inner.equals(outer)) return Nesting.JOIN;
         return Nesting.FOREIGN;
+    }
+
+    /**
+     * FU-247 (own check MINOR-2): inside a TICKET scope, an actor that is not the very player object the ticket was
+     * opened for (a ServerPlayer subclass that is no FakePlayer but carries his UUID, or no player at all) is treated
+     * like a FakePlayer, so the nesting rule makes it foreign. The ticket's player object is the stamped one, checked
+     * still online and still the listed player at the open, so his own object never differs inside one ticket; a
+     * respawn inside the ticket's work (a new object) would be foreign too, the stricter side.
+     */
+    static boolean notTheTicketsPlayer(PlayerActionScopeRules.Kind outerKind, Object ticketPlayer, Object actor) {
+        return outerKind == PlayerActionScopeRules.Kind.TICKET && actor != ticketPlayer;
+    }
+
+    /**
+     * FU-247 (own check MINOR-1): whether a place event heard inside the open scope is owned at once (no row) because
+     * it is a TICKET scope and the placing player is a FakePlayer or not the ticket's own player object: a machine's
+     * place through the game's item use is never the stamped player's.
+     */
+    static boolean ticketOwnsPlace(PlayerActionScopeRules.Kind kind, Object ticketPlayer, Object placer,
+                                   boolean placerSynthetic) {
+        return kind == PlayerActionScopeRules.Kind.TICKET && (placerSynthetic || placer != ticketPlayer);
     }
 
     private PlayerActionScopes() {
@@ -244,6 +320,8 @@ public final class PlayerActionScopes {
         bus.addListener(EventPriority.LOWEST, false, BlockEvent.EntityPlaceEvent.class, PlayerActionScopes::onPlace);
         bus.addListener(EventPriority.LOWEST, false, EntityJoinLevelEvent.class, PlayerActionScopes::onEntityJoin);
         bus.addListener(EventPriority.LOWEST, true, BonemealEvent.class, PlayerActionScopes::onBoneMeal);
+        // GF-SCOPE-TICKET: the ticket cleanup listeners (chunk and level unload, logout, server stop).
+        ScopeTickets.register(bus);
     }
 
     // ----- opening --------------------------------------------------------------------------------------------------
@@ -324,15 +402,18 @@ public final class PlayerActionScopes {
      * The destroyBlock break session (also the delayed break of a later tick). Inside an open scope of the same
      * player (or for a FakePlayer) it only marks that a player break session ran (its gains are GF-DROPPICK's) and,
      * for a real player, that its position is a break target while it runs (R2-3); another real player's break
-     * never joins (review-01 MINOR-8).
+     * never joins (review-01 MINOR-8), nor does a FakePlayer's break, or any player object's other than the
+     * ticket's own, inside a ticket's later work.
      */
     public static Scope openDestroy(ServerPlayer player, BlockPos position) {
         try {
             if (OPEN.get() > 0) {
                 Open outer = ACTIVE.get();
                 if (outer != null && !outer.closed) {
-                    if (nesting(outer.playerId, player == null ? null : player.getUUID(),
-                            player != null && NeoForgePlayerProvenance.isSynthetic(player)) == Nesting.FOREIGN) {
+                    if (nesting(outer.frame.kind, outer.playerId, player == null ? null : player.getUUID(),
+                            (player != null && NeoForgePlayerProvenance.isSynthetic(player))
+                                    || notTheTicketsPlayer(outer.frame.kind, outer.player, player))
+                            == Nesting.FOREIGN) {
                         return new Foreign(outer.frame);
                     }
                     outer.frame.breakSessionRan();
@@ -476,8 +557,10 @@ public final class PlayerActionScopes {
         if (admission == Admission.NESTED) {
             Open outer = ACTIVE.get();
             if (outer == null || outer.closed) return NOOP;
-            return nesting(outer.playerId, player.getUUID(), NeoForgePlayerProvenance.isSynthetic(player))
-                    == Nesting.FOREIGN ? new Foreign(outer.frame) : NOOP; // the same player joins the outermost
+            return nesting(outer.frame.kind, outer.playerId, player.getUUID(),
+                    NeoForgePlayerProvenance.isSynthetic(player)
+                            || notTheTicketsPlayer(outer.frame.kind, outer.player, player)) == Nesting.FOREIGN
+                    ? new Foreign(outer.frame) : NOOP; // the same player joins the outermost
         }
         if (admission != Admission.OPEN) return NOOP;
         ServerLevel level = player.serverLevel();
@@ -519,6 +602,223 @@ public final class PlayerActionScopes {
         List<ItemStack> stacks = new ArrayList<>(inventory.getContainerSize());
         for (int slot = 0; slot < inventory.getContainerSize(); slot++) stacks.add(inventory.getItem(slot).copy());
         return stacks;
+    }
+
+    // ----- GF-SCOPE-TICKET ------------------------------------------------------------------------------------------
+
+    /** Why {@link #openTicket} opened no scope, in guard order. */
+    enum TicketRefusal {
+        NONE, NOT_CONFIRMED, NOT_SERVER_THREAD, OTHER_RECORDING, OTHER_DIMENSION, NOT_ORIGIN, NOT_CURRENT, EXPIRED,
+        OFFLINE, ORIGIN_CHANGED, SCOPE_OPEN, OWNED_BY_CALL, COMMAND, NOT_ADMITTED
+    }
+
+    /**
+     * GF-SCOPE-TICKET (Owner Q522: "A break done on a later tick is credited to a player only inside the ticket scope
+     * that the mod's own later-tick work opens from that player's own recorded action; nothing outside that scope is
+     * credited."; Owner Q535 (6:15 PM 11-28): "This limits a mod's own later-tick work; a player's own break that
+     * completes on a later tick through the player's own action is credited to that player as before."). A mod's
+     * adapter calls this around its own later-tick work at {@code origin} (try-with-resources),
+     * with the stamp it took at the player's own place there ({@link LaterTickPlacements#stamp}). Adapter contract:
+     * Direct, immediate completion only; never a machine's list, queue or timer. The ticket lives
+     * {@link ScopeTickets#MAX_TICKET_TICKS} game ticks, and a FakePlayer, or any player object other than the one
+     * stamped, acting inside it names no player for a break through the game's break call or another nested scope
+     * open ({@link #nesting}, {@link #notTheTicketsPlayer}) or a place it announces ({@link #ticketOwnsPlace}).
+     * The scope is a TICKET scope: the masks of a USE_ON scope whose clicked block is the origin, first touches only
+     * in the origin's level near the origin, and place and break rows only (no inventory snapshot, no withdrawal, no
+     * right-click harvest), each credited to the stamped player as an immediate-secondary actor with the stamp's
+     * detail.
+     *
+     * <p>It opens only for the current ticket of the stamp's dimension and origin (see {@link ScopeTickets} for every
+     * cleanup rule), for the very player object stamped, still online, before the ticket expires, while the origin
+     * still holds the stamped block and the very block entity object stamped (Advisor M2), with no other scope or placement boundary open on this thread and no command
+     * running. A ticket never shares a scope (own check 1 MAJOR-2, MINOR-1): whenever a scope is open on this thread
+     * (any player's, the stamped player's own included, another ticket's included), whatever the guards said, that
+     * scope gets a counted foreign handle and keeps no touch while the work runs. With no scope open, any refusal
+     * opens nothing and is counted, so the work writes no row. Never throws.</p>
+     *
+     * <p>Adapter contract for an origin block with no block entity (Advisor re-check C1; the same as the
+     * {@link LaterTickPlacements} class javadoc): identity cannot be checked, so the adapter keys the stamp to the
+     * object that queued the work (its queue entry or the mod's own task object), never to the position, and calls
+     * {@link #endTicket} when that object is removed or replaced. The adapter also calls {@link #endTicket} when the
+     * origin block itself is removed by any route, from the block's own removal hook. It never carries a stamp into
+     * work whose queue can outlive the block, such as vanilla scheduled block ticks (kept per position and block type,
+     * a pending one runs on whatever block of that type is there when it fires). The replacement is unseen through any
+     * place the placement boundary did not publish: unrecorded, or recorded by a player action, a ticket scope or
+     * {@link LaterTickPlacements#place}.</p>
+     */
+    public static Scope openTicket(LaterTickPlacements.Stamp stamp, Level level, BlockPos origin) {
+        try {
+            ServerLevel serverLevel = level instanceof ServerLevel given ? given : null;
+            MinecraftServer server = serverLevel == null ? null : serverLevel.getServer();
+            if (stamp == null || serverLevel == null || origin == null || server == null) {
+                // Nothing here can prove a ticket (counted as unconfirmed, so never OPEN); an open scope still keeps
+                // no touch.
+                return ticketScope(TicketRefusal.NOT_CONFIRMED, stamp, outerFrame(), () -> NOOP);
+            }
+            ServerPlayer player = stamp.player().get();
+            TicketRefusal refusal = ticketDecision(
+                    stamp::confirmed,
+                    server::isSameThread,
+                    () -> {
+                        var recording = EventTrailManager.getInstance().recordingSnapshot();
+                        return stamp.sameRecording(recording.serverRunId(), recording.generation());
+                    },
+                    () -> stamp.sameDimension(serverLevel.dimension().location()),
+                    () -> stamp.origin().equals(origin),
+                    () -> ScopeTickets.current(stamp),
+                    () -> ScopeTickets.unexpired(stamp.gameTime(), serverLevel.getGameTime()),
+                    () -> player != null && player.getUUID().equals(stamp.playerId()) && server.getPlayerList() != null
+                            && LaterTickPlacements.stillOnline(stamp.player(), ServerPlayer::isRemoved,
+                                    () -> server.getPlayerList().getPlayer(stamp.playerId())),
+                    () -> originUnchanged(() -> serverLevel.isLoaded(origin), () -> serverLevel.getBlockState(origin),
+                            stamp.originBlock(), () -> sameOriginEntity(stamp.originEntity(),
+                                    serverLevel.getBlockEntity(origin), BlockEntity::isRemoved)),
+                    () -> !(OPEN.get() > 0 && ACTIVE.get() != null),
+                    () -> !NeoForgePlacementAuditBridge.capturing(),
+                    () -> !CommandCreditGuard.active(),
+                    () -> NeoForgePlayerProvenance.isAdmittedPlayer(player));
+            return ticketScope(refusal, stamp, outerFrame(), () -> {
+                Open open = new Open(new PlayerActionScopeFrame(PlayerActionScopeRules.Kind.TICKET, serverLevel, origin,
+                        Thread.currentThread()), player, stamp);
+                ACTIVE.set(open);
+                OPEN.incrementAndGet();
+                return open;
+            });
+        } catch (Throwable failure) {
+            report("ticket", failure);
+            try {
+                // Fail closed (own re-check 2 MINOR-A): through the one tested outcome rule, so an open scope gets a
+                // counted foreign handle and never takes this work; with none open, nothing opens (counted).
+                return ticketScope(TicketRefusal.NOT_CONFIRMED, null, outerFrame(), () -> NOOP);
+            } catch (Throwable ignored) {
+                // Nothing open to mask.
+            }
+            return refuseTicket();
+        }
+    }
+
+    /** What {@link #openTicket} hands back after its guards (own check 1 MINOR-5: pure, tested on every refusal). */
+    enum TicketOutcome {
+        /** Every guard passed and no scope is open: the TICKET scope opens. */
+        OPEN,
+        /** A scope is open on this thread: it gets a counted foreign handle (a ticket never shares a scope). */
+        FOREIGN,
+        /** A guard refused and no scope is open: nothing opens (counted). */
+        REFUSED
+    }
+
+    /**
+     * The one nesting rule of a ticket: an open scope on this thread (whoever's it is) always gets a foreign handle,
+     * whatever the guards said; otherwise the ticket opens only when every guard passed.
+     */
+    static TicketOutcome ticketOutcome(TicketRefusal refusal, boolean scopeOpen) {
+        if (scopeOpen) return TicketOutcome.FOREIGN;
+        return refusal == TicketRefusal.NONE ? TicketOutcome.OPEN : TicketOutcome.REFUSED;
+    }
+
+    /**
+     * After the guards: a ticket that can never open again ends first (whatever else happens); then the outcome. The
+     * scope {@code opener} makes is asked only for {@link TicketOutcome#OPEN}; {@code outer} is the frame of the scope
+     * open on this thread, or null.
+     */
+    static Scope ticketScope(TicketRefusal refusal, LaterTickPlacements.Stamp stamp, PlayerActionScopeFrame outer,
+                             Supplier<Scope> opener) {
+        if (stamp != null && endsTicket(refusal)) ScopeTickets.end(stamp);
+        return switch (ticketOutcome(refusal, outer != null)) {
+            case OPEN -> opener.get();
+            case FOREIGN -> {
+                TICKETS_REFUSED.increment();
+                yield new Foreign(outer, true); // a ticket never shares a scope
+            }
+            case REFUSED -> refuseTicket();
+        };
+    }
+
+    /** The frame of the scope open on this thread, or null. */
+    private static PlayerActionScopeFrame outerFrame() {
+        Open outer = active();
+        return outer == null ? null : outer.frame;
+    }
+
+    /**
+     * The ORIGIN_CHANGED guard (own check 1 MINOR-4): the origin's chunk is loaded (asked first, so the check never
+     * loads a chunk), and its block, read once, is the stamped block and not air; then (Advisor M2, asked last) the
+     * origin's block entity is the one stamped ({@link #sameOriginEntity}), so a replacement of the origin by the
+     * same block ends the ticket by whatever route it came. Shared by the ticket open and the later place.
+     */
+    static boolean originUnchanged(BooleanSupplier loaded, Supplier<BlockState> state, ResourceLocation stamped,
+                                   BooleanSupplier sameEntity) {
+        if (stamped == null || !loaded.getAsBoolean()) return false;
+        BlockState current = state.get();
+        if (current == null || current.isAir() || !stamped.equals(BuiltInRegistries.BLOCK.getKey(current.getBlock()))) {
+            return false;
+        }
+        return sameEntity.getAsBoolean();
+    }
+
+    /**
+     * Advisor M2: the origin's block entity now is the very object stamped (held weakly), still referenced and not
+     * removed; when none was stamped ({@code stamped} null), there must still be none. Anything else (a new object
+     * after a break and a place, a cleared reference) is a changed origin.
+     */
+    static <E> boolean sameOriginEntity(Reference<E> stamped, E current, Predicate<E> removed) {
+        if (stamped == null) return current == null;
+        E was = stamped.get();
+        return was != null && was == current && !removed.test(was);
+    }
+
+    /**
+     * The ticket guards, in order, each asked only when the ones before it passed (the admission check counts its
+     * refusals, so it is asked last): a confirmed stamp, the server thread, the stamp's own server run and recording
+     * generation, its dimension, its own origin, the current ticket of that key, not expired, the stamped player
+     * object still online, the origin still holding the stamped block, no scope open on this thread (a ticket never
+     * nests), no placement boundary owning the call, no command, an admitted player.
+     */
+    static TicketRefusal ticketDecision(BooleanSupplier confirmed, BooleanSupplier sameThread,
+                                        BooleanSupplier sameRecording, BooleanSupplier sameDimension,
+                                        BooleanSupplier atOrigin, BooleanSupplier current, BooleanSupplier unexpired,
+                                        BooleanSupplier online, BooleanSupplier originUnchanged,
+                                        BooleanSupplier noScopeOpen, BooleanSupplier notOwned,
+                                        BooleanSupplier noCommand, BooleanSupplier admitted) {
+        if (!confirmed.getAsBoolean()) return TicketRefusal.NOT_CONFIRMED;
+        if (!sameThread.getAsBoolean()) return TicketRefusal.NOT_SERVER_THREAD;
+        if (!sameRecording.getAsBoolean()) return TicketRefusal.OTHER_RECORDING;
+        if (!sameDimension.getAsBoolean()) return TicketRefusal.OTHER_DIMENSION;
+        if (!atOrigin.getAsBoolean()) return TicketRefusal.NOT_ORIGIN;
+        if (!current.getAsBoolean()) return TicketRefusal.NOT_CURRENT;
+        if (!unexpired.getAsBoolean()) return TicketRefusal.EXPIRED;
+        if (!online.getAsBoolean()) return TicketRefusal.OFFLINE;
+        if (!originUnchanged.getAsBoolean()) return TicketRefusal.ORIGIN_CHANGED;
+        if (!noScopeOpen.getAsBoolean()) return TicketRefusal.SCOPE_OPEN;
+        if (!notOwned.getAsBoolean()) return TicketRefusal.OWNED_BY_CALL;
+        if (!noCommand.getAsBoolean()) return TicketRefusal.COMMAND;
+        if (!admitted.getAsBoolean()) return TicketRefusal.NOT_ADMITTED;
+        return TicketRefusal.NONE;
+    }
+
+    /** Refusals after which the ticket can never open again, so it is ended at once (Session A's cleanup). */
+    static boolean endsTicket(TicketRefusal refusal) {
+        return refusal == TicketRefusal.OTHER_RECORDING || refusal == TicketRefusal.EXPIRED
+                || refusal == TicketRefusal.OFFLINE || refusal == TicketRefusal.ORIGIN_CHANGED;
+    }
+
+    /** GF-SCOPE-TICKET: the adapter's work for this ticket is finished (or its queue entry replaced): it ends now. */
+    public static void endTicket(LaterTickPlacements.Stamp stamp) {
+        try {
+            ScopeTickets.end(stamp);
+        } catch (Throwable failure) {
+            report("ticket end", failure);
+        }
+    }
+
+    /** Ticket scopes refused (no scope, or a foreign handle), since this process started. */
+    public static long ticketsRefused() {
+        return TICKETS_REFUSED.sum();
+    }
+
+    private static Scope refuseTicket() {
+        TICKETS_REFUSED.increment();
+        return NOOP;
     }
 
     // ----- the observer and its masks -------------------------------------------------------------------------------
@@ -715,12 +1015,16 @@ public final class PlayerActionScopes {
      * The rule on the frame alone: the scope's player is the taker (a nested other player's action, a Foreign
      * handle, never counts) and either the frame is USE_ON or GRAVE_SNEAK clicked at the grave's level and position,
      * or his own destroyBlock of the grave's position is running now, whatever the frame's kind (a DESTROY frame, a
-     * PLAYER_ACTION frame, a side block broken inside another block's frame). A USE frame has no clicked position.
+     * PLAYER_ACTION frame, a side block broken inside another block's frame). A USE frame has no clicked position. A
+     * TICKET frame is never acting at a grave (GF-SCOPE-TICKET: no grave retrieval from later-tick work).
      */
     static boolean actingAt(PlayerActionScopeFrame frame, UUID scopePlayer, UUID taker, Object level,
                             BlockPos position) {
         if (frame == null || scopePlayer == null || taker == null || level == null || position == null) return false;
         if (!taker.equals(scopePlayer) || frame.foreign()) return false;
+        // GF-SCOPE-TICKET (own check 1 MINOR-2): a ticket's later-tick work never credits a grave retrieval, not even
+        // through the stamped player's own destroyBlock running inside it.
+        if (frame.kind == PlayerActionScopeRules.Kind.TICKET) return false;
         PlayerActionScopeFrame.Key key = new PlayerActionScopeFrame.Key(level, position);
         PlayerActionScopeRules.Kind kind = frame.kind;
         if ((kind == PlayerActionScopeRules.Kind.USE_ON || kind == PlayerActionScopeRules.Kind.GRAVE_SNEAK)
@@ -733,14 +1037,22 @@ public final class PlayerActionScopes {
      * real player's place event inside the boundary is owned, whatever {@code recording.blocks.multiPlace.enabled}
      * says, so the observer never adds a second row and never records a partner the setting leaves out. A place
      * event outside the boundary (a hoe, an axe, a shovel, flint and steel) owns nothing: the observer records it.
+     * FU-247 (own check MINOR-1): inside a TICKET scope, a place event of a FakePlayer or of any player object other
+     * than the ticket's own is owned whatever the boundary says, so it writes no row and names no player.
      */
     static void onPlace(BlockEvent.EntityPlaceEvent event) {
         Open open = active();
         if (open == null) return;
         try {
-            if (!NeoForgePlacementAuditBridge.capturing()) return;
-            if (!(event.getEntity() instanceof ServerPlayer player) || NeoForgePlayerProvenance.isSynthetic(player)
-                    || !NeoForgePlayerProvenance.isListedPlayer(player)) return; // FakePlayer work stays the scope's
+            boolean ticketForeign = event.getEntity() instanceof ServerPlayer placer
+                    && ticketOwnsPlace(open.frame.kind, open.player, placer,
+                            NeoForgePlayerProvenance.isSynthetic(placer));
+            if (!ticketForeign) {
+                if (!NeoForgePlacementAuditBridge.capturing()) return;
+                if (!(event.getEntity() instanceof ServerPlayer player)
+                        || NeoForgePlayerProvenance.isSynthetic(player)
+                        || !NeoForgePlayerProvenance.isListedPlayer(player)) return; // FakePlayer work: the scope's
+            }
             List<BlockPos> members = new ArrayList<>();
             if (event instanceof BlockEvent.EntityMultiPlaceEvent multi) {
                 for (BlockSnapshot snapshot : multi.getReplacedBlockSnapshots()) members.add(snapshot.getPos());
@@ -903,6 +1215,18 @@ public final class PlayerActionScopes {
             warn("{} block changes of another player's action nested in one player action were refused (never"
                     + " credited to the outer player); not recorded", frame.foreignWrites());
         }
+        if (frame.ticketWorkWrites() > 0) {
+            NOT_CHECKED.add(frame.ticketWorkWrites());
+            warn("{} block changes of a mod's later-tick ticket work run inside one open player action were refused"
+                    + " (a ticket never shares a scope; never credited to anyone); not recorded",
+                    frame.ticketWorkWrites());
+        }
+        if (frame.outsideTicket() > 0) {
+            NOT_CHECKED.add(frame.outsideTicket());
+            warn("{} block changes in one later-tick ticket scope were in another level or more than {} blocks from"
+                    + " its origin (never credited); not recorded", frame.outsideTicket(),
+                    LaterTickPlacements.MAX_REACH);
+        }
         if (frame.touchCount() == 0) return false;
         Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains = open.inventoryBefore == null
                 ? Map.of()
@@ -942,6 +1266,9 @@ public final class PlayerActionScopes {
         // withdrawal, so the row cap keeps or drops each group whole.
         List<List<AuditRecord>> groups = new ArrayList<>();
         List<PlayerActionScopeGains.Vanished> vanished = new ArrayList<>();
+        // GF-SCOPE-TICKET (Advisor fold): each ticket row's own touched position (the touch key's, not the row's
+        // AuditLocation, which can differ), for the stamp's written set.
+        Map<AuditRecord, BlockPos> rowPositions = open.ticket == null ? null : new IdentityHashMap<>();
         for (PlayerActionScopeFrame.Planned planned : plan.rows()) {
             PlayerActionScopeFrame.Touch touch = planned.touch();
             Optional<AuditLocation> location = location(touch);
@@ -951,6 +1278,7 @@ public final class PlayerActionScopes {
             }
             Level level = (Level) touch.key.level();
             BlockPos position = touch.key.position();
+            int groupsBefore = groups.size();
             switch (planned.outcome()) {
                 case BREAK -> {
                     groups.add(List.of(row(open, touch, AuditAction.BLOCK_BREAK, location.get(), touch.before,
@@ -984,17 +1312,47 @@ public final class PlayerActionScopes {
                         now)));
                 default -> { }
             }
+            if (rowPositions != null && groups.size() > groupsBefore) {
+                for (AuditRecord row : groups.getLast()) rowPositions.put(row, position);
+            }
         }
         groups.addAll(withdrawals(open, vanished, gains, now));
-        Capped<AuditRecord> capped = capWhole(groups, MAX_ROWS);
+        // GF-SCOPE-TICKET: a ticket's scopes share its stamp's row limit with its later places.
+        int max = rowLimit(MAX_ROWS, open.ticket == null ? -1 : open.ticket.rowsLeft());
+        Capped<AuditRecord> capped = capWhole(groups, max);
         if (capped.dropped() > 0) {
             ROWS_OVER_CAP.add(capped.dropped());
             warn("{} rows of one player action were over the {}-row limit and were not recorded (a harvest's"
-                    + " break and place rows are kept or dropped together)", capped.dropped(), MAX_ROWS);
+                    + " break and place rows are kept or dropped together)", capped.dropped(), max);
         }
         if (capped.kept().isEmpty()) return clickedRow;
+        if (open.ticket != null) {
+            open.ticket.useTicketRows(capped.kept().size(), positions(capped.kept(), rowPositions));
+        }
         EventTrailManager.getInstance().tryLogAll(capped.kept());
         return clickedRow;
+    }
+
+    /** GF-SCOPE-TICKET: a scope's row cap, lowered to its ticket's rows left (negative: no ticket). */
+    static int rowLimit(int scopeCap, int ticketRowsLeft) {
+        return ticketRowsLeft < 0 ? scopeCap : Math.min(scopeCap, ticketRowsLeft);
+    }
+
+    /**
+     * The touched position of each kept row ({@code at}: the touch key's position per row, by identity); a row with
+     * none there (never for a ticket's block rows) falls back to its location's position.
+     */
+    static List<BlockPos> positions(List<AuditRecord> rows, Map<AuditRecord, BlockPos> at) {
+        List<BlockPos> positions = new ArrayList<>(rows.size());
+        for (AuditRecord row : rows) {
+            BlockPos touched = at == null ? null : at.get(row);
+            if (touched != null) {
+                positions.add(touched);
+            } else if (row.location() != null) {
+                positions.add(row.location().position());
+            }
+        }
+        return positions;
     }
 
     /** The rows a scope offers under the cap, and the rows dropped. */

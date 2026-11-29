@@ -121,6 +121,17 @@ final class PlayerActionScopeFrame {
     /** GF-DIRECTSTORE: first touches not kept because a mask was on (read only by {@link #touchedOnlyAt}). */
     private int touchesMasked;
     private int dropCellsNotKept;
+    private int outsideTicket;
+    /** GF-SCOPE-TICKET: the positions counted in {@link #outsideTicket} (each once; bounded by MAX_TOUCHES). */
+    private final Set<Key> outsideTicketSeen = new HashSet<>();
+    /** GF-SCOPE-TICKET: a mod's later-tick ticket work running inside this scope, refused (never shares a scope). */
+    private int ticketWork;
+    private int ticketWorkWrites;
+    /**
+     * GF-SCOPE-TICKET (Advisor M1): sticky, set at the first {@link #ticketWorkBegin} and never cleared, so the
+     * direct-store watch of this scope refuses even ticket work that wrote nothing.
+     */
+    private boolean ticketWorkSeen;
 
     PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked, Thread thread) {
         this.kind = Objects.requireNonNull(kind, "kind");
@@ -172,13 +183,42 @@ final class PlayerActionScopeFrame {
         return foreign > 0;
     }
 
-    /** One block change made by a nested other player's action: refused, counted at close. */
+    /**
+     * GF-SCOPE-TICKET (own check 1 MAJOR-2, NIT-2): a mod's later-tick ticket work runs inside this scope. A ticket never
+     * shares a scope: it is masked as a nested other player's action is, and its block changes are counted apart.
+     */
+    void ticketWorkBegin() {
+        foreign++;
+        ticketWork++;
+        ticketWorkSeen = true;
+    }
+
+    /** GF-SCOPE-TICKET (Advisor M1): ticket work ran inside this scope at any time while it was open (sticky). */
+    boolean ticketWorkSeen() {
+        return ticketWorkSeen;
+    }
+
+    void ticketWorkEnd() {
+        if (ticketWork > 0) ticketWork--;
+        if (foreign > 0) foreign--;
+    }
+
+    /** One block change made by a nested other player's action (or ticket work): refused, counted at close. */
     void foreignWrite() {
-        foreignWrites++;
+        if (ticketWork > 0) {
+            ticketWorkWrites++;
+        } else {
+            foreignWrites++;
+        }
     }
 
     int foreignWrites() {
         return foreignWrites;
+    }
+
+    /** GF-SCOPE-TICKET: block changes of ticket work refused inside this scope. */
+    int ticketWorkWrites() {
+        return ticketWorkWrites;
     }
 
     /** Bone meal was used in this scope: growth after it writes no row (Owner, R2-1). */
@@ -227,11 +267,36 @@ final class PlayerActionScopeFrame {
             return false;
         }
         if (touches.containsKey(key)) return false;
+        // GF-SCOPE-TICKET: a ticket's frame keeps a first touch only in its origin's level, near the origin; any other
+        // unmasked change in its call is counted once per position (own check 1 NIT-1; past MAX_TOUCHES positions each
+        // change is counted), never credited.
+        if (kind == PlayerActionScopeRules.Kind.TICKET && !nearTicketOrigin(key)) {
+            if (outsideTicketSeen.size() >= MAX_TOUCHES || outsideTicketSeen.add(key)) outsideTicket++;
+            return false;
+        }
         if (touches.size() >= MAX_TOUCHES) {
             touchesNotChecked++;
             return false;
         }
         return true;
+    }
+
+    /**
+     * GF-SCOPE-TICKET: the position is in the origin's own level (identity) and within the later-tick reach of the
+     * origin on every axis ({@link LaterTickPlacements#MAX_REACH}).
+     */
+    boolean nearTicketOrigin(Key key) {
+        if (clicked == null || clickedLevel == null || key.level() != clickedLevel) return false;
+        BlockPos position = key.position();
+        int reach = LaterTickPlacements.MAX_REACH;
+        return Math.abs(position.getX() - clicked.getX()) <= reach
+                && Math.abs(position.getY() - clicked.getY()) <= reach
+                && Math.abs(position.getZ() - clicked.getZ()) <= reach;
+    }
+
+    /** GF-SCOPE-TICKET: first touches a ticket's frame refused (another level, or out of reach). */
+    int outsideTicket() {
+        return outsideTicket;
     }
 
     /** Whether this position already has his first touch. */

@@ -50,8 +50,8 @@ import java.util.function.Predicate;
  * begin: survival only; the clicked block entity is loaded and present; no live claim at its position (an exact
  * bridge or adapter owns it, Owner Q523); no loot table still to roll; no menu open; the exact 41-slot player
  * inventory; the stores, the inventory, the cursor and the location binding read. At close, from the scope: no claim
- * while the watch was open; no other player's nested action; no item entity joined (spills are part E2); no container,
- * drop or pickup row and no block row by another writer while the scope was open, and no GF-SCOPE row planned at the
+ * while the watch was open; no other player's nested action and no mod's later-tick ticket work (Advisor M1); no
+ * item entity joined (spills are part E2); no container, drop or pickup row and no block row by another writer while the scope was open, and no GF-SCOPE row planned at the
  * clicked position (the observer runs first at the close); the clicked position not owned by a bridge; no block change
  * other than at the clicked position, none masked and none unchecked. From the world ({@link #worldGuards}): the same player, still survival, the same
  * inventory and menu and cursor; the same block entity object at the position, not removed, of the same Block; still
@@ -112,11 +112,14 @@ public final class DirectStoreActions {
      * The scope's evidence for the watch at {@code clicked} (pure, on the frame alone). {@code blockRowsWritten}:
      * another writer's block row was noted while the scope was open; {@code clickedRowPlanned}: the GF-SCOPE observer,
      * run first at the close, planned a row at the clicked position (fix round 1, MINOR-3). Either gives
-     * OTHER_BLOCK_ROWS.
+     * OTHER_BLOCK_ROWS. GF-SCOPE-TICKET (Advisor M1): a mod's later-tick ticket work run inside the scope at any time
+     * (sticky, even when it wrote nothing; its writes are counted apart from a nested player's) is foreign too, so it
+     * gives FOREIGN_ACTION.
      */
     static ScopeEvidence scopeEvidence(PlayerActionScopeFrame frame, PlayerActionScopeFrame.Key clicked,
                                        boolean itemRows, boolean blockRowsWritten, boolean clickedRowPlanned) {
-        return new ScopeEvidence(frame.foreignWrites() > 0 || frame.foreign(), frame.anyDrop(), itemRows,
+        boolean foreign = frame.foreignWrites() > 0 || frame.foreign() || frame.ticketWorkSeen();
+        return new ScopeEvidence(foreign, frame.anyDrop(), itemRows,
                 blockRowsWritten || clickedRowPlanned, frame.owns(clicked), !frame.touchedOnlyAt(clicked));
     }
 
