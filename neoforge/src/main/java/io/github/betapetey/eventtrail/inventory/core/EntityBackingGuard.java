@@ -24,7 +24,7 @@ public final class EntityBackingGuard {
             UUID uuid = entity.getUUID();
             BlockPos position = target.accessPosition();
             long generation = runtimeGeneration.getAsLong();
-            if (uuid == null || !target.stableContextKey().equals("eventtrail:entity:" + uuid)
+            if (uuid == null || !target.stableContextKey().equals(ContainerTarget.entityKey(uuid))
                     || !target.dimensionId().equals(level.dimension().location().toString())
                     || !currentEntity(level, entity, uuid, position)) return () -> false;
             return new BooleanSupplier() {

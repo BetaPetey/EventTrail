@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.core;
 import net.minecraft.core.BlockPos;
 
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Stable access and backing identity for one inventory session.
@@ -20,6 +21,8 @@ public record ContainerTarget(
         AccessKind accessKind,
         BackingContextKind backingContextKind,
         String stableContextKey) {
+
+    private static final String ENTITY_KEY_PREFIX = "eventtrail:entity:";
 
     public ContainerTarget {
         dimensionId = requireText(dimensionId, "dimensionId");
@@ -55,6 +58,21 @@ public record ContainerTarget(
                 AccessKind.PHYSICAL,
                 backingContextKind,
                 stableContextKey);
+    }
+
+    /**
+     * FU-219: the entity-bound form for a store an entity holds (a frame, a stand, a vehicle): the entity's block
+     * position as the access point, {@link BackingContextKind#ENTITY_BOUND}, and the key {@link #entityKey}. It is the
+     * same target the entity menu path writes (GF-OWNEDBACKING), so a direct-store row and a menu row of one entity
+     * name one store, and {@link EntityBackingGuard} accepts it.
+     */
+    public static ContainerTarget entity(String dimensionId, BlockPos position, String label, UUID entityId) {
+        return block(dimensionId, position, label, BackingContextKind.ENTITY_BOUND, entityKey(entityId));
+    }
+
+    /** The one stable key of an entity-held store: {@code eventtrail:entity:<uuid>}. */
+    public static String entityKey(UUID entityId) {
+        return ENTITY_KEY_PREFIX + Objects.requireNonNull(entityId, "entityId");
     }
 
     public boolean hasAccessPosition() {

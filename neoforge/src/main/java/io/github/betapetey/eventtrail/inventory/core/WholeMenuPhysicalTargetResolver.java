@@ -183,7 +183,7 @@ public final class WholeMenuPhysicalTargetResolver {
             }
             return describeOwned(menu, playerInventory, entity, OwnedBackingProof.entityProof(entity, store, failureReporter))
                     .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
-                            "eventtrail:entity:" + uuid, BackingContextKind.ENTITY_BOUND, owned));
+                            ContainerTarget.entityKey(uuid), BackingContextKind.ENTITY_BOUND, owned));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             failureReporter.accept(failure);
             return Optional.empty();
