@@ -14,6 +14,7 @@ io.github.betapetey.eventtrail.events.parts.Ae2PartReader	ae2	ae2	part-reader
 io.github.betapetey.eventtrail.events.parts.Ae2PartSlots	ae2	ae2	support
 io.github.betapetey.eventtrail.events.parts.EnderIoPartReader	enderio	enderio	part-reader
 io.github.betapetey.eventtrail.events.parts.EnderIoPartSlots	enderio	enderio	support
+io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartReader	integrated	integrateddynamics	part-reader
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartSlots	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.spells.ArsCastAuditBridge	ars	ars_nouveau	support
@@ -198,6 +199,7 @@ io.github.betapetey.eventtrail.mixin.integrated.IntegratedCurrentChannelMixin	in
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedInvWrapperMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedItemHandlerMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedNetworkMixin	integrated	integratedterminals	mixin
+io.github.betapetey.eventtrail.mixin.integrated.IntegratedPartPlacementMixin	integrated	integrateddynamics	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTabAccessor	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalCurrentPacketMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalMenuMixin	integrated	integratedterminals	mixin

@@ -25,6 +25,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.OCCULTISM;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.PARTS_ADVANCED_AE_INPLACE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.PARTS_AE2_INPLACE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.PARTS_APPLIED_PNEUMATICS_INPLACE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.PARTS_INTEGRATED_DYNAMICS_PLACE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.POCKET_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.REFINED_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.RFTOOLS_STORAGE;
@@ -35,11 +36,12 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_S
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_IN_MOTION;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 121 optional-mod hook classes (work map R4-wire; the
+ * The hook-to-key table: which adapter keys own each of the 122 optional-mod hook classes (work map R4-wire; the
  * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
  * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
  * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
- * storage interaction call site, Part 1 SCM-ENDER, and the 121st is Gravestone Mod's grave block, graves r6 M-GS).
+ * storage interaction call site, Part 1 SCM-ENDER, the 121st is Gravestone Mod's grave block, graves r6 M-GS, and the
+ * 122nd is Integrated Dynamics' part placement, SA-integrated-parts).
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
@@ -301,6 +303,10 @@ public final class HookCatalog {
         // Graves design r6, 2.1 (M-GS): Gravestone Mod's grave block (the take, the spill and the removal).
         one(rows, GRAVESTONE,
                 "gravestone.GraveStoneBlockMixin");
+        // SA-integrated-parts (Owner Q24's placement rule): Integrated Dynamics' part placement, under its own key so a
+        // changed member never stops the part reader.
+        one(rows, PARTS_INTEGRATED_DYNAMICS_PLACE,
+                "integrated.IntegratedPartPlacementMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

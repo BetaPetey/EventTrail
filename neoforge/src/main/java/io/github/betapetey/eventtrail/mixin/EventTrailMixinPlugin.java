@@ -44,6 +44,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "AbstractContainerMenuItemOverrideMixin",
             "BeingHurtStackMixin",
             "CommandEngineCreditMixin",
+            "CommandEntryCountMixin",
             "CommandExecutionScopeMixin",
             "CommonHooksMixin",
             "CompoundContainerAccessor",

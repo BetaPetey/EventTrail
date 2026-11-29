@@ -14,6 +14,8 @@ import io.github.betapetey.eventtrail.events.evidence.BlockAuditPreimage;
 import io.github.betapetey.eventtrail.events.evidence.BlockEvidenceNormalizer;
 import io.github.betapetey.eventtrail.events.evidence.CommittedBlockEvidence;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -103,6 +105,8 @@ public final class PartRemovalAuditBridge {
     static final String PIECES_SITE = "bridge:PartRemovalAuditBridge.pieces";
     static final String RECORD_SITE = "bridge:PartRemovalAuditBridge.record";
     static final String COLLECT_SITE = "bridge:PartRemovalAuditBridge.collect";
+    /** SA-integrated-parts: the placement path ({@link #recordPlacement}). */
+    static final String PLACEMENT_SITE = "bridge:PartRemovalAuditBridge.placement";
     static final String PART_LIST_BOUND = "part-list-bound";
     static final String PART_SLOT_KEY = "part-slot-key";
     /** An opened action was voided (a nested action, a joined call that threw): nothing written (review-01 M3). */
@@ -133,6 +137,12 @@ public final class PartRemovalAuditBridge {
      * reader failure is reported on its own; the family's report is dropped with one count.
      */
     static final String IN_PLACE_READ_FAILED = "in-place-read-failed";
+    /**
+     * FU-058 (rule 1: "EventTrail records no rows for anything a command does"): a command was seen running inside
+     * an opened action (at an item-entity join or a family hook) or at its finish, or at a proven placement. Nothing
+     * written; one count.
+     */
+    static final String COMMAND_RAN = "in-command";
     static final long WARNING_INTERVAL_MILLIS = 60_000L;
 
     private static final String READER_PACKAGE = "io.github.betapetey.eventtrail.events.parts.";
@@ -277,6 +287,114 @@ public final class PartRemovalAuditBridge {
                 owner.release(action, !succeeded);
             }
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Placement path (SA-integrated-parts: a placement hook's driver, Owner Q24's rule)
+    // ---------------------------------------------------------------------------------------------------------
+
+    /**
+     * Records one part the player put onto a multi-part block that was already there (Owner Q24: a placement is a
+     * deposit of the part item into the block, the mirror of the removal rows; the first part, when the block
+     * appears, is the place row the existing place path writes, so the driver never calls this for it). Called by a
+     * placement hook's driver after the mod's call, once that driver has proven exactly one new piece of the item's
+     * own kind and the matching hand change. One DEPOSIT row at the block, named as the removal rows name it
+     * ({@link #containerLabel}); nothing on a moving frame or when a finish check fails (one count each, never a
+     * wrong row). Never throws.
+     *
+     * @param key        the hook's key: every count and warning goes under it
+     * @param providerId the hook's provider id, row data frozen once shipped
+     * @param deposited  the part item put in, count 1
+     */
+    public static void recordPlacement(
+            AdapterKey key, String providerId, ServerPlayer player, BlockPos position, ItemStack deposited) {
+        ServerScope current = scope;
+        if (current == null || key == null) return;
+        try {
+            current.recordPlacement(key, providerId, player, position, deposited);
+        } catch (Throwable failure) {
+            current.failed(key, PLACEMENT_SITE, failure);
+        }
+    }
+
+    /**
+     * The whole placement decision of {@link ServerScope#recordPlacement} on plain values, in order: the key active
+     * (else nothing, not counted); the live player on the server thread (else nothing, not counted: as the removal
+     * path's begin gate); the deposits switch (off: nothing); the frame (none or not current: {@code finish-check};
+     * moving: {@code moving-frame}, as the removal path); a current location (else {@code finish-check}); the counted
+     * readiness gate, asked only once a placement is proven (the drawers' M-1 rule; not ready: nothing more, it counts
+     * itself); the actor (none: {@code finish-check}). Each supplier is asked only when reached, in that order. FU-058:
+     * right after the key, a command running now ({@code in-command}: nothing written, one count).
+     */
+    static PlacementEnd placementEnd(
+            BooleanSupplier active,
+            BooleanSupplier inCommand,
+            BooleanSupplier live,
+            BooleanSupplier depositsEnabled,
+            Supplier<AuditBlockLocations.Frame> frame,
+            Supplier<Optional<AuditLocation>> location,
+            BooleanSupplier admitted,
+            BooleanSupplier actorPresent) {
+        if (!active.getAsBoolean()) return PlacementEnd.OFF;
+        if (inCommand.getAsBoolean()) return PlacementEnd.IN_COMMAND;
+        if (!live.getAsBoolean()) return PlacementEnd.NOT_LIVE;
+        if (!depositsEnabled.getAsBoolean()) return PlacementEnd.DEPOSITS_OFF;
+        AuditBlockLocations.Frame current = frame.get();
+        if (!frameOpens(current)) return PlacementEnd.CHECK_FAILED;
+        if (current.moving()) return PlacementEnd.MOVING;
+        if (location.get().isEmpty()) return PlacementEnd.CHECK_FAILED;
+        if (!admitted.getAsBoolean()) return PlacementEnd.NOT_READY;
+        if (!actorPresent.getAsBoolean()) return PlacementEnd.CHECK_FAILED;
+        return PlacementEnd.WRITE;
+    }
+
+    /** How one proven placement ends ({@link #placementEnd}). */
+    enum PlacementEnd {
+        /** The key is stopped or OFF: nothing written, nothing counted. */
+        OFF(null),
+        /** FU-058: a command is running: nothing written, one warning and one count. */
+        IN_COMMAND(COMMAND_RAN),
+        /** Not a live, real player on its server thread: nothing written, nothing counted. */
+        NOT_LIVE(null),
+        /** The deposits switch is off: nothing written, nothing counted (as every other deposit row). */
+        DEPOSITS_OFF(null),
+        /** A placement seen on a moving Sable frame: no row there, one warning and one count. */
+        MOVING(MOVING_FRAME),
+        /** No current frame, no current location or no actor: nothing written, one warning and one count. */
+        CHECK_FAILED(FINISH_CHECK),
+        /** The counted readiness gate refused: nothing written; the gate counts the dropped capture itself. */
+        NOT_READY(null),
+        /** Write the one deposit row. */
+        WRITE(null);
+
+        /** The reason the fail-safe reports, or null when nothing is reported. */
+        final String reason;
+
+        PlacementEnd(String reason) {
+            this.reason = reason;
+        }
+    }
+
+    /**
+     * The one DEPOSIT row of a proven placement, built as {@link #assemble} builds its item rows: the host block's
+     * name from {@code context}'s preimage, the world-block target at the block, one session id, the authoritative
+     * mod-operation evidence kind and the storage slot role. Empty when the item is empty.
+     */
+    static List<AuditRecord> assemblePlacement(ItemStack deposited, RowContext context) {
+        if (deposited == null || deposited.isEmpty()) return List.of();
+        long sessionId = NEXT_SESSION.incrementAndGet();
+        if (sessionId <= 0L) return List.of();
+        AuditLocation location = context.location();
+        BlockPos position = location.position();
+        String dimension = location.dimensionId().toString();
+        ContainerTarget target = ContainerTarget.block(dimension, position, containerLabel(context.preimage()),
+                BackingContextKind.WORLD_BLOCK,
+                dimension + "|" + position.getX() + "," + position.getY() + "," + position.getZ());
+        InventoryTransactionEvidence evidence = new InventoryTransactionEvidence(
+                context.preimage().timestamp(), context.playerId(), context.playerName(), false,
+                sessionId, 1L, TransactionDirection.DEPOSIT, InventoryItemIdentity.of(deposited), 1L, target,
+                context.providerId(), EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
+        return List.copyOf(InventoryTransactionNormalizer.toAuditRecords(evidence, context.captureFullMetadata()));
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -1121,6 +1239,11 @@ public final class PartRemovalAuditBridge {
                     action.level, player.serverLevel(), action.position, position, player.server.getTickCount())) {
                 return null;
             }
+            // FU-058: a family hook reached while a command runs marks the action, which writes nothing.
+            if (CommandPresence.inCommand()) {
+                action.commandSeen = true;
+                return null;
+            }
             return new InPlaceFrame(action);
         }
 
@@ -1178,6 +1301,8 @@ public final class PartRemovalAuditBridge {
             if (player == null || hand == null || position == null
                     || player.server == null || !player.server.isSameThread()) return UseBoundary.NOOP;
             if (!liveActor(player)) return UseBoundary.NOOP;
+            // FU-058: a click inside a running command opens nothing.
+            if (CommandPresence.inCommand()) return UseBoundary.NOOP;
             ServerLevel level = player.serverLevel();
             // A forged far-away packet never makes the bridge read the level.
             if (!level.hasChunkAt(position) || !player.canInteractWithBlock(position, 1.0)) return UseBoundary.NOOP;
@@ -1233,6 +1358,9 @@ public final class PartRemovalAuditBridge {
             dropStale(tick);
             switch (slot.enterRemoval(position, serverLevel)) {
                 case JOIN:
+                    // FU-058: a joined removal inside a running command marks the open use action, which then
+                    // writes nothing; the join itself (the existing path's ownership) is unchanged.
+                    if (open != null && CommandPresence.inCommand()) open.commandSeen = true;
                     // A failure here reaches the static entry, which voids the open use action.
                     return new Removal(this, null, slot.join());
                 case NOOP:
@@ -1242,6 +1370,8 @@ public final class PartRemovalAuditBridge {
                     break;
             }
             if (!frameOpens(frame) || !liveActor(serverPlayer)) return Removal.NOOP;
+            // FU-058: a break inside a running command opens nothing.
+            if (CommandPresence.inCommand()) return Removal.NOOP;
             BlockEntity blockEntity = serverLevel.getBlockEntity(position);
             ReaderSlot reader = claim(blockEntity);
             if (reader == null) return Removal.NOOP;
@@ -1312,6 +1442,8 @@ public final class PartRemovalAuditBridge {
                 BlockEntity blockEntity,
                 AuditBlockLocations.Frame frame,
                 BlockAuditPreimage preimage) {
+            // FU-058b: read first, so a command entered at any later point of the window masks the action.
+            long commandEntries = CommandEntryCount.count();
             List<PartReader.Piece> pieces = pieces(reader, blockEntity);
             if (pieces == null) return null;
             ActorProvenance actor = NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null)
@@ -1329,6 +1461,7 @@ public final class PartRemovalAuditBridge {
                     frame);
             OpenAction action = new OpenAction(reader, handle, level, player, actor, position.immutable(), before,
                     player.getItemInHand(hand).getItem());
+            action.commandEntriesAtOpen = commandEntries;
             // F6: the block's saved data taken before the action. The preimage's captured save is read at finish;
             // when the preimage kept none (writer pressure, too large, failed), the bridge takes its own save now.
             action.savedAtOpen = saveAtOpen(preimage.blockEntityEvidence(),
@@ -1369,7 +1502,9 @@ public final class PartRemovalAuditBridge {
          * a click that removed nothing writes no line; a replaced block entity (M-2), a removal seen on a moving
          * frame (M-1) or one that fails the finish checks writes nothing with one warning and one count; the
          * inventory is copied and its identities built only once a removal is seen and may be written (review-01
-         * M6).
+         * M6). FU-058b: an action a command ran in ({@link PartRemovalAuditBridge#commandMasks}) writes nothing; it
+         * ends right after the ending is read, silently when it removed nothing and no family touched it
+         * ({@link PartRemovalAuditBridge#silentMask}), else with one {@value #COMMAND_RAN} count.
          */
         void finish(OpenAction action) {
             if (ownedReturn(action)) return;
@@ -1377,6 +1512,10 @@ public final class PartRemovalAuditBridge {
                 unrecorded(action, ACTION_VOIDED);
                 return;
             }
+            // FU-058, FU-058b: a command seen inside the action, entered since it opened, or running now writes nothing
+            // (no removal, no family rows). Asked before anything is read; it ends the action once the ending is known.
+            boolean commandRan = commandMasks(action.commandSeen, action.commandEntriesAtOpen, CommandEntryCount::count,
+                    CommandPresence::inCommand);
             PartSnapshot before = action.before;
             BlockState afterState = action.level.getBlockState(action.position);
             BlockEntity afterEntity = action.level.getBlockEntity(action.position);
@@ -1396,6 +1535,11 @@ public final class PartRemovalAuditBridge {
             AuditBlockLocations.Frame frame = before.frame();
             Ending ending = ending(before.fluidBlock(), before.pieces(), after, frame::moving,
                     () -> frame.isCurrent() && liveActor(action.player) && action.player.serverLevel() == action.level);
+            if (commandRan) {
+                // MINOR-1: a click that removed nothing and that no family touched ends silently, as before FU-058.
+                if (!silentMask(ending, action.inPlaceTouched())) unrecorded(action, COMMAND_RAN);
+                return;
+            }
             if (inPlaceFinish(action, ending, frame::moving,
                     () -> frame.isCurrent() && liveActor(action.player) && action.player.serverLevel() == action.level,
                     () -> {
@@ -1500,18 +1644,81 @@ public final class PartRemovalAuditBridge {
          * a refused group writes nothing, with one rate-limited warning.
          */
         private WriteResult publish(ReaderRow row, List<AuditRecord> rows, BooleanSupplier ready) {
+            return publish(row.key(), rows, ready);
+        }
+
+        /** As {@link #publish(ReaderRow, List, BooleanSupplier)}, under {@code key} (the placement path's own key). */
+        private WriteResult publish(AdapterKey key, List<AuditRecord> rows, BooleanSupplier ready) {
             if (rows.size() > MAX_ROWS) {
                 EventTrailManager.getInstance().countDroppedCaptures(1);
-                warn(row.key(), "too-many-rows", count -> name(row.key()) + ": " + count
+                warn(key, "too-many-rows", count -> name(key) + ": " + count
                         + " action(s) not recorded, more than " + MAX_ROWS + " rows");
                 return WriteResult.TOO_MANY_ROWS;
             }
             if (!ready.getAsBoolean()) return WriteResult.NOT_READY;
             boolean stored = ActionRecordBatch.collect(sink, batch -> batch.addAll(rows));
             if (stored) return WriteResult.STORED;
-            warn(row.key(), "writer-refused", count -> name(row.key()) + ": " + count
+            warn(key, "writer-refused", count -> name(key) + ": " + count
                     + " action(s) not recorded, writer refused the group");
             return WriteResult.REFUSED;
+        }
+
+        /**
+         * The placement path ({@link PartRemovalAuditBridge#recordPlacement}): every gate is {@link #placementEnd}'s,
+         * in its order (the key, the live player, deposits, the frame, the location, the counted readiness gate, the
+         * actor); then the block's preimage (for its name: the one-name rule) and one DEPOSIT row through
+         * {@link #publish}. The frame is taken here, after the mod's call. Never throws past the static entry, which
+         * reports a failure under {@code key}.
+         */
+        WriteResult recordPlacement(
+                AdapterKey key, String providerId, ServerPlayer player, BlockPos position, ItemStack deposited) {
+            if (providerId == null || player == null || position == null || deposited == null || deposited.isEmpty()) {
+                return WriteResult.NOTHING;
+            }
+            ServerLevel level = player.serverLevel();
+            // What placementEnd's suppliers read, kept for the row (each is set only when its gate is reached).
+            AuditBlockLocations.Frame[] frame = {null};
+            AuditLocation[] location = {null};
+            ActorProvenance[] actor = {null};
+            PlacementEnd end = placementEnd(
+                    () -> AdapterFailSafe.active(key),
+                    CommandPresence::inCommand,
+                    () -> liveActor(player),
+                    () -> ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT),
+                    () -> frame[0] = level == null ? null : AuditBlockLocations.capture(level, position).orElse(null),
+                    () -> {
+                        Optional<AuditLocation> current = frame[0].currentLocation();
+                        location[0] = current.orElse(null);
+                        return current;
+                    },
+                    () -> EventTrailManager.getInstance().admitCapture(),
+                    () -> (actor[0] = NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null)
+                            .orElse(null)) != null);
+            if (end != PlacementEnd.WRITE) {
+                if (end.reason != null) AdapterFailSafe.invalid(key, PLACEMENT_SITE, end.reason);
+                return end == PlacementEnd.NOT_READY ? WriteResult.NOT_READY : WriteResult.NOTHING;
+            }
+            BlockState liveState = level.getBlockState(position);
+            // The same call and arguments as the removal paths' preimage, so the block is named as there.
+            BlockAuditPreimage preimage = BlockAuditPreimage.capture(
+                    System.currentTimeMillis(),
+                    level,
+                    position,
+                    liveState,
+                    EventTrailManager.getInstance().canAcceptAuditWrite());
+            RowContext context = new RowContext(
+                    actor[0],
+                    player.getUUID(),
+                    player.getGameProfile().getName(),
+                    preimage,
+                    liveState,
+                    location[0],
+                    providerId,
+                    EventTrailManager.getInstance().canAcceptAuditWrite());
+            List<AuditRecord> rows = assemblePlacement(deposited, context);
+            if (rows.isEmpty()) return WriteResult.NOTHING;
+            // Admitted above, so the group is not counted twice by a second readiness gate.
+            return publish(key, rows, () -> true);
         }
 
         /**
@@ -1654,6 +1861,11 @@ public final class PartRemovalAuditBridge {
             try {
                 // An action left open from an earlier tick (M2) collects nothing; the next begin drops it.
                 if (level.getServer() == null || level.getServer().getTickCount() != action.handle.tick) return;
+                // FU-058: an item entity that joins while a command runs marks the action, which writes nothing.
+                if (CommandPresence.inCommand()) {
+                    action.commandSeen = true;
+                    return;
+                }
                 // Review r3 m-4: one item entity delivered twice is counted once.
                 if (PartRemovalItemCollector.alreadyCounted(action.collected, entity)) return;
                 ServerPlayer player = action.player;
@@ -1770,6 +1982,10 @@ public final class PartRemovalAuditBridge {
         Map<InventoryItemIdentity, Long> totalsAtOpen;
         /** F6: the bridge's own save of the block entity at open, taken only when the preimage kept none; or null. */
         CompoundTag savedAtOpen;
+        /** FU-058: a command was seen running inside this action (an item-entity join, a family hook, a join). */
+        boolean commandSeen;
+        /** FU-058b: the command runner's entry count when the action opened ({@link CommandEntryCount}). */
+        long commandEntriesAtOpen;
 
         OpenAction(
                 ReaderSlot row,
@@ -1831,6 +2047,26 @@ public final class PartRemovalAuditBridge {
      */
     static boolean frameOpens(AuditBlockLocations.Frame frame) {
         return frame != null && frame.isCurrent();
+    }
+
+    /**
+     * FU-058 and FU-058b, the finish rule on plain values: an action writes nothing when a command was seen running
+     * inside it ({@code seenInWindow}), when the command runner was entered since the action opened
+     * ({@code entriesNow} differs from {@code entriesAtOpen}: a command that started and returned inside the window), or
+     * when a command runs now. Each later test is asked only when the earlier ones did not mask.
+     */
+    static boolean commandMasks(
+            boolean seenInWindow, long entriesAtOpen, LongSupplier entriesNow, BooleanSupplier inCommandNow) {
+        return seenInWindow || entriesNow.getAsLong() != entriesAtOpen || inCommandNow.getAsBoolean();
+    }
+
+    /**
+     * FU-058b MINOR-1: a masked action that removed nothing ({@link Ending#NOTHING}) and that no family touched ends
+     * with no line and no count, as the same click did before FU-058 (a click-reward /give on a claimed block changes
+     * nothing); every other masked action writes nothing with one {@value #COMMAND_RAN} count.
+     */
+    static boolean silentMask(Ending ending, boolean familyTouched) {
+        return ending == Ending.NOTHING && !familyTouched;
     }
 
     /**

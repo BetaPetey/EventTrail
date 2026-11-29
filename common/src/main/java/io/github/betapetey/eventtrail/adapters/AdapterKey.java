@@ -84,7 +84,14 @@ public enum AdapterKey {
     CORPSE(Kind.BRIDGE, "corpse", "Corpse"),
     YIGD(Kind.BRIDGE, "yigd", "You're in Grave Danger"),
     EPITAPHS(Kind.BRIDGE, "epitaphs", "Epitaphs"),
-    MINECOLONIES(Kind.BRIDGE, "minecolonies", "MineColonies");
+    MINECOLONIES(Kind.BRIDGE, "minecolonies", "MineColonies"),
+    /**
+     * SA-integrated-parts (Owner Q24's placement rule, build-plan :1796): the Integrated Dynamics part placement hook
+     * ({@code ItemPart.useOn}), a part put onto a cable that is already there. Its own key, appended so no earlier
+     * ordinal moves, so a changed member turns off only the placement hook, never the part reader
+     * ({@link #PARTS_INTEGRATED_DYNAMICS}). Rows leave through the part-removal bridge.
+     */
+    PARTS_INTEGRATED_DYNAMICS_PLACE(Kind.BRIDGE, "integrateddynamics", "Integrated Dynamics part placement");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

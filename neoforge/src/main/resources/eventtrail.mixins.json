@@ -9,6 +9,7 @@
     "ArsEngineCreditMixin",
     "BeingHurtStackMixin",
     "CommandEngineCreditMixin",
+    "CommandEntryCountMixin",
     "CommandExecutionScopeMixin",
     "CommonHooksMixin",
     "CompoundContainerAccessor",

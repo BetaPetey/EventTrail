@@ -125,7 +125,8 @@
     "ae2inplace.AdvAePatternPasteMixin",
     "ae2inplace.AdvAeQuantumCrafterPasteMixin",
     "ae2inplace.ApnPatternPasteMixin",
-    "gravestone.GraveStoneBlockMixin"
+    "gravestone.GraveStoneBlockMixin",
+    "integrated.IntegratedPartPlacementMixin"
   ],
   "injectors": {
     "defaultRequire": 0
