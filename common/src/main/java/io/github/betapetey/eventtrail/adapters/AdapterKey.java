@@ -9,7 +9,7 @@ import java.util.Optional;
  * <p>The OFF state, the de-duplicated skip warnings and the hook family gate
  * are kept per key, never per adapter id string, because an adapter id names a
  * behaviour path and one adapter may choose between several paths. Each of the
- * twenty menu keys belongs to exactly one specification of
+ * twenty-one menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
  * today each mod has one); the other thirty-six keys cover the
@@ -125,7 +125,9 @@ public enum AdapterKey {
     /** Vinery: the wine bottle block's own deposit and withdrawal (a direct operation). A bridge key on Vinery's mod id; no menu specification belongs to it. */
     VINERY(Kind.BRIDGE, "vinery", "Vinery wine bottles"),
     /** Snow! Real Magic: the covered-block break hook (a left-click on a snow layer that hides a plant). A bridge key on the mod's id; no menu specification belongs to it. */
-    SNOW_REAL_MAGIC(Kind.BRIDGE, "snowrealmagic", "Snow! Real Magic!");
+    SNOW_REAL_MAGIC(Kind.BRIDGE, "snowrealmagic", "Snow! Real Magic!"),
+    /** The Quark menu key, added with its held shulker box adapter. */
+    QUARK(Kind.MENU, "quark", "Quark");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

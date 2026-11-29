@@ -16,6 +16,7 @@ import io.github.betapetey.eventtrail.inventory.core.EntityBackingGuard;
 import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
 import io.github.betapetey.eventtrail.inventory.adapters.VanillaEnderChestMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.action.AuthoritativeTransactionCollector;
+import io.github.betapetey.eventtrail.inventory.action.HeldBackingStacks;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionRolePolicy;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryRoleResolver;
@@ -2218,9 +2219,15 @@ public final class UniversalContainerTracker {
                     return;
                 }
 
+                // FU-139: a held backing stack that stayed in its slot is keyed by place, not by its own components
+                // (HeldBackingStacks); every other action, and every session without one, compares the whole captures.
+                // Only this first pass is keyed: the nested pass and the escrow rule below take the whole captures, so a
+                // held stack that is itself a nested click's shell is still checked as one whole stack (FU-139 r2).
+                HeldBackingStacks.Keyed keyed = HeldBackingStacks.key(
+                        token.before.custody(), token.before.held(), after.custody(), after.held());
                 PhysicalInventoryActionCorrelator.Result result =
                         PhysicalInventoryActionCorrelator.correlate(
-                                token.before.custody(), after.custody(), session.cursorEscrow);
+                                keyed.before(), keyed.after(), session.cursorEscrow);
                 // GF-NESTED: the second pass, only after the component-exact pass rejected a click that an item-click
                 // override handled. Every row the first pass writes stays as it is.
                 PhysicalInventoryRoleResolver.Result nestedRoles = null;
@@ -2325,7 +2332,7 @@ public final class UniversalContainerTracker {
 
                 session.cursorEscrow = result.nextEscrow();
                 session.cursorRoleEscrow = roleResult.nextEscrow();
-                session.lastPlayerTotals = after.custody().player();
+                session.lastPlayerTotals = after.custody().player(); // whole: the close path compares whole captures
                 // A2-44: every transfer's evidence is built first; the action is then published once, whole.
                 List<InventoryTransactionEvidence> action = new ArrayList<>(roleResult.transfers().size());
                 for (PhysicalInventoryRoleResolver.RoleTransfer transfer : roleResult.transfers()) {
@@ -2446,11 +2453,31 @@ public final class UniversalContainerTracker {
         Snapshot playerInventory = snapshotPlayerInventory(player);
         Snapshot cursor = snapshotCursor(session.menu);
         if (!playerInventory.complete || !cursor.complete) return null;
+        List<HeldBackingStacks.Pin> held = pinHeldBacking(player, session);
         if (session.physicalLocation != null && currentPhysicalTarget(player, session).isEmpty()) return null;
         return new CapturedActionState(
                 new PhysicalInventoryActionCorrelator.Snapshot(
                         device.totals(), playerInventory.totals, cursor.totals),
-                device);
+                device,
+                held);
+    }
+
+    /**
+     * FU-139: the pins of this session's held backing stacks (see {@link HeldBackingStacks}) in the actor's own
+     * inventory at this capture. Empty for every session without an item-bound physical backing that names a held
+     * stack, and when the inventory cannot be read for it, so that action is compared whole, as before.
+     */
+    private static List<HeldBackingStacks.Pin> pinHeldBacking(ServerPlayer player, Session session) {
+        MenuPhysicalBacking backing = session.physicalBacking;
+        if (backing == null) return List.of();
+        List<ItemStack> held = HeldBackingStacks.of(backing.backingContextKind(), backing.ownershipMembers());
+        if (held.isEmpty()) return List.of();
+        try {
+            return HeldBackingStacks.pin(
+                    player.getInventory().getContainerSize(), player.getInventory()::getItem, held);
+        } catch (RuntimeException | LinkageError ignored) {
+            return List.of();
+        }
     }
 
     private static BoundedMenuInventoryView resolveContainerView(
@@ -4056,7 +4083,8 @@ public final class UniversalContainerTracker {
 
     private record CapturedActionState(
             PhysicalInventoryActionCorrelator.Snapshot custody,
-            BoundedMenuInventoryView.Capture device) {}
+            BoundedMenuInventoryView.Capture device,
+            List<HeldBackingStacks.Pin> held) {}
 
     static boolean sameBackingTarget(ContainerTarget expected, ContainerTarget current) {
         if (expected == null || current == null || !expected.stableContextKey().equals(current.stableContextKey())

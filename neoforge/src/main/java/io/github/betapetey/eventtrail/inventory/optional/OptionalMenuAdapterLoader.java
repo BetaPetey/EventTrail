@@ -255,7 +255,18 @@ public final class OptionalMenuAdapterLoader {
                     Set.of("fuzs.netherchested.world.inventory.NetherChestMenu"),
                     false,
                     "netherchested-",
-                    "io.github.betapetey.eventtrail.inventory.adapters.netherchested.NetherChestedMenuAdapter"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.netherchested.NetherChestedMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.QUARK,
+                    "quark",
+                    "Quark",
+                    "4.1-488",
+                    Map.of(),
+                    "Quark 4.1-488 Held Shulker Box menu: the held box's 27 cells over its container, re-proven at every action",
+                    Set.of("org.violetmoon.quark.content.management.inventory.HeldShulkerBoxMenu"),
+                    false,
+                    "quark-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkHeldShulkerMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();
@@ -293,7 +304,7 @@ public final class OptionalMenuAdapterLoader {
     }
 
     /**
-     * Read-only current state of all adapter keys (the 20 menu keys and the bridge and location keys):
+     * Read-only current state of all adapter keys (the 21 menu keys and the bridge and location keys):
      * the published startup decision with every key the fail-safe switched OFF since server start merged
      * in as its OFF state. Obtaining it never emits warnings.
      */

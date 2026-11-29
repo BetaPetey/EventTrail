@@ -91,6 +91,7 @@ io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageMen
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageMenuAdapter	pocketstorage	pocketstorage	adapter
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageOpening	pocketstorage	pocketstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageOperations	pocketstorage	pocketstorage	support
+io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkHeldShulkerMenuAdapter	quark	quark	adapter
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageMenuAdapter	refinedstorage	refinedstorage	adapter
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageMobileMenuAccess	refinedstorage	refinedstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStoragePhysicalMenuAccess	refinedstorage	refinedstorage	support
