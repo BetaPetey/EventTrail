@@ -1,23 +1,40 @@
 package io.github.betapetey.eventtrail.inventory.core;
 
+import io.github.betapetey.eventtrail.inventory.adapters.StandardPhysicalMenuAdapter;
+import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBacking;
+import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
 import io.github.betapetey.eventtrail.mixin.CompoundContainerAccessor;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.capabilities.Capabilities;
+import net.neoforged.neoforge.items.IItemHandler;
+import net.neoforged.neoforge.items.SlotItemHandler;
+import net.neoforged.neoforge.items.wrapper.InvWrapper;
+
+import java.lang.reflect.Modifier;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Resolves one physical inventory from the complete bounded menu instead of
@@ -35,6 +52,9 @@ public final class WholeMenuPhysicalTargetResolver {
                     .thenComparingInt(position -> position.getY())
                     .thenComparingInt(position -> position.getZ());
 
+    private static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
+            "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove");
+
     private WholeMenuPhysicalTargetResolver() {}
 
     public static Optional<ResolvedTarget> resolve(
@@ -43,6 +63,13 @@ public final class WholeMenuPhysicalTargetResolver {
             Level level,
             BlockPos interactedPosition,
             int maximumSlots) {
+        return resolveLegacy(menu, playerInventory, level, interactedPosition, maximumSlots)
+                .or(() -> resolveOwnedBlock(menu, playerInventory, level, interactedPosition, maximumSlots, failure -> {}));
+    }
+
+    /** The original container/compound route, also used for exact adapter matching. */
+    public static Optional<ResolvedTarget> resolveLegacy(AbstractContainerMenu menu, Inventory playerInventory,
+            Level level, BlockPos interactedPosition, int maximumSlots) {
         return resolve(menu, playerInventory, level, interactedPosition, maximumSlots,
                 WholeMenuPhysicalTargetResolver::compoundMembers);
     }
@@ -99,6 +126,190 @@ public final class WholeMenuPhysicalTargetResolver {
                 positions.size() == 1
                         ? BackingContextKind.WORLD_BLOCK
                         : BackingContextKind.COMPOUND_BLOCK));
+    }
+
+    /** Proves the standard fallback only after exact adapters have declined the menu. */
+    public static Optional<ResolvedTarget> resolveOwnedBlock(AbstractContainerMenu menu, Inventory playerInventory,
+            Level level, BlockPos position, int maximumSlots, Consumer<Throwable> failureReporter) {
+        if (!boundedMenu(menu, playerInventory, maximumSlots) || level == null || position == null) {
+            return Optional.empty();
+        }
+        BlockEntity owner;
+        try {
+            if (!level.hasChunkAt(position)) return Optional.empty();
+            owner = level.getBlockEntity(position);
+            if (!isCurrentMember(owner, level, position, owner)) return Optional.empty();
+        } catch (RuntimeException | LinkageError | StackOverflowError unavailable) {
+            // No owner reached the proof. The original declined-menu path still owns this lookup failure.
+            return Optional.empty();
+        }
+        try {
+            return describeOwned(menu, playerInventory, owner, OwnedBackingProof.blockProof(owner, failureReporter))
+                    .map(owned -> new ResolvedTarget(null, List.of(owner), List.of(position.immutable()),
+                            position, blockKey(level, position), BackingContextKind.WORLD_BLOCK, owned));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            failureReporter.accept(failure);
+            return Optional.empty();
+        }
+    }
+
+    /** The interacted object or its vanilla inventory capability must be the owner of every real slot. */
+    public static Optional<ResolvedTarget> resolveOwnedEntity(AbstractContainerMenu menu, Inventory playerInventory,
+            Level level, Entity entity, int maximumSlots, Consumer<Throwable> failureReporter) {
+        return resolveOwnedEntity(menu, playerInventory, level, entity, maximumSlots, failureReporter,
+                owner -> owner.getCapability(Capabilities.ItemHandler.ENTITY));
+    }
+
+    static Optional<ResolvedTarget> resolveOwnedEntity(AbstractContainerMenu menu, Inventory playerInventory,
+            Level level, Entity entity, int maximumSlots, Consumer<Throwable> failureReporter,
+            Function<Entity, IItemHandler> capability) {
+        if (!boundedMenu(menu, playerInventory, maximumSlots) || !(level instanceof ServerLevel serverLevel)
+                || entity == null) return Optional.empty();
+        try {
+            var uuid = entity.getUUID();
+            BlockPos position = entity.blockPosition().immutable();
+            if (uuid == null || entity.level() != level || entity.isRemoved() || !entity.isAlive()
+                    || !level.hasChunkAt(position) || serverLevel.getEntity(uuid) != entity) return Optional.empty();
+            Container store;
+            if (entity instanceof ContainerEntity container) {
+                // Reading a vehicle's pending loot can generate its inventory.
+                if (container.getLootTable() != null) return Optional.empty();
+                store = container;
+            } else {
+                IItemHandler handler = capability.apply(entity);
+                if (handler == null || handler.getClass() != InvWrapper.class) return Optional.empty();
+                store = ((InvWrapper) handler).getInv();
+                if (!(store instanceof SimpleContainer)) return Optional.empty();
+            }
+            return describeOwned(menu, playerInventory, entity, OwnedBackingProof.entityProof(entity, store, failureReporter))
+                    .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
+                            "eventtrail:entity:" + uuid, BackingContextKind.ENTITY_BOUND, owned));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            failureReporter.accept(failure);
+            return Optional.empty();
+        }
+    }
+
+    private static boolean boundedMenu(AbstractContainerMenu menu, Inventory inventory, int maximumSlots) {
+        return menu != null && inventory != null && maximumSlots > 0 && !menu.slots.isEmpty()
+                && menu.slots.size() <= maximumSlots && menu.slots.size() <= MenuInventoryLimits.MAX_MENU_DESCRIPTORS;
+    }
+
+    private static String blockKey(Level level, BlockPos pos) {
+        return level.dimension().location() + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ();
+    }
+
+    private static Optional<OwnedMenu> describeOwned(AbstractContainerMenu menu, Inventory inventory, Object owner,
+            OwnedBackingProof.Inspection proof) {
+        var declared = new ArrayList<MenuPhysicalBacking.DeclaredSlot>();
+        var backings = new ArrayList<ProjectedBacking>();
+        var byLeaf = new IdentityHashMap<Object, ProjectedBacking>();
+        var windows = new IdentityHashMap<Object, Boolean>();
+        var originalCells = new ArrayList<OwnedBackingProof.Cell>();
+        var actualSlots = new IdentityHashMap<Slot, Boolean>();
+        int projectedCells = 0;
+        int examinedCells = 0;
+        for (int index = 0; index < menu.slots.size(); index++) {
+            Slot slot = menu.slots.get(index);
+            if (slot == null || slot.container == null || actualSlots.put(slot, true) != null) return Optional.empty();
+            if (slot.container == inventory || OpeningPlayerSlots.isOpeningPlayerSlot(slot, inventory)) {
+                declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.PLAYER, Optional.empty()));
+                continue;
+            }
+            if (slot.container instanceof Inventory || !nativeSlotAccess(slot)) return Optional.empty();
+            Object store = slot instanceof SlotItemHandler itemSlot ? itemSlot.getItemHandler() : slot.container;
+            var result = proof.prove(store);
+            if (!result.accepted()) {
+                if (result.refusal() != OwnedBackingProof.Refusal.NO_OWNER_FIELD
+                        || StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, false) != InventorySlotRole.GHOST_FILTER) {
+                    return Optional.empty();
+                }
+                declared.add(new MenuPhysicalBacking.DeclaredSlot(
+                        index, slot, InventorySlotRole.GHOST_FILTER, Optional.empty()));
+                continue;
+            }
+            if (windows.put(store, true) == null) {
+                examinedCells += result.cells().size();
+                if (examinedCells > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) return Optional.empty();
+                for (var cell : result.cells()) {
+                    var backing = byLeaf.get(cell.leaf().identity());
+                    if (backing == null) {
+                        if (byLeaf.size() >= MenuInventoryLimits.MAX_BACKING_OBJECTS) return Optional.empty();
+                        backing = new ProjectedBacking(cell.leaf());
+                        byLeaf.put(cell.leaf().identity(), backing);
+                        backings.add(backing);
+                    }
+                    if (backing.add(cell.index()) && ++projectedCells > MenuInventoryLimits.MAX_DEVICE_CUSTODY_CELLS) {
+                        return Optional.empty();
+                    }
+                }
+            }
+            int nativeIndex = slot.getSlotIndex();
+            if (nativeIndex < 0 || nativeIndex >= result.cells().size()) return Optional.empty();
+            var cell = result.cells().get(nativeIndex);
+            var backing = byLeaf.get(cell.leaf().identity());
+            int projected = backing.indices.get(cell.index());
+            var role = StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, true);
+            InventorySlotRole previousRole = backing.represented.putIfAbsent(projected, role);
+            if (previousRole != null && previousRole != role) return Optional.empty();
+            declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, role, Optional.of(
+                    new MenuSlotAccess(cell.leaf().identity(), projected, () -> cell.leaf().read(cell.index())))));
+            originalCells.add(cell);
+        }
+        if (backings.isEmpty() || backings.stream().anyMatch(
+                backing -> backing.represented.size() != backing.nativeCells.size())) return Optional.empty();
+        var description = new MenuPhysicalBacking.Description(owner,
+                backings.stream().map(ProjectedBacking::describe).toList(), declared, true);
+        return Optional.of(new OwnedMenu(description, originalCells));
+    }
+
+    private static boolean nativeSlotAccess(Slot slot) {
+        Class<?> base = slot instanceof SlotItemHandler ? SlotItemHandler.class : Slot.class;
+        for (Class<?> at = slot.getClass(); at != base; at = at.getSuperclass()) {
+            for (var method : at.getDeclaredMethods()) {
+                if (!Modifier.isStatic(method.getModifiers()) && SLOT_ACCESS.contains(method.getName())) return false;
+            }
+        }
+        return true;
+    }
+
+    private static final class ProjectedBacking {
+        private final OwnedBackingProof.Leaf leaf;
+        private final Map<Integer, Integer> indices = new HashMap<>();
+        private final Map<Integer, InventorySlotRole> represented = new HashMap<>();
+        private final List<Integer> nativeCells = new ArrayList<>();
+
+        ProjectedBacking(OwnedBackingProof.Leaf leaf) { this.leaf = leaf; }
+
+        boolean add(int cell) {
+            if (indices.putIfAbsent(cell, nativeCells.size()) != null) return false;
+            nativeCells.add(cell);
+            return true;
+        }
+
+        MenuPhysicalBacking.Backing describe() {
+            var cells = List.copyOf(nativeCells);
+            return new MenuPhysicalBacking.Backing(leaf.identity(), cells.size(), index -> leaf.read(cells.get(index)));
+        }
+    }
+
+    public record OwnedMenu(MenuPhysicalBacking.Description description, List<OwnedBackingProof.Cell> nativeCells) {
+        public OwnedMenu {
+            nativeCells = List.copyOf(nativeCells);
+        }
+
+        public boolean sameNativeCells(OwnedMenu next) {
+            if (description.ownerIdentity() != next.description.ownerIdentity()
+                    || nativeCells.size() != next.nativeCells.size()) return false;
+            for (int index = 0; index < nativeCells.size(); index++) {
+                var a = nativeCells.get(index);
+                var b = next.nativeCells.get(index);
+                if (a.index() != b.index() || a.leaf().identity() != b.leaf().identity()
+                        || a.leaf().contentsIdentity() != b.leaf().contentsIdentity()
+                        || a.leaf().size() != b.leaf().size()) return false;
+            }
+            return true;
+        }
     }
 
     static boolean isCurrentMember(
@@ -174,9 +385,17 @@ public final class WholeMenuPhysicalTargetResolver {
             List<BlockPos> canonicalBackingPositions,
             BlockPos accessPosition,
             String stableContextKey,
-            BackingContextKind backingContextKind) {
+            BackingContextKind backingContextKind,
+            OwnedMenu ownedMenu) {
+        public ResolvedTarget(Container backingContainer, List<BlockEntity> ownershipMembers,
+                List<BlockPos> canonicalBackingPositions, BlockPos accessPosition, String stableContextKey,
+                BackingContextKind backingContextKind) {
+            this(backingContainer, ownershipMembers, canonicalBackingPositions, accessPosition,
+                    stableContextKey, backingContextKind, null);
+        }
+
         public ResolvedTarget {
-            backingContainer = Objects.requireNonNull(backingContainer, "backingContainer");
+            if (ownedMenu == null) Objects.requireNonNull(backingContainer, "backingContainer");
             ownershipMembers = List.copyOf(ownershipMembers);
             canonicalBackingPositions = List.copyOf(canonicalBackingPositions);
             if (canonicalBackingPositions.isEmpty()) {

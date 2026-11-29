@@ -40,6 +40,16 @@ public final class PhysicalContainerLocationBinding {
         return capture(level, nativeTarget, ownershipMembers, currentBacking, AuditBlockLocations::capture);
     }
 
+    public static Optional<PhysicalContainerLocationBinding> captureEntity(Level level, ContainerTarget nativeTarget,
+            BooleanSupplier entityGuard) {
+        if (level == null || nativeTarget == null || entityGuard == null || !nativeTarget.hasAccessPosition()
+                || nativeTarget.accessKind() != AccessKind.PHYSICAL
+                || nativeTarget.backingContextKind() != BackingContextKind.ENTITY_BOUND) return Optional.empty();
+        var result = new PhysicalContainerLocationBinding(level, nativeTarget, List.of(), entityGuard,
+                false, nativeTarget.stableContextKey());
+        return result.currentTarget().isPresent() ? Optional.of(result) : Optional.empty();
+    }
+
     static Optional<PhysicalContainerLocationBinding> capture(Level level, ContainerTarget nativeTarget,
             List<?> ownershipMembers, BooleanSupplier currentBacking,
             BiFunction<Level, BlockPos, Optional<AuditBlockLocations.Frame>> captureFrame) {
@@ -95,6 +105,7 @@ public final class PhysicalContainerLocationBinding {
         if (!nativeAuthorityValid) return Optional.empty();
         try {
             if (!currentBacking.getAsBoolean()) return invalidate();
+            if (nativeTarget.backingContextKind() == BackingContextKind.ENTITY_BOUND) return Optional.of(nativeTarget);
             var anchors = new HashSet<BlockPos>();
             AuditLocation access = null;
             for (Member member : members) {
@@ -129,6 +140,7 @@ public final class PhysicalContainerLocationBinding {
 
     /** Original access becomes permanently uncloseable after any observed authority/pose loss. */
     public BooleanSupplier accessGuard() {
+        if (nativeTarget.backingContextKind() == BackingContextKind.ENTITY_BOUND) return currentBacking;
         var opening = currentTarget();
         if (opening.isEmpty()) return () -> false;
         try {

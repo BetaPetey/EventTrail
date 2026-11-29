@@ -1,0 +1,389 @@
+package io.github.betapetey.eventtrail.inventory.core;
+
+import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
+import net.minecraft.core.NonNullList;
+import net.minecraft.world.Container;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.entity.vehicle.ContainerEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.items.IItemHandler;
+import net.neoforged.neoforge.items.ItemStackHandler;
+import net.neoforged.neoforge.items.wrapper.CombinedInvWrapper;
+import net.neoforged.neoforge.items.wrapper.InvWrapper;
+import net.neoforged.neoforge.items.wrapper.RangedWrapper;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
+
+/** Bounded, server-thread-only evidence that a slot exposes an owner's own item cells. */
+public final class OwnedBackingProof {
+    static final int MAX_FIELDS = 32;
+    static final int MAX_REGISTERED = 1024;
+    private static final int MAX_OWNERS_PER_STORE = 8;
+    private static final int MAX_WRAPPER_DEPTH = 8;
+    private static final int MAX_CELLS = MenuInventoryLimits.MAX_DEVICE_CUSTODY_CELLS;
+    private static final Set<String> HANDLER_ACCESS = Set.of("getSlots", "getStackInSlot", "setStackInSlot",
+            "insertItem", "extractItem");
+    private static final Set<String> CONTAINER_ACCESS = Set.of("getContainerSize", "getItem", "setItem",
+            "getItems", "removeItem", "removeItemNoUpdate", "clearContent");
+    private static final Logger LOGGER = LogManager.getLogger(OwnedBackingProof.class);
+    private static RateLimitedDiagnosticGate sharedWarning = new RateLimitedDiagnosticGate(60_000);
+    private static final Map<StoreReference, Registration> REGISTRY = new HashMap<>();
+    private static final ReferenceQueue<Object> COLLECTED_STORES = new ReferenceQueue<>();
+
+    private OwnedBackingProof() {}
+
+    public enum Kind { HANDLER, CONTAINER }
+
+    public enum Refusal {
+        OWNER_NOT_CURRENT, NO_OWNER_FIELD, INACCESSIBLE_FIELD, UNKNOWN_STORE, INVALID_WINDOW,
+        LIMIT, SHARED_LEAF, READ_FAILED
+    }
+
+    public record Leaf(Object identity, Kind kind, int size, Object owner, Object contentsIdentity) {
+        public ItemStack read(int cell) {
+            return kind == Kind.HANDLER ? ((IItemHandler) identity).getStackInSlot(cell)
+                    : ((Container) identity).getItem(cell);
+        }
+    }
+
+    public record Cell(Leaf leaf, int index) {}
+
+    public record Result(List<Cell> cells, Refusal refusal) {
+        public Result {
+            cells = List.copyOf(cells);
+        }
+        public boolean accepted() { return refusal == null; }
+    }
+
+    public static Result prove(BlockEntity owner, Object store, Consumer<Throwable> failureReporter) {
+        return blockProof(owner, failureReporter).prove(store);
+    }
+
+    /** Clear the process-local authority at a server lifecycle boundary. */
+    public static void clear() {
+        REGISTRY.clear();
+        sharedWarning = new RateLimitedDiagnosticGate(60_000);
+        while (COLLECTED_STORES.poll() != null) {
+            // Discard registrations from the previous server.
+        }
+    }
+
+    static Inspection blockProof(BlockEntity owner, Consumer<Throwable> reporter) {
+        return blockProof(owner, reporter, Field::get);
+    }
+
+    static Inspection blockProof(BlockEntity owner, Consumer<Throwable> reporter, OwnerFieldReader reader) {
+        return new Inspection(owner, reporter, null, reader);
+    }
+
+    static Inspection entityProof(Object owner, Container container, Consumer<Throwable> reporter) {
+        return new Inspection(owner, reporter, container, Field::get);
+    }
+
+    @FunctionalInterface
+    interface OwnerFieldReader {
+        Object read(Field field, Object owner) throws IllegalAccessException;
+    }
+
+    static final class Inspection {
+        private final Object owner;
+        private final Consumer<Throwable> reporter;
+        private final Container entityContainer;
+        private final OwnerFieldReader fieldReader;
+        private final Map<Object, Boolean> held = new IdentityHashMap<>();
+        private final Map<Object, Result> checked = new IdentityHashMap<>();
+        private final Map<Object, List<Cell>> windows = new IdentityHashMap<>();
+        private final Map<Object, Object> leavesByContents = new IdentityHashMap<>();
+        private boolean initialized;
+        private Refusal invalid;
+
+        private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer,
+                OwnerFieldReader fieldReader) {
+            this.owner = owner;
+            this.reporter = reporter;
+            this.entityContainer = entityContainer;
+            this.fieldReader = fieldReader;
+        }
+
+        Result prove(Object store) {
+            if (invalid != null) return refused(invalid);
+            if (checked.containsKey(store)) return checked.get(store);
+            try {
+                if (!initialized) {
+                    if (entityContainer == null) {
+                        if (!(owner instanceof BlockEntity block) || !isLive(block)) {
+                            throw new Rejected(Refusal.OWNER_NOT_CURRENT);
+                        }
+                        inspectFields(block);
+                    } else {
+                        held.put(entityContainer, true);
+                    }
+                    initialized = true;
+                }
+                List<Cell> cells = expand(store, 0);
+                Result result = new Result(cells, null);
+                checked.put(store, result);
+                return result;
+            } catch (Rejected refusal) {
+                Result result = refused(refusal.reason);
+                checked.put(store, result);
+                return result;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
+                invalid = Refusal.READ_FAILED;
+                reporter.accept(failure);
+                return refused(invalid);
+            }
+        }
+
+        private void inspectFields(BlockEntity block) throws ReflectiveOperationException, Rejected {
+            int fields = 0;
+            for (Class<?> at = block.getClass(); at != BlockEntity.class; at = at.getSuperclass()) {
+                for (Field field : at.getDeclaredFields()) {
+                    Class<?> type = field.getType();
+                    if (Modifier.isStatic(field.getModifiers()) || !(IItemHandler.class.isAssignableFrom(type)
+                            || Container.class.isAssignableFrom(type))) continue;
+                    if (++fields > MAX_FIELDS) throw new Rejected(Refusal.LIMIT);
+                    if (!field.trySetAccessible()) throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+                    Object value;
+                    try {
+                        value = fieldReader.read(field, block);
+                    } catch (IllegalAccessException inaccessible) {
+                        throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+                    }
+                    collectHeld(value, 0);
+                }
+            }
+        }
+
+        private void collectHeld(Object value, int depth) throws ReflectiveOperationException, Rejected {
+            if (value == null || held.containsKey(value)) return;
+            if (depth >= MAX_WRAPPER_DEPTH || held.size() >= MAX_CELLS) throw new Rejected(Refusal.LIMIT);
+            held.put(value, true);
+            Class<?> type = value.getClass();
+            if (type == InvWrapper.class) {
+                collectHeld(((InvWrapper) value).getInv(), depth + 1);
+            } else if (type == RangedWrapper.class) {
+                collectHeld(readField(type, "compose", value), depth + 1);
+            } else if (type == CombinedInvWrapper.class) {
+                Object[] parts = (Object[]) readField(type, "itemHandler", value);
+                if (parts.length > MAX_CELLS) throw new Rejected(Refusal.LIMIT);
+                for (Object part : parts) collectHeld(part, depth + 1);
+            }
+        }
+
+        private List<Cell> expand(Object value, int depth) throws ReflectiveOperationException, Rejected {
+            if (value == null) throw new Rejected(Refusal.UNKNOWN_STORE);
+            if (depth >= MAX_WRAPPER_DEPTH || windows.size() >= MAX_CELLS) throw new Rejected(Refusal.LIMIT);
+            List<Cell> cached = windows.get(value);
+            if (cached != null) return cached;
+            Class<?> type = value.getClass();
+            List<Cell> cells;
+            if (type == InvWrapper.class) {
+                cells = expand(((InvWrapper) value).getInv(), depth + 1);
+            } else if (type == RangedWrapper.class) {
+                int first = (int) readField(type, "minSlot", value);
+                int size = ((RangedWrapper) value).getSlots();
+                List<Cell> all = expand(readField(type, "compose", value), depth + 1);
+                if (first < 0 || size < 1 || first > all.size() || size > all.size() - first) {
+                    throw new Rejected(Refusal.INVALID_WINDOW);
+                }
+                cells = List.copyOf(all.subList(first, first + size));
+            } else if (type == CombinedInvWrapper.class) {
+                cells = combinedCells((CombinedInvWrapper) value, depth);
+            } else {
+                Leaf leaf = leaf(value);
+                cells = new ArrayList<>(leaf.size());
+                for (int index = 0; index < leaf.size(); index++) cells.add(new Cell(leaf, index));
+                cells = List.copyOf(cells);
+            }
+            windows.put(value, cells);
+            return cells;
+        }
+
+        private List<Cell> combinedCells(CombinedInvWrapper wrapper, int depth)
+                throws ReflectiveOperationException, Rejected {
+            Object[] parts = (Object[]) readField(CombinedInvWrapper.class, "itemHandler", wrapper);
+            int[] ends = (int[]) readField(CombinedInvWrapper.class, "baseIndex", wrapper);
+            if (parts.length < 1 || parts.length > MAX_CELLS || parts.length != ends.length) {
+                throw new Rejected(Refusal.INVALID_WINDOW);
+            }
+            List<Cell> cells = new ArrayList<>();
+            for (int part = 0; part < parts.length; part++) {
+                List<Cell> section = expand(parts[part], depth + 1);
+                if (section.size() > MAX_CELLS - cells.size()) throw new Rejected(Refusal.LIMIT);
+                cells.addAll(section);
+                if (ends[part] != cells.size()) throw new Rejected(Refusal.INVALID_WINDOW);
+            }
+            if (wrapper.getSlots() != cells.size()) throw new Rejected(Refusal.INVALID_WINDOW);
+            return List.copyOf(cells);
+        }
+
+        private Leaf leaf(Object value) throws ReflectiveOperationException, Rejected {
+            Kind kind;
+            int size;
+            Object contents;
+            if (!held.containsKey(value)) throw new Rejected(Refusal.NO_OWNER_FIELD);
+            if (value instanceof ItemStackHandler handler
+                    && isPlainLeaf(handler, ItemStackHandler.class, HANDLER_ACCESS, owner)) {
+                kind = Kind.HANDLER;
+                size = handler.getSlots();
+                contents = readField(ItemStackHandler.class, "stacks", handler);
+            } else if (value instanceof SimpleContainer container
+                    && isPlainLeaf(container, SimpleContainer.class, CONTAINER_ACCESS, owner)) {
+                kind = Kind.CONTAINER;
+                size = container.getContainerSize();
+                contents = readField(SimpleContainer.class, "items", container);
+            } else if (value == entityContainer && value == owner && value instanceof ContainerEntity container) {
+                kind = Kind.CONTAINER;
+                size = container.getContainerSize();
+                contents = container.getItemStacks();
+            } else {
+                throw new Rejected(Refusal.UNKNOWN_STORE);
+            }
+            // The plain implementations read this exact list. A subclass can forward to a different inventory.
+            if (contents == null || contents.getClass() != NonNullList.class) throw new Rejected(Refusal.UNKNOWN_STORE);
+            if (size < 1 || size > MAX_CELLS) throw new Rejected(Refusal.LIMIT);
+            Object previous = leavesByContents.putIfAbsent(contents, value);
+            if (previous != null && previous != value) throw new Rejected(Refusal.SHARED_LEAF);
+            if (owner instanceof BlockEntity block) {
+                register(value, value.getClass(), block);
+                if (contents != value) register(contents, value.getClass(), block);
+            }
+            return new Leaf(value, kind, size, owner, contents);
+        }
+    }
+
+    private static boolean isPlainLeaf(Object leaf, Class<?> base, Set<String> access, Object owner)
+            throws ReflectiveOperationException, Rejected {
+        int fields = 0;
+        for (Class<?> at = leaf.getClass(); at != base; at = at.getSuperclass()) {
+            for (Method method : at.getDeclaredMethods()) {
+                if (!Modifier.isStatic(method.getModifiers()) && access.contains(method.getName())) return false;
+            }
+            for (Field field : at.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) continue;
+                if (++fields > MAX_FIELDS) throw new Rejected(Refusal.LIMIT);
+                if (field.getType().isPrimitive()) continue;
+                if (!field.trySetAccessible()) throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+                Object held = field.get(leaf);
+                if (held != null && held != owner && !plainValue(held)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean plainValue(Object value) {
+        return value instanceof String || value instanceof Boolean || value instanceof Character
+                || value instanceof Byte || value instanceof Short || value instanceof Integer
+                || value instanceof Long || value instanceof Float || value instanceof Double || value instanceof Enum<?>;
+    }
+
+    private static Object readField(Class<?> type, String name, Object target)
+            throws ReflectiveOperationException, Rejected {
+        Field field = type.getDeclaredField(name);
+        if (!field.trySetAccessible()) throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+        return field.get(target);
+    }
+
+    private static boolean isLive(BlockEntity owner) {
+        Level level = owner.getLevel();
+        return level != null && !owner.isRemoved() && level.hasChunkAt(owner.getBlockPos())
+                && level.getBlockEntity(owner.getBlockPos()) == owner;
+    }
+
+    private static void register(Object store, Class<?> leafClass, BlockEntity owner) throws Rejected {
+        StoreReference collected;
+        while ((collected = (StoreReference) COLLECTED_STORES.poll()) != null) REGISTRY.remove(collected);
+        StoreReference lookup = new StoreReference(store, null);
+        Registration registration = REGISTRY.get(lookup);
+        if (registration == null) {
+            if (REGISTRY.size() >= MAX_REGISTERED) {
+                REGISTRY.values().removeIf(Registration::expired);
+                if (REGISTRY.size() >= MAX_REGISTERED) throw new Rejected(Refusal.LIMIT);
+            }
+            REGISTRY.put(new StoreReference(store, COLLECTED_STORES), new Registration(owner));
+            return;
+        }
+        registration.owners.removeIf(reference -> {
+            BlockEntity previous = reference.get();
+            return previous == null || !isLive(previous);
+        });
+        if (registration.saturated) throw new Rejected(Refusal.SHARED_LEAF);
+        boolean knownOwner = registration.owners.stream().anyMatch(reference -> reference.get() == owner);
+        if (!knownOwner && registration.owners.size() < MAX_OWNERS_PER_STORE) {
+            registration.owners.add(new WeakReference<>(owner));
+        } else if (!knownOwner) {
+            registration.saturated = true;
+        }
+        if (!registration.saturated && registration.owners.size() == 1) return;
+        BlockEntity first = registration.owners.stream().map(WeakReference::get)
+                .filter(other -> other != null && other != owner).findFirst().orElse(null);
+        if (first != null) {
+            sharedWarning.acquire().ifPresent(permit -> LOGGER.warn(
+                    "Shared inventory leaf {} at {} and {}; refusing custody ({} warnings suppressed)",
+                    leafClass.getName(), first.getBlockPos(), owner.getBlockPos(), permit.suppressedSinceLastEmission()));
+        }
+        throw new Rejected(Refusal.SHARED_LEAF);
+    }
+
+    static int registeredCount() { return REGISTRY.size(); }
+
+    private static Result refused(Refusal refusal) { return new Result(List.of(), refusal); }
+
+    private static final class Registration {
+        final List<WeakReference<BlockEntity>> owners = new ArrayList<>(1);
+        boolean saturated;
+
+        Registration(BlockEntity owner) { owners.add(new WeakReference<>(owner)); }
+
+        boolean expired() {
+            return !saturated && owners.stream().noneMatch(reference -> {
+                BlockEntity owner = reference.get();
+                return owner != null && isLive(owner);
+            });
+        }
+    }
+
+    private static final class StoreReference extends WeakReference<Object> {
+        private final int hash;
+
+        StoreReference(Object store, ReferenceQueue<Object> queue) {
+            super(store, queue);
+            hash = System.identityHashCode(store);
+        }
+
+        @Override
+        public int hashCode() { return hash; }
+
+        @Override
+        public boolean equals(Object other) {
+            Object store = get();
+            return this == other || store != null && other instanceof StoreReference reference
+                    && reference.get() == store;
+        }
+    }
+
+    private static final class Rejected extends Exception {
+        final Refusal reason;
+
+        Rejected(Refusal reason) {
+            super(reason.name(), null, false, false);
+            this.reason = reason;
+        }
+    }
+}

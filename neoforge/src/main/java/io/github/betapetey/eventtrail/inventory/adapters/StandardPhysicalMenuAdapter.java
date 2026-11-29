@@ -6,10 +6,13 @@ import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
 import io.github.betapetey.eventtrail.inventory.spi.MenuAdapterContext;
 import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
+import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.BrewingStandMenu;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 
 /** Final bounded fallback for ordinary physical menu actions. */
 public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter {
@@ -64,5 +67,18 @@ public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter
             };
         }
         return InventorySlotRole.STORAGE;
+    }
+
+    /** Roles for the owner-proven path; the legacy furnace and brewing rules are unchanged. */
+    public static InventorySlotRole classifyOwnedSlot(Slot slot, boolean proven) {
+        if (proven) {
+            return slot.mayPlace(new ItemStack(Items.STONE))
+                    ? InventorySlotRole.STORAGE : InventorySlotRole.MACHINE_OUTPUT;
+        }
+        // A plain slot with a zero-cell backing cannot hold custody. An unknown
+        // slot or nonempty foreign storage provides no such proof.
+        if (slot.getClass() == Slot.class && slot.container.getClass() == SimpleContainer.class
+                && slot.container.getContainerSize() == 0) return InventorySlotRole.GHOST_FILTER;
+        return InventorySlotRole.UNKNOWN;
     }
 }

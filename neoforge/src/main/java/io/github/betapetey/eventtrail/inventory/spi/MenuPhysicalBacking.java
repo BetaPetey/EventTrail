@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.spi;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.MenuInventoryLimits;
+import io.github.betapetey.eventtrail.inventory.core.OpeningPlayerSlots;
 import io.github.betapetey.eventtrail.inventory.view.BoundedMenuInventoryView;
 import net.minecraft.world.Container;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -44,11 +45,13 @@ public final class MenuPhysicalBacking {
     private final BoundedMenuInventoryView view;
     private final String baseTargetIdentity;
     private final BackingContextKind declaredKind;
+    private final boolean ownedStandard;
     private boolean readFailureObserved;
 
     private MenuPhysicalBacking(AbstractContainerMenu menu, Container playerInventory,
             Supplier<Optional<Description>> producer, Description initial,
-            BoundedMenuInventoryView view, String baseTargetIdentity, BackingContextKind declaredKind) {
+            BoundedMenuInventoryView view, String baseTargetIdentity, BackingContextKind declaredKind,
+            boolean ownedStandard) {
         this.menu = menu;
         this.playerInventory = playerInventory;
         this.producer = producer;
@@ -56,6 +59,7 @@ public final class MenuPhysicalBacking {
         this.view = view;
         this.baseTargetIdentity = baseTargetIdentity;
         this.declaredKind = declaredKind;
+        this.ownedStandard = ownedStandard;
     }
 
     public static Optional<MenuPhysicalBacking> resolve(AbstractContainerMenu menu,
@@ -69,6 +73,16 @@ public final class MenuPhysicalBacking {
             Container playerInventory, String targetIdentity, BackingContextKind kind,
             Supplier<Optional<Description>> producer) {
         return resolveBoundCells(menu, playerInventory, targetIdentity, kind, producer, false);
+    }
+
+    /** The standard owned-leaf route also recognizes proven wrappers of the opening player's own inventory. */
+    public static Optional<MenuPhysicalBacking> resolveOwnedStandard(AbstractContainerMenu menu,
+            Container playerInventory, String targetIdentity, BackingContextKind kind,
+            Supplier<Optional<Description>> producer) {
+        if (kind != BackingContextKind.WORLD_BLOCK && kind != BackingContextKind.ENTITY_BOUND) {
+            return Optional.empty();
+        }
+        return resolveBoundCells(menu, playerInventory, targetIdentity, kind, producer, false, true);
     }
 
     /** A deliberate exact route; the ordinary resolver still rejects every SHARED_CHANNEL. */
@@ -97,6 +111,12 @@ public final class MenuPhysicalBacking {
     private static Optional<MenuPhysicalBacking> resolveBoundCells(AbstractContainerMenu menu,
             Container playerInventory, String targetIdentity, BackingContextKind kind,
             Supplier<Optional<Description>> producer, boolean exactSharedChannel) {
+        return resolveBoundCells(menu, playerInventory, targetIdentity, kind, producer, exactSharedChannel, false);
+    }
+
+    private static Optional<MenuPhysicalBacking> resolveBoundCells(AbstractContainerMenu menu,
+            Container playerInventory, String targetIdentity, BackingContextKind kind,
+            Supplier<Optional<Description>> producer, boolean exactSharedChannel, boolean ownedStandard) {
         if (menu == null || playerInventory == null || producer == null) return Optional.empty();
         if (kind == null || kind == BackingContextKind.UNKNOWN || kind == BackingContextKind.NETWORK
                 || kind == BackingContextKind.SHARED_CHANNEL && !exactSharedChannel
@@ -107,8 +127,10 @@ public final class MenuPhysicalBacking {
             Description description = declared.orElseThrow();
             if (!withinResourceBounds(menu, description)) return Optional.empty();
             String canonicalTarget = canonicalTarget(targetIdentity, description, kind);
-            Optional<BoundedMenuInventoryView> view = validate(menu, playerInventory, canonicalTarget, description);
-            return view.map(value -> new MenuPhysicalBacking(menu, playerInventory, producer, description, value, targetIdentity, kind));
+            Optional<BoundedMenuInventoryView> view = validate(
+                    menu, playerInventory, canonicalTarget, description, ownedStandard);
+            return view.map(value -> new MenuPhysicalBacking(
+                    menu, playerInventory, producer, description, value, targetIdentity, kind, ownedStandard));
         } catch (RuntimeException | LinkageError failure) {
             return Optional.empty();
         }
@@ -123,7 +145,7 @@ public final class MenuPhysicalBacking {
             if (!withinResourceBounds(menu, next)) return false;
             if (!sameBindings(initial, next)) return false;
             if (!view.targetIdentity().equals(canonicalTarget(baseTargetIdentity, next, declaredKind))) return false;
-            return validate(menu, playerInventory, view.targetIdentity(), next).isPresent();
+            return validate(menu, playerInventory, view.targetIdentity(), next, ownedStandard).isPresent();
         } catch (RuntimeException | LinkageError failure) {
             return false;
         }
@@ -171,7 +193,7 @@ public final class MenuPhysicalBacking {
     }
 
     private static Optional<BoundedMenuInventoryView> validate(AbstractContainerMenu menu,
-            Container player, String target, Description description) {
+            Container player, String target, Description description, boolean ownedStandard) {
         if (!withinResourceBounds(menu, description)) return Optional.empty();
         IdentityHashMap<Object, Backing> owners = new IdentityHashMap<>();
         IdentityHashMap<Object, boolean[]> represented = new IdentityHashMap<>();
@@ -204,11 +226,13 @@ public final class MenuPhysicalBacking {
                 if (menu.slots.get(index) != slot) return Optional.empty();
             } else if (slot.index != index) return Optional.empty();
             if (declared.role() == InventorySlotRole.UNKNOWN) return Optional.empty();
+            boolean playerSlot = slot.container == player
+                    || ownedStandard && OpeningPlayerSlots.isOpeningPlayerSlot(slot, player);
             if (declared.role() == InventorySlotRole.PLAYER) {
-                if (slot.container != player || declared.access().isPresent()) return Optional.empty();
+                if (!playerSlot || declared.access().isPresent()) return Optional.empty();
                 continue;
             }
-            if (slot.container == player) return Optional.empty();
+            if (playerSlot) return Optional.empty();
             if (declared.access().isEmpty()) {
                 if (declared.role().isRealDeviceCustody()) return Optional.empty();
                 continue;

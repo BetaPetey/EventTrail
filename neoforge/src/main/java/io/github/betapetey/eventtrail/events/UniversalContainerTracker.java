@@ -12,6 +12,8 @@ import io.github.betapetey.eventtrail.adapters.ItemsNotTrackedOpens;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.adapters.hooks.OpenActionAbort;
 import io.github.betapetey.eventtrail.inventory.adapters.StandardPhysicalMenuAdapter;
+import io.github.betapetey.eventtrail.inventory.core.EntityBackingGuard;
+import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
 import io.github.betapetey.eventtrail.inventory.adapters.VanillaEnderChestMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.action.AuthoritativeTransactionCollector;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
@@ -57,6 +59,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.CompoundContainer;
@@ -64,6 +67,7 @@ import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.MenuProvider;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HasCustomInventoryScreen;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -190,6 +194,7 @@ public final class UniversalContainerTracker {
     private static final ThreadLocal<ActionToken> ACTIVE_AUTHORITATIVE_ACTION = new ThreadLocal<>();
     private static final AtomicLong NEXT_SESSION_ID = new AtomicLong();
     private static volatile long runtimeGeneration;
+    private static final StandardPhysicalMenuAdapter STANDARD_PHYSICAL = new StandardPhysicalMenuAdapter();
     private static volatile MenuTransactionAdapterRegistry ADAPTERS =
             createAdapterRegistry(List.of());
 
@@ -211,7 +216,7 @@ public final class UniversalContainerTracker {
         exact.add(new VanillaEnderChestMenuAdapter());
         return new MenuTransactionAdapterRegistry(
                 exact,
-                new StandardPhysicalMenuAdapter(),
+                STANDARD_PHYSICAL,
                 OptionalMenuAdapterLoader::isRuntimeAdapterDisabled,
                 OptionalMenuAdapterLoader::runtimeDisabledAdapterOwnsContext,
                 OptionalMenuAdapterLoader::reportMatchFailure);
@@ -497,7 +502,7 @@ public final class UniversalContainerTracker {
         } catch (Throwable ignored) {
             label = null;
         }
-        rememberTarget(player, event.getLevel().dimension(), event.getPos(), label);
+        rememberEntityTarget(player, event.getTarget(), event.getLevel(), event.getPos(), label);
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
@@ -521,7 +526,7 @@ public final class UniversalContainerTracker {
         } catch (Throwable ignored) {
             label = null;
         }
-        rememberTarget(player, event.getLevel().dimension(), event.getPos(), label);
+        rememberEntityTarget(player, event.getTarget(), event.getLevel(), event.getPos(), label);
     }
 
     /**
@@ -568,7 +573,7 @@ public final class UniversalContainerTracker {
         Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> physical =
                 recent == null
                         ? Optional.empty()
-                        : WholeMenuPhysicalTargetResolver.resolve(
+                        : WholeMenuPhysicalTargetResolver.resolveLegacy(
                                 menu,
                                 player.getInventory(),
                                 player.level(),
@@ -599,6 +604,9 @@ public final class UniversalContainerTracker {
                 return;
             }
             if (!selection.selected()) {
+                // ob-fix-01 (MINOR-2): only an opened owned session returns here. A refused or failed proof (its
+                // failure counted once where it was caught) goes on to the base's rows and counts below.
+                if (openOwnedPhysical(player, menu, recent, accessTracking)) return;
                 // Own-slot "opened" line (Owner decision A, 11-14): no adapter and no vanilla handling takes this
                 // screen (NO_MATCH). Only a screen proven to be the clicked block's gets OPEN/CLOSE rows marked "items
                 // not tracked"; any other gets no row and a count, as an unresolved target before.
@@ -1749,6 +1757,7 @@ public final class UniversalContainerTracker {
         MovingStorageEpoch.resetRuntime();
         AdapterFamilyMisses.reset();
         ItemsNotTrackedOpens.reset();
+        OwnedBackingProof.clear();
         ItemClickOverrideProof.resetRuntime();
         runtimeGeneration = Math.incrementExact(runtimeGeneration);
         if (dropped > 0) EventTrailManager.getInstance().countDroppedCaptures(dropped);
@@ -1812,10 +1821,12 @@ public final class UniversalContainerTracker {
             // throwable. The AE2, Sophisticated Backpacks and Refined Storage brackets do the same (P-1 MINOR-3).
             return null;
         }
-        if (!EventTrailManager.getInstance().admitCapture()) {
+        if (!EventTrailManager.getInstance().admitCapture()
+                || session.ownedSlotRole(clickedSlotIndex) == InventorySlotRole.GHOST_FILTER) {
             // R2-menu (lead r3, Q2 site 1): the Owner's counted not-ready skip (admitCapture counts it) is unchanged.
-            // The click is not observed, so it may move device items onto or off the cursor; the escrow is cleared
-            // and the session is marked, so no later click turns those items into a deposit or a withdrawal.
+            // Neither that skip nor a click on a non-custody control observes the cursor, so it may move device
+            // items onto or off the cursor; the escrow is cleared and the session is marked, so no later click turns
+            // those items into a deposit or a withdrawal.
             session.clearUnresolvedActionEvidence();
             session.cursorProvenanceLost = true;
             return null;
@@ -1968,8 +1979,7 @@ public final class UniversalContainerTracker {
             Map<InventoryItemIdentity, Set<InventorySlotRole>> accepting = new HashMap<>();
             for (MenuObservedSlot observed : observedSlots) {
                 Slot slot = observed.slot();
-                InventorySlotRole role = session.adapter.classifySlot(
-                        context, observed.menuSlotIndex(), slot);
+                InventorySlotRole role = physicalSlotRole(session, context, observed);
                 if (!role.isRealDeviceCustody()) continue;
                 for (Map.Entry<InventoryItemIdentity, ItemStack> probe : probes.entrySet()) {
                     Set<InventorySlotRole> roles = accepting.computeIfAbsent(
@@ -2713,14 +2723,18 @@ public final class UniversalContainerTracker {
                     .findFirst()
                     .orElse(null);
             if (clickedSlot == null) return InventorySlotRole.UNKNOWN;
-            return session.adapter.classifySlot(
-                    context,
-                    clickedSlotIndex,
-                    clickedSlot.slot());
+            return physicalSlotRole(session, context, clickedSlot);
         } catch (RuntimeException | LinkageError failure) {
             adapterFailed(session.adapter, SITE_ACTION_ROLE, failure);
             return InventorySlotRole.UNKNOWN;
         }
+    }
+
+    private static InventorySlotRole physicalSlotRole(
+            Session session, MenuAdapterContext context, MenuObservedSlot observed) {
+        InventorySlotRole ownedRole = session.ownedSlotRole(observed.menuSlotIndex());
+        return ownedRole != null ? ownedRole
+                : session.adapter.classifySlot(context, observed.menuSlotIndex(), observed.slot());
     }
 
     /**
@@ -2799,8 +2813,7 @@ public final class UniversalContainerTracker {
             if (observedSlots == null) return false;
             for (MenuObservedSlot observed : observedSlots) {
                 Slot slot = observed.slot();
-                InventorySlotRole role = token.session.adapter.classifySlot(
-                        context, observed.menuSlotIndex(), slot);
+                InventorySlotRole role = physicalSlotRole(token.session, context, observed);
                 if (!role.isRealDeviceCustody()) continue;
                 if (slot.mayPlace(probe)) acceptingDepositRoles.add(role);
                 if (slot.mayPickup(player)) extractableWithdrawalRoles.add(role);
@@ -2990,10 +3003,12 @@ public final class UniversalContainerTracker {
         }
     }
 
-    /** An entity interaction: never a block click, so it never proves an own-slot screen. */
-    private static void rememberTarget(
-            ServerPlayer player, ResourceKey<Level> dimension, BlockPos pos, String label) {
-        rememberTarget(player, dimension, pos, label, RecentTarget.NO_TICK, null, true, false);
+    /** An entity interaction cannot also prove that a block opened an own-slot screen. */
+    private static void rememberEntityTarget(ServerPlayer player, Entity entity, Level level, BlockPos pos, String label) {
+        if (!preparePlayerTracking(player)) return;
+        var interaction = new EntityInteraction(entity, entity.getUUID(), level);
+        RECENT_TARGETS.put(player.getUUID(), new RecentTarget(level.dimension(), pos.immutable(), label,
+                System.currentTimeMillis(), RecentTarget.NO_TICK, null, true, false, interaction));
     }
 
     private static void rememberTarget(ServerPlayer player, ResourceKey<Level> dimension, BlockPos pos, String label,
@@ -3543,12 +3558,123 @@ public final class UniversalContainerTracker {
                 .flatMap(AuditBlockLocations.Frame::currentLocation).isPresent();
     }
 
+    /**
+     * The exact registry has already declined. Admit the new standard route only with a complete proof. Returns true
+     * only when the owned session is open; a refused or failed proof returns false, so the caller takes the base's
+     * path (the marked "items not tracked" rows, or an unresolved-target count). A failure is reported once.
+     */
+    private static boolean openOwnedPhysical(ServerPlayer player, AbstractContainerMenu menu,
+            RecentTarget recent, boolean accessTracking) {
+        if (recent == null || OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(STANDARD_PHYSICAL.adapterId())) {
+            return false;
+        }
+        Level level = player.level();
+        boolean[] proofFailed = {false};
+        Consumer<Throwable> reporter = failure -> {
+            if (!proofFailed[0]) {
+                proofFailed[0] = true;
+                reportOwnedBackingFailure(SITE_OPEN_BACKING, failure);
+            }
+        };
+        var resolved = resolveOwnedTarget(menu, player, level, recent, reporter);
+        if (resolved.isEmpty()) return false;
+        var opening = resolved.orElseThrow();
+        var owned = opening.ownedMenu();
+        Supplier<Optional<MenuPhysicalBacking.Description>> describe = () ->
+                resolveOwnedTarget(menu, player, level, recent, reporter)
+                        .filter(next -> next.backingContextKind() == opening.backingContextKind()
+                                && next.stableContextKey().equals(opening.stableContextKey())
+                                && next.accessPosition().equals(opening.accessPosition()))
+                        .map(WholeMenuPhysicalTargetResolver.ResolvedTarget::ownedMenu)
+                        .filter(owned::sameNativeCells)
+                        .map(WholeMenuPhysicalTargetResolver.OwnedMenu::description);
+        var backing = MenuPhysicalBacking.resolveOwnedStandard(menu, player.getInventory(), opening.stableContextKey(),
+                opening.backingContextKind(), describe);
+        if (backing.isEmpty()) return false;
+        MenuPhysicalBacking currentBacking = backing.orElseThrow();
+        BlockPos pos = opening.accessPosition();
+        boolean entityBound = opening.backingContextKind() == BackingContextKind.ENTITY_BOUND;
+        String label = entityBound ? interactionLabel(recent.label) : physicalContainerLabel(player, pos, recent.label);
+        ContainerTarget nativeTarget = ContainerTarget.block(level.dimension().location().toString(), pos,
+                label, opening.backingContextKind(), opening.stableContextKey());
+        BooleanSupplier samePlayer = () -> player.level() == level && player.containerMenu == menu
+                && player.serverLevel().getEntity(player.getUUID()) == player;
+        Optional<PhysicalContainerLocationBinding> location;
+        if (entityBound) {
+            BooleanSupplier guard = EntityBackingGuard.capture(nativeTarget, (ServerLevel) level,
+                    recent.entityInteraction.entity(), UniversalContainerTracker::runtimeGeneration,
+                    () -> !OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(STANDARD_PHYSICAL.adapterId()),
+                    () -> samePlayer.getAsBoolean() && !EventTrailEventHandler.isFakePlayer(player)
+                            && !player.isRemoved() && player.isAlive(),
+                    currentBacking::isCurrent, failure -> reportOwnedBackingFailure(SITE_SESSION_GUARD, failure));
+            location = PhysicalContainerLocationBinding.captureEntity(level, nativeTarget, guard);
+        } else {
+            location = PhysicalContainerLocationBinding.capture(level, nativeTarget, opening.ownershipMembers(),
+                    () -> samePlayer.getAsBoolean() && currentBacking.isCurrent());
+        }
+        if (location.isEmpty()) return false;
+        PhysicalContainerLocationBinding binding = location.orElseThrow();
+        var target = binding.currentTarget().filter(current ->
+                current.backingContextKind() == opening.backingContextKind());
+        if (target.isEmpty()) return false;
+        ContainerTarget bound = target.orElseThrow();
+        if (accessTracking) {
+            String technicalId;
+            if (entityBound) {
+                var id = BuiltInRegistries.ENTITY_TYPE.getKey(recent.entityInteraction.entity().getType());
+                technicalId = id == null ? null : id.toString();
+            } else {
+                technicalId = canonicalBlockId(player, pos);
+            }
+            if (technicalId != null) {
+                var access = ContainerTarget.block(bound.dimensionId(), bound.accessPosition(),
+                        entityBound ? label : containerAccessDisplayLabel(player, pos, recent.label),
+                        bound.backingContextKind(), bound.stableContextKey());
+                NeoForgeContainerAccessAuditBridge.observeOpen(player, menu,
+                        ContainerAccessTargetSnapshot.from(access, technicalId, STANDARD_PHYSICAL.adapterId()),
+                        binding.accessGuard());
+            } else {
+                NeoForgeContainerAccessAuditBridge.unresolvedTarget();
+            }
+        }
+        openPhysicalSession(player.getUUID(), new Session(menu, bound, null, null,
+                ObservationStrategy.ACTION_SCOPED_PHYSICAL, STANDARD_PHYSICAL, currentBacking, binding));
+        return true;
+    }
+
+    private static Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> resolveOwnedTarget(
+            AbstractContainerMenu menu, ServerPlayer player, Level level, RecentTarget recent,
+            Consumer<Throwable> reporter) {
+        EntityInteraction interaction = recent.entityInteraction;
+        if (interaction == null) {
+            return WholeMenuPhysicalTargetResolver.resolveOwnedBlock(menu, player.getInventory(), level,
+                    recent.pos, MAX_MENU_DESCRIPTORS, reporter);
+        }
+        Entity entity = interaction.entity();
+        if (interaction.level() != level || interaction.uuid() == null
+                || !interaction.uuid().equals(entity.getUUID())) return Optional.empty();
+        return WholeMenuPhysicalTargetResolver.resolveOwnedEntity(menu, player.getInventory(), level,
+                entity, MAX_MENU_DESCRIPTORS, reporter);
+    }
+
+    private static String interactionLabel(String label) {
+        return label == null || label.isBlank() ? "Container" : label;
+    }
+
+    /** Vanilla adapters have no optional fail-safe key to disable. Count and report the failed observation once. */
+    private static void reportOwnedBackingFailure(String site, Throwable failure) {
+        GuardedMenuAdapter.countFailureOnThisThread();
+        ENTRY_FAILED.acquire().ifPresent(emission -> LOGGER.warn(
+                "Standard physical menu skipped at {} ({}, {} warnings suppressed)", site,
+                EventTrailDiagnostics.safeFailureSummary(failure), emission.suppressedSinceLastEmission()));
+    }
+
     private static boolean currentPhysicalMenu(ServerPlayer player, AbstractContainerMenu menu, Level level,
             WholeMenuPhysicalTargetResolver.ResolvedTarget expected, List<Slot> originalSlots) {
         if (player.level() != level || player.serverLevel().getEntity(player.getUUID()) != player
                 || player.containerMenu != menu || menu.slots.size() != originalSlots.size()) return false;
         for (int i = 0; i < originalSlots.size(); i++) if (menu.slots.get(i) != originalSlots.get(i)) return false;
-        var current = WholeMenuPhysicalTargetResolver.resolve(menu, player.getInventory(), level,
+        var current = WholeMenuPhysicalTargetResolver.resolveLegacy(menu, player.getInventory(), level,
                 expected.accessPosition(), MAX_MENU_DESCRIPTORS);
         if (current.isEmpty()) return false;
         var target = current.orElseThrow();
@@ -3863,7 +3989,7 @@ public final class UniversalContainerTracker {
      * proves an own-slot screen.
      */
     record RecentTarget(ResourceKey<Level> dimension, BlockPos pos, String label, long whenMs,
-            long tick, String blockId, boolean itemMayOpen, boolean armed) {
+            long tick, String blockId, boolean itemMayOpen, boolean armed, EntityInteraction entityInteraction) {
         static final long NO_TICK = Long.MIN_VALUE;
         static final String CLICK_UNREAD = "?";
 
@@ -3871,13 +3997,19 @@ public final class UniversalContainerTracker {
             this(dimension, pos, label, whenMs, NO_TICK, null, true, false);
         }
 
+        RecentTarget(ResourceKey<Level> dimension, BlockPos pos, String label, long whenMs,
+                long tick, String blockId, boolean itemMayOpen, boolean armed) {
+            this(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, armed, null);
+        }
+
         RecentTarget afterItemUse() {
-            return itemMayOpen ? this : new RecentTarget(dimension, pos, label, whenMs, tick, blockId, true, armed);
+            return itemMayOpen ? this : new RecentTarget(
+                    dimension, pos, label, whenMs, tick, blockId, true, armed, entityInteraction);
         }
 
         /** r4 (re-check NIT-A): a click whose mark failed; it never proves a screen (CHECK_FAILED), the target stays. */
         RecentTarget unreadable() {
-            return new RecentTarget(dimension, pos, label, whenMs, NO_TICK, blockId, true, armed);
+            return new RecentTarget(dimension, pos, label, whenMs, NO_TICK, blockId, true, armed, entityInteraction);
         }
 
         /**
@@ -3893,6 +4025,8 @@ public final class UniversalContainerTracker {
             return new RecentTarget(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, true);
         }
     }
+
+    record EntityInteraction(Entity entity, UUID uuid, Level level) {}
 
     static final class Snapshot {
         private final Map<InventoryItemIdentity, Long> totals;
@@ -4123,6 +4257,12 @@ public final class UniversalContainerTracker {
             this.physicalLocation = physicalLocation;
             this.strategy = strategy;
             this.adapter = Objects.requireNonNull(adapter, "adapter");
+        }
+
+        private InventorySlotRole ownedSlotRole(int index) {
+            if (adapter != STANDARD_PHYSICAL || physicalBacking == null) return null;
+            var declared = physicalBacking.slots();
+            return index >= 0 && index < declared.size() ? declared.get(index).role() : InventorySlotRole.UNKNOWN;
         }
 
         private long nextActionSequence() {
