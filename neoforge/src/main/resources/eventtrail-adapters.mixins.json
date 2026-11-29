@@ -150,7 +150,14 @@
     "berrypouch.BerryPouchHarvestMixin",
     "foundation.FoundationStorageBlockMixin",
     "foundation.VineryWineBottleBlockMixin",
-    "snowrealmagic.SnowRealMagicAttackMixin"
+    "snowrealmagic.SnowRealMagicAttackMixin",
+    "mekanism.MekanismMeltdownMixin",
+    "translocators.TranslocatorsCraftingGridMixin",
+    "storageracks.StorageRacksClickMixin",
+    "storageracks.StorageRacksControllerInventoryMixin",
+    "apothicenchanting.ApothicEnchantingClickMixin",
+    "apothicenchanting.ApothicEnchantingLibraryTileMixin",
+    "apothicenchanting.ApothicEnchantingMenuRemovedMixin"
   ],
   "injectors": {
     "defaultRequire": 0

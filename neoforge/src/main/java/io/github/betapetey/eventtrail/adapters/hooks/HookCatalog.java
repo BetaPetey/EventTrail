@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.AE2;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.APOTHIC_ENCHANTING;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_CAST;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_ITEM;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BERRY_POUCH;
@@ -24,6 +25,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.FUNCTIONAL_STOR
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.GRAVESTONE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.INTEGRATED_TERMINALS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.IRONS;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.MEKANISM_MELTDOWN;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.MINING_GADGETS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.OCCULTISM;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.PARTS_ADVANCED_AE_INPLACE;
@@ -48,9 +50,11 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_ORE_EXCA
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ECOLOGICS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SNOWY_SPIRIT;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.VINERY;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_RACKS;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSLOCATORS;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 146 optional-mod hook classes (work map R4-wire; the
+ * The hook-to-key table: which adapter keys own each of the 153 optional-mod hook classes (work map R4-wire; the
  * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
  * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
  * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
@@ -62,8 +66,11 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.VINERY;
  * 137th are Stargate Journey's cover hooks, the 138th is Snowy Spirit's wreath hook class, the 139th to 141st are
  * Create: Electro Energetics' packet, panel and fuse holder hooks, the 142nd is Create Submarine's Underwater Mine
  * blast hook, the 143rd is Berry Pouch's apricorn basket harvest, row berrypouch#0, the 144th is Let's Do
- * Foundation's storage block, the 145th is Vinery's wine bottle block, row vinery#3, and the 146th is Snow! Real
- * Magic's covered-block break, row snowrealmagic#3).
+ * Foundation's storage block, the 145th is Vinery's wine bottle block, row vinery#3, the 146th is Snow! Real
+ * Magic's covered-block break, row snowrealmagic#3, the 147th is Mekanism's meltdown loop hook, the 148th is
+ * Translocators' crafting grid, row translocators#7, the 149th and 150th are Storage Racks' Insert-screen click
+ * hook and controller-inventory hook, and the 151st to 153rd are Apothic Enchanting's Enchantment Library click
+ * hook, deposit hook and close hook).
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
@@ -368,6 +375,20 @@ public final class HookCatalog {
         one(rows, VINERY, "foundation.VineryWineBottleBlockMixin");
         // Snow! Real Magic: the left-click on a snow layer that hides a plant (a direct break; no menu opens).
         one(rows, SNOW_REAL_MAGIC, "snowrealmagic.SnowRealMagicAttackMixin");
+        // Mekanism (mekanism): the fission meltdown's own block-removal loop, one neutral explosion session.
+        one(rows, MEKANISM_MELTDOWN,
+                "mekanism.MekanismMeltdownMixin");
+        // Translocators: the crafting grid's put and take (a direct operation; no menu opens).
+        one(rows, TRANSLOCATORS, "translocators.TranslocatorsCraftingGridMixin");
+        // Storage Racks (storageracks): controller Insert-screen click and inventory hooks.
+        one(rows, STORAGE_RACKS,
+                "storageracks.StorageRacksClickMixin",
+                "storageracks.StorageRacksControllerInventoryMixin");
+        // Apothic Enchanting (apothic_enchanting): Enchantment Library click, deposit and close hooks.
+        one(rows, APOTHIC_ENCHANTING,
+                "apothicenchanting.ApothicEnchantingClickMixin",
+                "apothicenchanting.ApothicEnchantingLibraryTileMixin",
+                "apothicenchanting.ApothicEnchantingMenuRemovedMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

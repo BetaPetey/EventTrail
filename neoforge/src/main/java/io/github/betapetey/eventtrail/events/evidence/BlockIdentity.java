@@ -18,18 +18,21 @@ import java.util.Set;
  *
  * <p>Q38 (Owner, 2026-11-14): "Blocks an effect removes again by itself (temporary bridge blocks, flare light, frosted
  * ice) get no place rows", applied by every scope. The list is keyed by registry id, never by a mod class, and holds
- * only ids proven from the game's own registry or the mod jar's own bytes.</p>
+ * only ids read from the game's own registry or the mod jar's own bytes.</p>
  */
 public final class BlockIdentity {
     /**
-     * Q38 excluded blocks by registry id: vanilla frosted ice (the game's own registry) and the Relics Phantom Boot
-     * bridge block (proven from the Relics jars' own block registration bytes). The Immersive Engineering flare's light
-     * block is not listed: in 12.4.2-194 the flare writes vanilla fire and places no light block, so there is nothing
-     * to exclude.
+     * Q38 excluded blocks by registry id: vanilla frosted ice (the game's own registry), the Relics Phantom Boot
+     * bridge block (proven from the Relics jars' own block registration bytes) and the Translocators crafting grid,
+     * which drops its items and removes itself once it crafts or after 2400 ticks (the id is read from the
+     * registration strings of the Translocators 2.8.0.89 jar; that the two strings form the block's id is unverified
+     * until the first launch log). The Immersive Engineering flare's light block is not listed: in 12.4.2-194 the
+     * flare writes vanilla fire and places no light block, so there is nothing to exclude.
      */
     public static final Set<ResourceLocation> EXCLUDED_BLOCK_IDS = Set.of(
             ResourceLocation.withDefaultNamespace("frosted_ice"),
-            ResourceLocation.fromNamespaceAndPath("relics", "phantom_block"));
+            ResourceLocation.fromNamespaceAndPath("relics", "phantom_block"),
+            ResourceLocation.fromNamespaceAndPath("translocators", "crafting_grid"));
 
     private BlockIdentity() {
     }

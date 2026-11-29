@@ -266,7 +266,52 @@ public final class OptionalMenuAdapterLoader {
                     Set.of("org.violetmoon.quark.content.management.inventory.HeldShulkerBoxMenu"),
                     false,
                     "quark-",
-                    "io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkHeldShulkerMenuAdapter"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkHeldShulkerMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.STORAGE_RACKS,
+                    "storageracks",
+                    "Storage Racks",
+                    "1.13-1.21.1-release",
+                    Map.of(),
+                    "Storage Racks 1.13-1.21.1-release controller Insert screen: deposits into the five insert slots, proved against the player's own loss across the click",
+                    Set.of("com.ldtteam.storageracks.inv.InsertContainer"),
+                    false,
+                    "storageracks-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.storageracks.StorageRacksMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.APOTHIC_ENCHANTING,
+                    "apothic_enchanting",
+                    "Apothic Enchanting",
+                    "1.6.4",
+                    Map.of("placebo", "9.9.4"),
+                    "Apothic Enchanting 1.6.4 with Placebo 9.9.4 Enchantment Library screen: deposits into the deposit slot, books put into and taken from the output slot, and the books handed back when the screen closes, proved against the player's own custody across the click and the close",
+                    Set.of("dev.shadowsoffire.apothic_enchanting.library.EnchLibraryContainer"),
+                    false,
+                    "apothicenchanting-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.apothicenchanting.ApothicEnchantingMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.MEGA_SHOWDOWN,
+                    "mega_showdown",
+                    "Cobblemon: Mega Showdown",
+                    "1.3.3+1.8.4+1.21.1-release",
+                    Map.of(),
+                    "Mega Showdown 1.3.3 Tera Pouch and Zygarde Cube menus: the storage slots over the menu's own container, bound to the opened item by identity, re-proven at every action",
+                    Set.of("com.github.yajatkaul.mega_showdown.screen.custom.handler.TeraPouchScreenHandler",
+                            "com.github.yajatkaul.mega_showdown.screen.custom.handler.ZygardeCubesScreenHandler"),
+                    false,
+                    "mega_showdown-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.megashowdown.MegaShowdownMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.THE_BUMBLEZONE,
+                    "the_bumblezone",
+                    "The Bumblezone",
+                    "7.17.3+1.21.1-neoforge",
+                    Map.of(),
+                    "The Bumblezone 7.17.3 Crystalline Flower screen: exact CrystallineFlowerMenu over the flower's own two stored stacks, mirror re-proven at every action",
+                    Set.of("com.telepathicgrunt.the_bumblezone.menus.CrystallineFlowerMenu"),
+                    false,
+                    "the_bumblezone-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.bumblezone.BumblezoneMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();
@@ -304,7 +349,7 @@ public final class OptionalMenuAdapterLoader {
     }
 
     /**
-     * Read-only current state of all adapter keys (the 21 menu keys and the bridge and location keys):
+     * Read-only current state of all adapter keys (the 25 menu keys and the bridge and location keys):
      * the published startup decision with every key the fail-safe switched OFF since server start merged
      * in as its OFF state. Obtaining it never emits warnings.
      */
