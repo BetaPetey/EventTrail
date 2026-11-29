@@ -47,6 +47,7 @@ import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -115,6 +116,9 @@ import java.util.stream.Stream;
  * ({@link #openMenuButton}), and around the player's item use tick and release ({@link #openUseTick},
  * {@link #openUseRelease}). Same observer, masks, row cap and rows; none of them is a use scope, and none stays open
  * past its one call: work it queues for later is outside every scope.</p>
+ *
+ * <p>GF-SCOPEACTOR: an adapter whose store method has no player asks {@link #useOnPlayerAt} which live player's own
+ * use-on click is running at that block now (read only).</p>
  *
  * <p>EventTrail's own failures are caught as {@code HookGuard} does ({@link Throwable}), so the game's call and the
  * other writers' offers always run; every failure is counted and logged through its own rate gate.</p>
@@ -1207,6 +1211,55 @@ public final class PlayerActionScopes {
         if ((kind == PlayerActionScopeRules.Kind.USE_ON || kind == PlayerActionScopeRules.Kind.GRAVE_SNEAK)
                 && frame.isClicked(key)) return true;
         return frame.destroying(key);
+    }
+
+    // ----- GF-SCOPEACTOR --------------------------------------------------------------------------------------------
+
+    /**
+     * GF-SCOPEACTOR (FU-205): the player whose own use-on click is running now at this level and position, for an
+     * adapter whose store-changing method has no player and whose only caller with one is the block's
+     * {@code useItemOn} (R5: never hooked). Read only: it opens, closes and extends no scope, keeps no touch and
+     * changes no credit rule. It answers from this thread's open scope only, so another thread, a later tick and work
+     * queued for later always get null.
+     *
+     * <p>Null unless a USE_ON scope is open on this thread, clicked in this very level at this position; no other real
+     * player's nested action and no mod's ticket work runs inside it now; its observer is not masked now (a neighbour
+     * update of another block, a chunk task, a command, an explosion removing blocks in that level); and its player
+     * is still live in that level (not removed, not disconnected, alive), in survival and not a FakePlayer. Never
+     * throws.</p>
+     *
+     * <p>The bone-meal-already-used mask and the part-removal bridge's ownership of a clicked position are left out on
+     * purpose: neither applies to its callers, and DirectStore's claim step still stops double rows.</p>
+     */
+    public static ServerPlayer useOnPlayerAt(Level level, BlockPos position) {
+        try {
+            Open open = active();
+            if (open == null) return null;
+            ServerPlayer player = open.player;
+            return useOnPlayerAt(open.frame, player, level, position, () -> externallyMasked(level),
+                    () -> !player.isRemoved() && !player.hasDisconnected() && player.isAlive()
+                            && player.level() == level
+                            && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL
+                            && !NeoForgePlayerProvenance.isSynthetic(player));
+        } catch (Throwable failure) {
+            report("scope actor", failure);
+            return null;
+        }
+    }
+
+    /**
+     * The rule on the frame alone: {@code scopePlayer} only for a USE_ON frame clicked at {@code level} (identity) and
+     * {@code position}, with no foreign handle (another real player's nested action, a mod's ticket work) and no
+     * suspension open on it now, not {@code masked}, and then {@code live} (asked last, only when all else passed).
+     */
+    static <P> P useOnPlayerAt(PlayerActionScopeFrame frame, P scopePlayer, Object level, BlockPos position,
+                               BooleanSupplier masked, BooleanSupplier live) {
+        if (frame == null || scopePlayer == null || level == null || position == null) return null;
+        if (frame.kind != PlayerActionScopeRules.Kind.USE_ON) return null;
+        if (!frame.isClicked(new PlayerActionScopeFrame.Key(level, position))) return null;
+        if (frame.foreign() || frame.suspended()) return null;
+        if (masked.getAsBoolean()) return null;
+        return live.getAsBoolean() ? scopePlayer : null;
     }
 
     /**
