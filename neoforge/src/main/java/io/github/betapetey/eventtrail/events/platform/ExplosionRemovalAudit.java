@@ -438,8 +438,8 @@ public final class ExplosionRemovalAudit {
     }
 
     /**
-     * An in-memory ticket that EventTrail itself creates inside a player's own action (GF-LAUNCH builds the creating
-     * side; nothing creates one yet). It is bound to the object it was created for through {@code live}: once that
+     * An in-memory ticket that EventTrail itself creates inside a player's own action (GF-LAUNCH's creating side is
+     * {@link NeoForgeLaunchEvidence#ticket}, for an entity it marked). It is bound to the object it was created for through {@code live}: once that
      * object is gone (restart, chunk reload, removed) the ticket answers a neutral actor. Only an exactly identified
      * player with immediate-secondary causality can be carried.
      */

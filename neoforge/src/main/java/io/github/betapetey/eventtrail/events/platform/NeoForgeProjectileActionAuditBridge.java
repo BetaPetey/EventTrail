@@ -58,20 +58,41 @@ public final class NeoForgeProjectileActionAuditBridge {
                 && context.player.server.isSameThread()
                 && !context.player.isRemoved()
                 && projectile.level() == context.player.level()
-                && !projectile.isAddedToLevel()) {
+                && !projectile.isAddedToLevel()
+                // GF-LAUNCH P2-K8: an owner set inside a victim's hit-back (a VICTIM frame or a being-hurt entry,
+                // in an attack packet say) is never proven the packet player's own.
+                && !RetaliationScope.hitBackOpen()) {
             launcherId = context.player.getUUID();
         }
         // Any unproven reassignment invalidates earlier action evidence.
         carrier.eventtrail$setActionLauncherId(launcherId);
+        // GF-LAUNCH: so does it for the launch mark (a deflection, a mod's later owner change).
+        if (launcherId == null) NeoForgeLaunchEvidence.clear(projectile);
+    }
+
+    /**
+     * GF-LAUNCH rule 1: the player of this thread's valid packet context (armed after its set, not invalidated by
+     * nesting, on his own server thread, not removed), or null. Read only.
+     */
+    static ServerPlayer actingPlayer() {
+        ActionContext context = ACTIVE_ACTION.get();
+        if (context == null || !context.armed || !context.valid) return null;
+        ServerPlayer player = context.player;
+        if (!player.server.isSameThread() || player.isRemoved()) return null;
+        return player;
     }
 
     public static boolean wasLaunchedByPlayerAction(Entity projectile, UUID playerId) {
         // Optional spell projectiles require their own accepted-cast and exact impact proof.
         if (io.github.betapetey.eventtrail.events.spells.IronsSpellAuditRuntime.isIronEntity(projectile)) return false;
         if (io.github.betapetey.eventtrail.events.spells.ArsSpellAuditRuntime.isArsEntity(projectile)) return false;
-        return projectile instanceof ProjectileActionEvidenceCarrier carrier
+        if (projectile instanceof ProjectileActionEvidenceCarrier carrier
                 && playerId != null
-                && playerId.equals(carrier.eventtrail$getActionLauncherId());
+                && playerId.equals(carrier.eventtrail$getActionLauncherId())) {
+            return true;
+        }
+        // GF-LAUNCH rule 2: a projectile child added during that player's proven projectile's own tick.
+        return projectile instanceof Projectile && NeoForgeLaunchEvidence.markedBy(projectile, playerId);
     }
 
     public static final class Boundary implements AutoCloseable {

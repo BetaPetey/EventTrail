@@ -364,14 +364,22 @@ public final class NeoForgeEntityDeathAuditBridge {
         if (spell.isPresent()) return spell.get();
         Optional<EntityKillAttribution> ars = ArsSpellAuditRuntime.resolveDamage(victim, source);
         if (ars.isPresent()) return ars.get();
-        return classifiedSource(directExtraction, causingExtraction, directUnavailable, causingUnavailable, source);
+        return classifiedSource(victim, directExtraction, causingExtraction, directUnavailable, causingUnavailable,
+                source);
     }
 
     /**
      * The last rule of {@link #attribution}: the classifier over the source's own facts. Also asked by
      * {@link #provenOwnHit}, so the last-hit proof and the death row read one rule. Counts nothing.
+     *
+     * <p>GF-LAUNCH's readers come first, only for a source with no causing entity other than the direct one, both
+     * entities read without failure and outside a command: a launch-marked direct entity (E4, E5, the unowned case),
+     * and with no direct entity either, damage inside a proven projectile's tick or a marked bolt's strike
+     * ({@link #launchCredit}). The last-hit proof passes no victim; its causing entity is always the player, so no
+     * reader applies there.</p>
      */
     private static EntityKillAttribution classifiedSource(
+            LivingEntity victim,
             EntityExtraction directExtraction,
             EntityExtraction causingExtraction,
             boolean directUnavailable,
@@ -379,6 +387,13 @@ public final class NeoForgeEntityDeathAuditBridge {
             DamageSource source) {
         Entity direct = directExtraction.entity();
         Entity causing = causingExtraction.entity();
+        // An ownerless arrow's source names the arrow itself as the causing entity (arrow(this, this)); a living
+        // entity never carries a mark, so a player or mob that is both direct and causing is never read here.
+        if (victim != null && !directUnavailable && !causingUnavailable
+                && (causing == null || causing == direct)) {
+            Optional<EntityKillAttribution> launched = launchCredit(victim, direct, source);
+            if (launched.isPresent()) return launched.get();
+        }
         boolean sameDirectAndCausing = !directUnavailable
                 && !causingUnavailable
                 && direct != null
@@ -408,6 +423,21 @@ public final class NeoForgeEntityDeathAuditBridge {
                         sameDirectAndCausing,
                         causingPlayer,
                         null));
+    }
+
+    /**
+     * GF-LAUNCH's death readers for a source with no causing entity (package-private for the reader tests). A direct
+     * entity carrying a launch mark is that player's TNT (TNT_IGNITER) or projectile (PLAYER_PROJECTILE); with no direct
+     * entity, LIGHTNING_BOLT damage in a marked bolt's strike to the struck entity (E6), and damage to the entity a
+     * proven projectile hit or an entityless explosion inside its tick (E7) are his projectile kill. The player is
+     * online and real, credited immediate-secondary; nothing reads Minecraft's kill credit (p2gf-13 F3).
+     */
+    static Optional<EntityKillAttribution> launchCredit(LivingEntity victim, Entity direct, DamageSource source) {
+        Optional<NeoForgeLaunchEvidence.Credit> credit = direct != null
+                ? NeoForgeLaunchEvidence.markedDirectCredit(direct, source)
+                : NeoForgeLaunchEvidence.entitylessCredit(victim, source);
+        return credit.map(found -> EntityKillAttribution.accountable(
+                found.kind(), playerActor(found.player(), ActorProvenance.Causality.IMMEDIATE_SECONDARY)));
     }
 
     /**
@@ -528,7 +558,7 @@ public final class NeoForgeEntityDeathAuditBridge {
         if (RetaliationScope.match(victim, direct, causing, false, false, damageTypeId, spellSource).isPresent()) {
             return false;
         }
-        EntityKillAttribution own = classifiedSource(
+        EntityKillAttribution own = classifiedSource(null,
                 new EntityExtraction(direct, false), new EntityExtraction(causing, false), false, false, source);
         EntityKillAttribution.ProvenanceKind kind = own.provenance();
         return (kind == EntityKillAttribution.ProvenanceKind.DIRECT_PLAYER
@@ -632,8 +662,9 @@ public final class NeoForgeEntityDeathAuditBridge {
             Entity direct,
             ActorProvenance causingPlayer,
             DamageSource source) {
+        // GF-LAUNCH rule 3: a PrimedTnt of a mod's type counts like vanilla TNT once GF-LAUNCH marked it.
         return direct instanceof PrimedTnt tnt
-                && tnt.getType() == EntityType.TNT
+                && (tnt.getType() == EntityType.TNT || NeoForgeLaunchEvidence.countsLikeVanillaTnt(tnt))
                 && causingPlayer != null
                 && source.is(DamageTypes.PLAYER_EXPLOSION)
                 && NeoForgeTntActionAuditBridge.wasIgnitedByPlayerAction(
@@ -646,15 +677,18 @@ public final class NeoForgeEntityDeathAuditBridge {
      * occurred inside the exact serverbound use/release packet for this same
      * player. Registry type and owner identity alone are insufficient because
      * a turret or machine may spawn even a vanilla arrow with a stored owner.
+     * GF-LAUNCH rule 1: so is a non-living effect entity (an AreaEffectCloud, EvokerFangs, an owned mod effect) whose
+     * launch mark names this causing player; never a PrimedTnt, which stays on the TNT rules.
      */
     private static boolean isProvenPlayerProjectile(
             Entity entity,
             ActorProvenance causingPlayer) {
-        return entity instanceof Projectile
-                && causingPlayer != null
-                && NeoForgeProjectileActionAuditBridge.wasLaunchedByPlayerAction(
+        return causingPlayer != null
+                && (entity instanceof Projectile
+                ? NeoForgeProjectileActionAuditBridge.wasLaunchedByPlayerAction(
                         entity,
-                        causingPlayer.playerId());
+                        causingPlayer.playerId())
+                : NeoForgeLaunchEvidence.provesEffect(entity, causingPlayer.playerId()));
     }
 
     private static IdentityCapture captureIdentity(EntityExtraction extraction) {

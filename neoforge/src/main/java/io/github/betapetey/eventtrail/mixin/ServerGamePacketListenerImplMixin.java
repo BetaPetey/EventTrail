@@ -55,7 +55,10 @@ abstract class ServerGamePacketListenerImplMixin {
     private void eventtrail$observeTntUseAction(
             ServerboundUseItemOnPacket packet,
             Operation<Void> original) {
+        // GF-LAUNCH E1: the use-on click is also a launch context (rule 1), as handleUseItem and the release are.
         try (PlayerActionScopes.Scope scope = PlayerActionScopes.openUseOn(this.player, packet);
+             NeoForgeProjectileActionAuditBridge.Boundary launch =
+                     NeoForgeProjectileActionAuditBridge.begin(this.player);
              NeoForgeTntActionAuditBridge.PacketBoundary ignored =
                      NeoForgeTntActionAuditBridge.beginPacket(
                              this.player,

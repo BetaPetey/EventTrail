@@ -40,18 +40,45 @@ public final class NeoForgeExplosionActorProvenance {
 
         if (indirect instanceof Player player
                 && exactPlayerAction(direct, player)) {
-            String sourceName = direct instanceof PrimedTnt
-                    ? "TNT"
-                    : direct instanceof Projectile
-                    ? "projectile"
-                    : "explosion";
             return playerActor(
                     player,
                     ActorProvenance.Causality.IMMEDIATE_SECONDARY,
-                    sourceName + " caused by player");
+                    sourceName(direct) + " caused by player");
+        }
+
+        // GF-LAUNCH E4 and E5: no indirect source (an ownerless mod TNT, a TraceableEntity explosive that is no
+        // PrimedTnt, an ownerless projectile), but the direct entity carries a launch mark of an online real player.
+        if (indirect == null && direct != null) {
+            Player launcher = NeoForgeLaunchEvidence.markedLauncher(direct);
+            if (launcher != null) {
+                return playerActor(
+                        launcher,
+                        ActorProvenance.Causality.IMMEDIATE_SECONDARY,
+                        sourceName(direct) + " caused by player");
+            }
+        }
+
+        // GF-LAUNCH rule 4 and E8: a null-source explosion set off inside a player's own action scope or his proven
+        // projectile's tick names him.
+        if (indirect == null && direct == null) {
+            Player actor = NeoForgeLaunchEvidence.nullSourceExplosionActor();
+            if (actor != null) {
+                return playerActor(
+                        actor,
+                        ActorProvenance.Causality.IMMEDIATE_SECONDARY,
+                        "explosion caused by player");
+            }
         }
 
         return Optional.of(neutralSource(direct));
+    }
+
+    private static String sourceName(Entity direct) {
+        return direct instanceof PrimedTnt
+                ? "TNT"
+                : direct instanceof Projectile
+                ? "projectile"
+                : "explosion";
     }
 
     /**
@@ -68,7 +95,8 @@ public final class NeoForgeExplosionActorProvenance {
 
     private static boolean exactPlayerAction(Entity direct, Player player) {
         if (direct instanceof PrimedTnt tnt) {
-            return tnt.getType() == EntityType.TNT
+            // GF-LAUNCH rule 3: a PrimedTnt of a mod's type counts like vanilla TNT once GF-LAUNCH marked it.
+            return (tnt.getType() == EntityType.TNT || NeoForgeLaunchEvidence.countsLikeVanillaTnt(tnt))
                     && NeoForgeTntActionAuditBridge.wasIgnitedByPlayerAction(
                             tnt, player.getUUID());
         }
@@ -76,7 +104,8 @@ public final class NeoForgeExplosionActorProvenance {
             return NeoForgeProjectileActionAuditBridge.wasLaunchedByPlayerAction(
                     projectile, player.getUUID());
         }
-        return false;
+        // GF-LAUNCH rule 1: an owned effect entity (EvokerFangs, a TraceableEntity explosive) marked by him.
+        return NeoForgeLaunchEvidence.provesEffect(direct, player.getUUID());
     }
 
     private static Optional<ActorProvenance> playerActor(

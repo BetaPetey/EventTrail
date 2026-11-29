@@ -2,6 +2,7 @@ package io.github.betapetey.eventtrail.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import io.github.betapetey.eventtrail.events.platform.NeoForgeLaunchEvidence;
 import io.github.betapetey.eventtrail.events.platform.PlayerActionScopes;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
@@ -30,9 +31,12 @@ abstract class PlayerActionScopeNeighbourMixin {
             boolean movedByPiston,
             Operation<Void> original) {
         boolean suspended = PlayerActionScopes.suspendForNeighbourUpdate(level, position);
+        // GF-LAUNCH: a neighbour callback inside a projectile's tick or a bolt's strike is not the launch's own work.
+        boolean launchSuspended = NeoForgeLaunchEvidence.suspendBracket();
         try {
             original.call(level, position, neighbour, from, movedByPiston);
         } finally {
+            if (launchSuspended) NeoForgeLaunchEvidence.resumeBracket();
             if (suspended) PlayerActionScopes.resume();
         }
     }

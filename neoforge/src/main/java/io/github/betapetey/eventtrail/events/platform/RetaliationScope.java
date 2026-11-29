@@ -273,6 +273,24 @@ public final class RetaliationScope {
         BEING_HURT.get().sweep();
     }
 
+    /**
+     * GF-LAUNCH (P2-K8): whether a VICTIM frame or a being-hurt entry is open on this thread, or either stack's refusal
+     * marker is up. While one is, anything added, owned or set off is a possible hit-back, so no launch mark, launch
+     * owner proof or null-source explosion credit is given. A failure answers true (nothing proven). Never throws
+     * except a {@link VirtualMachineError}.
+     */
+    static boolean hitBackOpen() {
+        try {
+            ScopeStack frames = VICTIM_FRAMES.get();
+            ScopeStack hurt = BEING_HURT.get();
+            return !frames.entries.isEmpty() || frames.refused > 0 || !hurt.entries.isEmpty() || hurt.refused > 0;
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            return true;
+        }
+    }
+
     /** Test view: this thread's open entries on each stack. */
     static int openVictimFrames() {
         return VICTIM_FRAMES.get().entries.size();

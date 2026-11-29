@@ -1,0 +1,766 @@
+package io.github.betapetey.eventtrail.events.platform;
+
+import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
+import io.github.betapetey.eventtrail.events.evidence.EntityKillAttribution;
+import io.github.betapetey.eventtrail.events.evidence.ExplosionActorProvenance;
+import io.github.betapetey.eventtrail.events.spells.ArsSpellAuditRuntime;
+import io.github.betapetey.eventtrail.events.spells.IronsSpellAuditRuntime;
+import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
+import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.DamageTypeTags;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageTypes;
+import net.minecraft.world.entity.AreaEffectCloud;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.ExperienceOrb;
+import net.minecraft.world.entity.LightningBolt;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.OwnableEntity;
+import net.minecraft.world.entity.TraceableEntity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.level.Explosion;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.neoforged.bus.api.EventPriority;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.level.ExplosionEvent;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * GF-LAUNCH (build plan Part 1 rules 1 to 4, Part 2 E1 to E8): the launch mark, the proven projectile's tick bracket
+ * and the readers that credit a launch when the damage or the explosion carries no player.
+ *
+ * <p><b>Marks.</b> A mark is written only when a non-living entity joins a level (never loaded from disk) inside a real,
+ * listed player's own action, and never on a living entity. Rule 1, inside his packet (the projectile launch context of
+ * handleUseItem, handleUseItemOn, RELEASE_USE_ITEM and handleInteract): a LightningBolt with no cause or his cause (Owner
+ * Q2); an AreaEffectCloud he owns; a PrimedTnt he owns, or an ownerless PrimedTnt of a mod type (E4) added inside his
+ * own use, use-on, player-action or interact scope; a projectile whose owner assignment the packet proved, or an
+ * ownerless projectile added inside such a scope (the unowned case); any other TraceableEntity or OwnableEntity he owns
+ * (E5, EvokerFangs). Rule 2, inside the tick bracket of his proven projectile (E3): the same kinds owned by him or by
+ * nobody (an AreaEffectCloud and an owned effect only when his), at depth 1; a depth-1 entity never opens a bracket, so
+ * proof is inherited once. A PrimedTnt mark also writes the TNT igniter mark (E2, rule 3). Masks: a command running
+ * (Q4), an explosion removing blocks in that level, a suspended, foreign or other player's GF-SCOPE frame, a hit-back
+ * (a RetaliationScope VICTIM frame or being-hurt entry open on the thread, P2-K8), and inside a bracket any
+ * neighbour-changed callback or chunk task. Item entities, experience orbs and plain entities are never marked (the
+ * turret risk). An entity with the bracket projectile's own UUID (its copy through a portal) is never its child.</p>
+ *
+ * <p><b>Bound.</b> A mark proves nothing after {@link #LAUNCH_PROOF_TICKS} game ticks, except on a PrimedTnt, whose
+ * mark lasts the entity's own life (a long fuse). A marked projectile that came to rest (one whole tick without moving)
+ * and then moved again loses its mark (build plan :896). The packet-proven projectile owner mark of
+ * {@link NeoForgeProjectileActionAuditBridge} keeps its own unbounded meaning for direct hits.</p>
+ *
+ * <p><b>Brackets.</b> The tick bracket (E3) is the {@code Entity#tick} of a depth-0 marked projectile inside the bound
+ * whose launcher is online; the strike bracket (E6) is one {@code Entity#thunderHit} of a marked bolt. Neither is ever
+ * opened for an Iron's Spells or Ars Nouveau entity. Rule 4 (E8): a null-source explosion inside the tick bracket, or
+ * inside his own unsuspended use, use-on, player-action or interact scope, names him (IMMEDIATE_SECONDARY). E7 b
+ * credits entityless explosion damage only to the entities of a vanilla explosion whose provenance rule 4 resolved to
+ * the launcher in the same bracket (read at its {@code ExplosionEvent.Detonate}).</p>
+ *
+ * <p>No kill credit ever comes from Minecraft's kill credit (p2gf-13 F3). Every hook-facing method catches
+ * {@link Throwable}, counts it and answers "not proven", so the game's call always runs.</p>
+ */
+public final class NeoForgeLaunchEvidence {
+    private static final Logger LOGGER = LogManager.getLogger("eventtrail");
+    private static final RateLimitedDiagnosticGate FAILURES = new RateLimitedDiagnosticGate(60_000);
+    private static final LongAdder NOT_CHECKED = new LongAdder();
+
+    /** The lifetime bound of a mark that is not on a PrimedTnt: one minute at 20 ticks per second. */
+    static final long LAUNCH_PROOF_TICKS = 1200L;
+    /** The depth of a child added during a proven projectile's tick (rule 2): never passed on further. */
+    static final int CHILD_DEPTH = 1;
+    /** The most entities one tick bracket notes as hit (a piercing arrow). */
+    static final int MAX_HITS = 8;
+
+    /** The scopes whose ownerless adds and null-source explosions are the player's (never an attack, a steered tick). */
+    static final Set<PlayerActionScopeRules.Kind> ACTING_SCOPES = EnumSet.of(
+            PlayerActionScopeRules.Kind.USE,
+            PlayerActionScopeRules.Kind.USE_ON,
+            PlayerActionScopeRules.Kind.PLAYER_ACTION,
+            PlayerActionScopeRules.Kind.INTERACT);
+
+    private static final ThreadLocal<Bracket> ACTIVE = new ThreadLocal<>();
+    /** Open brackets on every thread: the hot paths read this first. */
+    private static final AtomicInteger OPEN = new AtomicInteger();
+
+    private NeoForgeLaunchEvidence() {
+    }
+
+    /**
+     * Registers the join listener (LOWEST priority, cancelled joins skipped: a cancelled join added nothing) and the
+     * detonate listener of E7 b (LOWEST, so it reads the affected list every other listener left).
+     */
+    public static void register(IEventBus bus) {
+        bus.addListener(EventPriority.LOWEST, false, EntityJoinLevelEvent.class, NeoForgeLaunchEvidence::onEntityJoin);
+        bus.addListener(EventPriority.LOWEST, false, ExplosionEvent.Detonate.class, NeoForgeLaunchEvidence::onDetonate);
+    }
+
+    // ----- the rule over one join's facts ---------------------------------------------------------------------------
+
+    /** The kinds of joining entity a mark can be written on. */
+    enum Shape {
+        LIGHTNING,
+        CLOUD,
+        /** A PrimedTnt of a mod's type (rule 3, E4). */
+        MOD_PRIMED_TNT,
+        /** Vanilla {@code EntityType.TNT}. */
+        VANILLA_PRIMED_TNT,
+        PROJECTILE,
+        /** Any other non-living TraceableEntity or OwnableEntity (E5, EvokerFangs). */
+        OWNED_EFFECT,
+        /** Living entities, item entities, experience orbs and plain entities: never marked. */
+        NONE
+    }
+
+    /**
+     * Rules 1 and 2 over the facts of one join, package-private for the rule tests. {@code owner} is the entity's
+     * owner or cause at the add (null for none), {@code actor} the acting player (rule 1) or launcher (rule 2),
+     * {@code child} whether the add runs inside his proven projectile's tick bracket, {@code ownerlessAllowed} whether
+     * his own use, use-on, player-action or interact scope is open and unmasked, and {@code proven} whether the
+     * packet proved the projectile's owner assignment to him.
+     */
+    static boolean marks(Shape shape, Object owner, Object actor, boolean child, boolean ownerlessAllowed,
+                         boolean proven) {
+        if (shape == null || actor == null) return false;
+        boolean his = owner != null && owner == actor;
+        return switch (shape) {
+            case LIGHTNING -> owner == null || his;
+            case CLOUD, OWNED_EFFECT -> his;
+            case MOD_PRIMED_TNT -> his || (owner == null && (child || ownerlessAllowed));
+            case VANILLA_PRIMED_TNT -> his || (owner == null && child);
+            case PROJECTILE -> child ? owner == null || his : (his && proven) || (owner == null && ownerlessAllowed);
+            case NONE -> false;
+        };
+    }
+
+    /** Whether a mark made at {@code markedAt} still proves at {@code now} (package-private for the bound tests). */
+    static boolean withinBound(long markedAt, long now) {
+        long age = now - markedAt;
+        return age >= 0L && age <= LAUNCH_PROOF_TICKS;
+    }
+
+    static Shape shape(Entity entity) {
+        if (entity == null || entity instanceof LivingEntity || entity instanceof ItemEntity
+                || entity instanceof ExperienceOrb) {
+            return Shape.NONE;
+        }
+        if (entity instanceof LightningBolt) return Shape.LIGHTNING;
+        if (entity instanceof AreaEffectCloud) return Shape.CLOUD;
+        if (entity instanceof PrimedTnt tnt) {
+            return tnt.getType() == EntityType.TNT ? Shape.VANILLA_PRIMED_TNT : Shape.MOD_PRIMED_TNT;
+        }
+        if (entity instanceof Projectile) return Shape.PROJECTILE;
+        if (entity instanceof TraceableEntity || entity instanceof OwnableEntity) return Shape.OWNED_EFFECT;
+        return Shape.NONE;
+    }
+
+    private static Object owner(Entity entity, Shape shape) {
+        return switch (shape) {
+            case LIGHTNING -> ((LightningBolt) entity).getCause();
+            case CLOUD -> ((AreaEffectCloud) entity).getOwner();
+            case MOD_PRIMED_TNT, VANILLA_PRIMED_TNT -> ((PrimedTnt) entity).getOwner();
+            case PROJECTILE -> ((Projectile) entity).getOwner();
+            case OWNED_EFFECT -> entity instanceof TraceableEntity traceable
+                    ? traceable.getOwner()
+                    : ((OwnableEntity) entity).getOwner();
+            case NONE -> null;
+        };
+    }
+
+    // ----- the join -------------------------------------------------------------------------------------------------
+
+    static void onEntityJoin(EntityJoinLevelEvent event) {
+        try {
+            if (event.loadedFromDisk()) return;
+            observeJoin(event.getEntity(), event.getLevel());
+        } catch (Throwable failure) {
+            report("join", failure);
+        }
+    }
+
+    /** One add: clears any earlier mark, then writes one when rule 1 or rule 2 proves the add the player's own. */
+    static void observeJoin(Entity entity, Level level) {
+        if (!(entity instanceof LaunchEvidenceCarrier carrier)) return;
+        Shape shape = shape(entity);
+        if (shape == Shape.NONE) return;
+        if (carrier.eventtrail$launchPlayerId() != null) carrier.eventtrail$setLaunch(null, 0L, 0);
+        if (spellEntity(entity)) return;
+        if (!(level instanceof ServerLevel serverLevel) || !onServerThread(serverLevel)) return;
+        if (CommandCreditGuard.active() || ExplosionRemovalAudit.removingBlocksNow(level)) return;
+        // P2-K8: anything added inside a victim's hit-back is the victim's answer, never the attacker's launch.
+        if (RetaliationScope.hitBackOpen()) return;
+
+        ServerPlayer actor;
+        boolean child;
+        boolean ownerlessAllowed = false;
+        Bracket bracket = innermost();
+        if (bracket != null) {
+            // Rule 2 only inside a proven projectile's own tick, unsuspended, not disturbed after rest, in its level;
+            // a strike adds nothing, and the projectile itself (its portal copy has its UUID) is never its own child.
+            if (bracket.kind != Bracket.Kind.TICK || !bracket.proves() || bracket.self(entity)
+                    || bracket.level != level) {
+                return;
+            }
+            actor = onlinePlayer(serverLevel.getServer(), bracket.launcherId);
+            child = true;
+        } else {
+            actor = NeoForgeProjectileActionAuditBridge.actingPlayer();
+            if (actor == null || actor.level() != level) return;
+            child = false;
+            ownerlessAllowed = PlayerActionScopes.launchActor(ACTING_SCOPES) == actor;
+        }
+        if (actor == null || !realPlayer(actor) || PlayerActionScopes.masksLaunch(actor.getUUID())) return;
+
+        boolean proven = shape == Shape.PROJECTILE
+                && entity instanceof ProjectileActionEvidenceCarrier projectileCarrier
+                && actor.getUUID().equals(projectileCarrier.eventtrail$getActionLauncherId());
+        if (!marks(shape, owner(entity, shape), actor, child, ownerlessAllowed, proven)) return;
+        write(entity, carrier, actor.getUUID(), level.getGameTime(), child ? CHILD_DEPTH : 0);
+    }
+
+    private static void write(Entity entity, LaunchEvidenceCarrier carrier, UUID playerId, long gameTime, int depth) {
+        carrier.eventtrail$setLaunch(playerId, gameTime, depth);
+        // E2 and rule 3: a marked PrimedTnt is lit by him, read where vanilla TNT's igniter mark is read.
+        if (entity instanceof PrimedTnt && entity instanceof TntActionEvidenceCarrier igniter) {
+            igniter.eventtrail$setActionIgniterId(playerId);
+        }
+    }
+
+    /** Clears the launch mark (an unproven owner change of a projectile). Never throws. */
+    static void clear(Entity entity) {
+        try {
+            if (entity instanceof LaunchEvidenceCarrier carrier && carrier.eventtrail$launchPlayerId() != null) {
+                carrier.eventtrail$setLaunch(null, 0L, 0);
+            }
+        } catch (Throwable failure) {
+            report("clear", failure);
+        }
+    }
+
+    // ----- reading a mark -------------------------------------------------------------------------------------------
+
+    /**
+     * The player a mark on {@code entity} still names, or null: a non-living, non-spell entity whose mark is inside
+     * the bound or, on a PrimedTnt, whose igniter mark is the same player (the entity's own life).
+     */
+    static UUID launcherOf(Entity entity) {
+        if (!(entity instanceof LaunchEvidenceCarrier carrier)) return null;
+        UUID playerId = carrier.eventtrail$launchPlayerId();
+        if (playerId == null || entity instanceof LivingEntity || spellEntity(entity)) return null;
+        if (entity instanceof PrimedTnt) {
+            return entity instanceof TntActionEvidenceCarrier igniter
+                    && playerId.equals(igniter.eventtrail$getActionIgniterId()) ? playerId : null;
+        }
+        return withinBound(carrier.eventtrail$launchGameTime(), entity.level().getGameTime()) ? playerId : null;
+    }
+
+    /** Whether a mark on {@code entity} still names {@code playerId}. Never throws. */
+    static boolean markedBy(Entity entity, UUID playerId) {
+        try {
+            return playerId != null && playerId.equals(launcherOf(entity));
+        } catch (Throwable failure) {
+            report("read", failure);
+            return false;
+        }
+    }
+
+    /** Rule 3: a PrimedTnt of any type counts like vanilla TNT once GF-LAUNCH marked it. */
+    static boolean countsLikeVanillaTnt(PrimedTnt tnt) {
+        try {
+            return launcherOf(tnt) != null;
+        } catch (Throwable failure) {
+            report("read", failure);
+            return false;
+        }
+    }
+
+    /**
+     * E5 and the explosion side of rule 1: a non-living, non-projectile entity marked by {@code playerId} as the
+     * direct entity of damage he causes (an AreaEffectCloud, EvokerFangs, an owned mod effect). Never a PrimedTnt,
+     * whose credit stays on the TNT rules. Never throws.
+     */
+    static boolean provesEffect(Entity entity, UUID playerId) {
+        return !(entity instanceof Projectile) && !(entity instanceof PrimedTnt) && markedBy(entity, playerId);
+    }
+
+    /** A kill credit a GF-LAUNCH reader gives: the online real player and the kind. */
+    record Credit(ServerPlayer player, EntityKillAttribution.ProvenanceKind kind) {
+    }
+
+    /**
+     * E4, E5 and the unowned case: damage whose direct entity carries a mark and whose causing entity is null. A
+     * PrimedTnt, or a non-projectile's explosion, is TNT_IGNITER; anything else PLAYER_PROJECTILE. The player must be
+     * online and real. Empty inside a command. Never throws.
+     */
+    static Optional<Credit> markedDirectCredit(Entity direct, DamageSource source) {
+        try {
+            if (direct == null || source == null || CommandCreditGuard.active()) return Optional.empty();
+            UUID playerId = launcherOf(direct);
+            if (playerId == null || !(direct.level() instanceof ServerLevel level)) return Optional.empty();
+            ServerPlayer player = onlinePlayer(level.getServer(), playerId);
+            if (player == null) return Optional.empty();
+            boolean tnt = direct instanceof PrimedTnt
+                    || (!(direct instanceof Projectile) && source.is(DamageTypeTags.IS_EXPLOSION));
+            return Optional.of(new Credit(player, tnt
+                    ? EntityKillAttribution.ProvenanceKind.TNT_IGNITER
+                    : EntityKillAttribution.ProvenanceKind.PLAYER_PROJECTILE));
+        } catch (Throwable failure) {
+            report("read", failure);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * E6 and E7: damage with no direct and no causing entity to {@code victim}, inside this thread's innermost bracket.
+     * A strike bracket credits LIGHTNING_BOLT damage to the struck entity (E6). A tick bracket not disturbed after rest
+     * credits any such damage to an entity its projectile hit (E7 a), and explosion damage to an entity of the vanilla
+     * explosion whose provenance rule 4 resolved to the launcher at its detonate in this bracket (E7 b, build plan
+     * :4773), while the bracket is unsuspended and no other explosion removes blocks. All PLAYER_PROJECTILE, to the
+     * online launcher. Damage on any later tick (burning, wither) is outside every bracket and never credited (P2-K6).
+     * The hit-back mask is not asked here: the victim's own being-hurt entry is open during its own death. Never throws.
+     */
+    static Optional<Credit> entitylessCredit(LivingEntity victim, DamageSource source) {
+        if (OPEN.get() == 0 || victim == null || source == null) return Optional.empty();
+        try {
+            if (CommandCreditGuard.active()) return Optional.empty();
+            Bracket bracket = innermost();
+            if (bracket == null || bracket.level != victim.level()) return Optional.empty();
+            boolean credited = switch (bracket.kind) {
+                case STRIKE -> bracket.struck == victim && source.is(DamageTypes.LIGHTNING_BOLT);
+                case TICK -> !bracket.disturbed() && (bracket.hit(victim)
+                        || (source.is(DamageTypeTags.IS_EXPLOSION) && bracket.suspended == 0
+                        && bracket.inBlast(victim) && !ExplosionRemovalAudit.removingBlocksNow(bracket.level)));
+            };
+            if (!credited) return Optional.empty();
+            ServerPlayer player = onlinePlayer(bracket.level.getServer(), bracket.launcherId);
+            return player == null
+                    ? Optional.empty()
+                    : Optional.of(new Credit(player, EntityKillAttribution.ProvenanceKind.PLAYER_PROJECTILE));
+        } catch (Throwable failure) {
+            report("read", failure);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Rule 4 and E8: the player a null-source explosion set off now names, or null: the launcher inside an
+     * unsuspended tick bracket not disturbed after rest, or the player of his own unsuspended use, use-on,
+     * player-action or interact scope; never inside a command, a strike, a hit-back (P2-K8) or while another explosion
+     * removes blocks in the bracket's level (or, with no bracket, the player's). Never throws.
+     */
+    static ServerPlayer nullSourceExplosionActor() {
+        try {
+            if (CommandCreditGuard.active() || RetaliationScope.hitBackOpen()) return null;
+            Bracket bracket = OPEN.get() == 0 ? null : innermost();
+            ServerPlayer player;
+            Level level;
+            if (bracket != null) {
+                if (bracket.kind != Bracket.Kind.TICK || !bracket.proves()) return null;
+                player = onlinePlayer(bracket.level.getServer(), bracket.launcherId);
+                level = bracket.level;
+            } else {
+                player = PlayerActionScopes.launchActor(ACTING_SCOPES);
+                level = player == null ? null : player.level();
+            }
+            if (player == null || !realPlayer(player) || PlayerActionScopes.masksLaunch(player.getUUID())) return null;
+            return ExplosionRemovalAudit.removingBlocksNow(level) ? null : player;
+        } catch (Throwable failure) {
+            report("explosion", failure);
+            return null;
+        }
+    }
+
+    /**
+     * E7 b (build plan :4773): at a vanilla explosion's detonate (inside {@code Explosion#explode}, before its damage)
+     * inside a tick bracket, keeps the affected entities when the explosion has no source entity and its provenance
+     * (rule 4) resolves to the launcher; otherwise keeps none. Each detonate in the bracket replaces the last.
+     */
+    static void onDetonate(ExplosionEvent.Detonate event) {
+        if (OPEN.get() == 0) return;
+        try {
+            Bracket bracket = innermost();
+            if (bracket == null || bracket.kind != Bracket.Kind.TICK) return;
+            bracket.blast = null;
+            Explosion explosion = event.getExplosion();
+            if (explosion == null || event.getLevel() != bracket.level || !bracket.proves()
+                    || explosion.getDirectSourceEntity() != null || explosion.getIndirectSourceEntity() != null) {
+                return;
+            }
+            Optional<ActorProvenance> actor = NeoForgeExplosionActorProvenance.resolve(explosion);
+            if (actor.isEmpty() || actor.get().actorKind() != ActorProvenance.ActorKind.PLAYER
+                    || !bracket.launcherId.equals(actor.get().playerId())) {
+                return;
+            }
+            List<Entity> affected = event.getAffectedEntities();
+            bracket.blast = affected == null ? null : new ArrayList<>(affected);
+        } catch (Throwable failure) {
+            report("detonate", failure);
+        }
+    }
+
+    /** The online, listed, real player of {@code entity}'s mark (E4, E5 explosions), or null. Never throws. */
+    static ServerPlayer markedLauncher(Entity entity) {
+        try {
+            UUID playerId = launcherOf(entity);
+            if (playerId == null || !(entity.level() instanceof ServerLevel level)) return null;
+            return onlinePlayer(level.getServer(), playerId);
+        } catch (Throwable failure) {
+            report("read", failure);
+            return null;
+        }
+    }
+
+    // ----- the adapter side (build plan :486, :6215) ----------------------------------------------------------------
+
+    /**
+     * The one launch ticket type for every adapter: an in-memory ticket for ExplosionRemovalAudit.Cause.fromTicket
+     * whose actor is the player of {@code entity}'s mark, immediate-secondary. It answers the neutral label once the
+     * entity is gone, its mark changed or the player left. Empty when no mark proves now. Never throws.
+     */
+    public static Optional<ExplosionRemovalAudit.LaunchTicket> ticket(Entity entity, String neutralLabel) {
+        try {
+            ServerPlayer player = markedLauncher(entity);
+            if (player == null) return Optional.empty();
+            UUID playerId = player.getUUID();
+            MinecraftServer server = player.server;
+            Optional<ActorProvenance> actor = ExplosionActorProvenance.playerIdentity(playerId,
+                    player.getName().getString(), false, ActorProvenance.Causality.IMMEDIATE_SECONDARY,
+                    "explosion caused by player");
+            if (actor.isEmpty() || actor.get().actorKind() != ActorProvenance.ActorKind.PLAYER) return Optional.empty();
+            return Optional.of(new ExplosionRemovalAudit.LaunchTicket(actor.get(), neutralLabel,
+                    () -> !entity.isRemoved() && playerId.equals(launcherOf(entity))
+                            && onlinePlayer(server, playerId) != null));
+        } catch (Throwable failure) {
+            report("ticket", failure);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * For a per-mod adapter's hook on a mod entity that is no Projectile, PrimedTnt, LightningBolt, AreaEffectCloud,
+     * TraceableEntity or OwnableEntity (a plain Entity holding only an owner UUID, MissileThrusterEntity): marks it at
+     * depth 0 for the player of this thread's packet only when {@code ownerId}, the owner the mod gave it, is that
+     * player and his own use, use-on, player-action or interact scope is open and unmasked (build plan :6215, :6216;
+     * never an attack packet). Rule 1's masks apply, the hit-back mask included, and only while the entity is not yet
+     * added. A living entity is never marked. Returns whether it marked. Never throws.
+     */
+    public static boolean markForCurrentAction(Entity entity, UUID ownerId) {
+        try {
+            if (ownerId == null || !(entity instanceof LaunchEvidenceCarrier carrier) || entity instanceof LivingEntity
+                    || entity instanceof ItemEntity || entity instanceof ExperienceOrb
+                    || entity.isAddedToLevel() || spellEntity(entity)) {
+                return false;
+            }
+            Level level = entity.level();
+            if (!(level instanceof ServerLevel serverLevel) || !onServerThread(serverLevel)) return false;
+            if (OPEN.get() > 0 && innermost() != null) return false;
+            if (CommandCreditGuard.active() || ExplosionRemovalAudit.removingBlocksNow(level)) return false;
+            if (RetaliationScope.hitBackOpen()) return false;
+            ServerPlayer actor = NeoForgeProjectileActionAuditBridge.actingPlayer();
+            // launchActor answers only his own acting scope, unsuspended and with no Foreign handle (rule 1's mask).
+            if (actor == null || actor.level() != level || !realPlayer(actor) || !ownerId.equals(actor.getUUID())
+                    || PlayerActionScopes.launchActor(ACTING_SCOPES) != actor) {
+                return false;
+            }
+            write(entity, carrier, actor.getUUID(), level.getGameTime(), 0);
+            return true;
+        } catch (Throwable failure) {
+            report("adapter", failure);
+            return false;
+        }
+    }
+
+    // ----- brackets -------------------------------------------------------------------------------------------------
+
+    /**
+     * E3: the tick bracket of a depth-0 marked projectile inside the bound whose launcher is online. A projectile that
+     * came to rest and has moved since (a piston, a broken wall, another entity) loses its mark here and opens nothing
+     * (build plan :896). Never throws.
+     */
+    public static Bracket openTick(Entity entity) {
+        try {
+            if (!(entity instanceof LaunchEvidenceCarrier carrier) || carrier.eventtrail$launchPlayerId() == null) {
+                return Bracket.NOOP;
+            }
+            if (!(entity instanceof Projectile) || carrier.eventtrail$launchDepth() != 0 || entity.isRemoved()) {
+                return Bracket.NOOP;
+            }
+            Vec3 at = entity.position();
+            Vec3 rest = carrier.eventtrail$launchRest();
+            if (rest != null && !rest.equals(at)) {
+                // Came to rest, then disturbed again between ticks: the proof ends.
+                carrier.eventtrail$setLaunch(null, 0L, 0);
+                return Bracket.NOOP;
+            }
+            UUID launcher = launcherOf(entity);
+            if (launcher == null || !(entity.level() instanceof ServerLevel level) || !onServerThread(level)) {
+                return Bracket.NOOP;
+            }
+            if (onlinePlayer(level.getServer(), launcher) == null) return Bracket.NOOP;
+            return push(Bracket.Kind.TICK, entity, launcher, null, level, at, rest != null);
+        } catch (Throwable failure) {
+            report("tick", failure);
+            return Bracket.NOOP;
+        }
+    }
+
+    /** E6: one strike of a marked bolt on {@code struck}. Never throws. */
+    public static Bracket openStrike(LightningBolt bolt, Entity struck) {
+        try {
+            if (!(bolt instanceof LaunchEvidenceCarrier carrier) || carrier.eventtrail$launchPlayerId() == null
+                    || struck == null) {
+                return Bracket.NOOP;
+            }
+            UUID launcher = launcherOf(bolt);
+            if (launcher == null || !(bolt.level() instanceof ServerLevel level) || !onServerThread(level)) {
+                return Bracket.NOOP;
+            }
+            if (onlinePlayer(level.getServer(), launcher) == null) return Bracket.NOOP;
+            return push(Bracket.Kind.STRIKE, bolt, launcher, struck, level, null, false);
+        } catch (Throwable failure) {
+            report("strike", failure);
+            return Bracket.NOOP;
+        }
+    }
+
+    /** E7 a: the entity a projectile hits while its own tick bracket is the innermost. Never throws. */
+    public static void noteHit(Projectile projectile, HitResult result) {
+        if (OPEN.get() == 0) return;
+        try {
+            Bracket bracket = innermost();
+            if (bracket == null || bracket.kind != Bracket.Kind.TICK || bracket.entity != projectile) return;
+            if (result instanceof EntityHitResult hit && hit.getEntity() != null && bracket.hits.size() < MAX_HITS) {
+                bracket.hits.add(hit.getEntity());
+            }
+        } catch (Throwable failure) {
+            report("hit", failure);
+        }
+    }
+
+    /**
+     * GF-SCOPE's neighbour and chunk-task masks inside a bracket: while one runs, no child is marked and no explosion is
+     * credited. Returns whether a bracket was suspended; only then is {@link #resumeBracket} called. Never throws.
+     */
+    public static boolean suspendBracket() {
+        if (OPEN.get() == 0) return false;
+        try {
+            Bracket bracket = innermost();
+            if (bracket == null) return false;
+            bracket.suspended++;
+            return true;
+        } catch (Throwable failure) {
+            report("suspend", failure);
+            return false;
+        }
+    }
+
+    /** Ends one suspension that returned true. Never throws. */
+    public static void resumeBracket() {
+        try {
+            Bracket bracket = ACTIVE.get();
+            if (bracket != null && bracket.suspended > 0) bracket.suspended--;
+        } catch (Throwable failure) {
+            report("resume", failure);
+        }
+    }
+
+    private static Bracket push(Bracket.Kind kind, Entity entity, UUID launcher, Entity struck, ServerLevel level,
+                                Vec3 openedAt, boolean restedAtOpen) {
+        Bracket bracket = new Bracket(kind, entity, launcher, struck, level, ACTIVE.get(), openedAt, restedAtOpen);
+        OPEN.incrementAndGet();
+        bracket.counted = true;
+        try {
+            ACTIVE.set(bracket);
+        } catch (Throwable failure) {
+            // A set that threw (after storing, say) leaves a closed, unarmed bracket that proves nothing.
+            bracket.closed = true;
+            bracket.counted = false;
+            OPEN.decrementAndGet();
+            throw failure;
+        }
+        // KL-60: armed only once the set has returned.
+        bracket.armed = true;
+        return bracket;
+    }
+
+    /** The innermost armed, open bracket of this thread, or null. */
+    private static Bracket innermost() {
+        Bracket bracket = ACTIVE.get();
+        return bracket == null || !bracket.armed || bracket.closed ? null : bracket;
+    }
+
+    /** Whether a bracket is open on this thread (for tests and the hot paths). */
+    static boolean bracketOpen() {
+        return OPEN.get() > 0 && innermost() != null;
+    }
+
+    /** One open bracket: a proven projectile's tick or a marked bolt's strike. */
+    public static final class Bracket implements AutoCloseable {
+        enum Kind { TICK, STRIKE }
+
+        static final Bracket NOOP = new Bracket(null, null, null, null, null, null, null, false);
+
+        final Kind kind;
+        final Entity entity;
+        final UUID launcherId;
+        final Entity struck;
+        final ServerLevel level;
+        final Bracket previous;
+        final List<Entity> hits = new ArrayList<>(1);
+        /** The tick projectile's position at open (null when unknown) and whether it was at rest then. */
+        final Vec3 openedAt;
+        final boolean restedAtOpen;
+        /** E7 b: the affected entities of the last detonate in this bracket that rule 4 resolved to the launcher. */
+        List<Entity> blast;
+        int suspended;
+        boolean counted;
+        boolean armed;
+        boolean closed;
+
+        private Bracket(Kind kind, Entity entity, UUID launcherId, Entity struck, ServerLevel level,
+                        Bracket previous, Vec3 openedAt, boolean restedAtOpen) {
+            this.kind = kind;
+            this.entity = entity;
+            this.launcherId = launcherId;
+            this.struck = struck;
+            this.level = level;
+            this.previous = previous;
+            this.openedAt = openedAt;
+            this.restedAtOpen = restedAtOpen;
+        }
+
+        boolean hit(Entity victim) {
+            for (Entity hit : hits) {
+                if (hit == victim) return true;
+            }
+            return false;
+        }
+
+        boolean inBlast(Entity victim) {
+            List<Entity> affected = blast;
+            if (affected == null) return false;
+            for (Entity entity : affected) {
+                if (entity == victim) return true;
+            }
+            return false;
+        }
+
+        /** Build plan :896: it was at rest when this tick began and has moved during it. */
+        boolean disturbed() {
+            return restedAtOpen && entity != null && !Objects.equals(entity.position(), openedAt);
+        }
+
+        /** A child, a null-source explosion or a blast may be credited now: unsuspended and not disturbed. */
+        boolean proves() {
+            return suspended == 0 && !disturbed();
+        }
+
+        /** The bracket's own projectile, or its copy through a portal (the same UUID): never its own child. */
+        boolean self(Entity other) {
+            if (other == entity) return true;
+            UUID own = entity == null ? null : entity.getUUID();
+            return own != null && own.equals(other.getUUID());
+        }
+
+        /**
+         * At the tick's end (build plan :896): a projectile that did not move in this tick has come to rest there; one
+         * that was at rest and moved has been disturbed again and loses its mark. Never throws.
+         */
+        private void settle() {
+            try {
+                if (kind != Kind.TICK || openedAt == null || entity.isRemoved()
+                        || !(entity instanceof LaunchEvidenceCarrier carrier)
+                        || !launcherId.equals(carrier.eventtrail$launchPlayerId())) {
+                    return;
+                }
+                Vec3 now = entity.position();
+                if (now == null) return;
+                if (!now.equals(openedAt)) {
+                    if (restedAtOpen) carrier.eventtrail$setLaunch(null, 0L, 0);
+                } else if (!restedAtOpen) {
+                    carrier.eventtrail$setLaunchRest(now);
+                }
+            } catch (Throwable failure) {
+                report("settle", failure);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (this == NOOP || closed) return;
+            closed = true;
+            settle();
+            try {
+                if (ACTIVE.get() == this) {
+                    if (previous == null) ACTIVE.remove();
+                    else ACTIVE.set(previous);
+                } else {
+                    // Closed out of order: nothing on this thread is trusted any more.
+                    ACTIVE.remove();
+                }
+            } catch (Throwable failure) {
+                report("close", failure);
+            } finally {
+                if (counted) OPEN.decrementAndGet();
+            }
+        }
+    }
+
+    // ----- helpers --------------------------------------------------------------------------------------------------
+
+    private static boolean spellEntity(Entity entity) {
+        // Iron's Spells and Ars Nouveau entities have their own accepted-cast proofs (SA-irons, SA-ars).
+        return IronsSpellAuditRuntime.isIronEntity(entity) || ArsSpellAuditRuntime.isArsEntity(entity);
+    }
+
+    private static boolean onServerThread(ServerLevel level) {
+        MinecraftServer server = level.getServer();
+        return server != null && server.isSameThread();
+    }
+
+    private static boolean realPlayer(ServerPlayer player) {
+        return !NeoForgePlayerProvenance.isSynthetic(player) && NeoForgePlayerProvenance.isListedPlayer(player);
+    }
+
+    /** The PlayerList's own, real player for {@code playerId}, or null (left, a FakePlayer, no server). */
+    private static ServerPlayer onlinePlayer(MinecraftServer server, UUID playerId) {
+        if (server == null || playerId == null || server.getPlayerList() == null) return null;
+        ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+        return player != null && !player.isRemoved() && realPlayer(player) ? player : null;
+    }
+
+    /** Failures counted (never silent); the report never throws into the game. */
+    public static long notChecked() {
+        return NOT_CHECKED.sum();
+    }
+
+    private static void report(String site, Throwable failure) {
+        try {
+            NOT_CHECKED.increment();
+            FAILURES.acquire().ifPresent(ignored -> LOGGER.error(
+                    "[EVENTTRAIL_LAUNCH] Launch evidence {} failed ({}); counted, not proven",
+                    site, EventTrailDiagnostics.safeFailureSummary(failure)));
+        } catch (Throwable ignored) {
+            // The count above runs first; a logging failure must not reach the game.
+        }
+    }
+}

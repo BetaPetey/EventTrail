@@ -663,6 +663,40 @@ public final class PlayerActionScopes {
     }
 
     /**
+     * GF-LAUNCH rule 4 and the ownerless marks: the player of this thread's open scope when it is his own frame (never a
+     * Foreign handle) of one of {@code kinds} and not suspended (a neighbour update, a chunk task, bone meal). Null when
+     * no scope is open or it is masked. The command and explosion masks are the caller's. Read only; never throws.
+     */
+    static ServerPlayer launchActor(Set<PlayerActionScopeRules.Kind> kinds) {
+        try {
+            Open open = active();
+            if (open == null || kinds == null || !kinds.contains(open.frame.kind)) return null;
+            if (open.frame.suspended() || open.frame.foreign()) return null;
+            return open.player;
+        } catch (Throwable failure) {
+            report("launch", failure);
+            return null;
+        }
+    }
+
+    /**
+     * GF-LAUNCH rule 1 and rule 2: whether this thread's open scope, if there is one, masks a launch mark for
+     * {@code playerId}: it is suspended, a Foreign handle is running in it, or it is another player's scope. No open
+     * scope masks nothing. A failure masks. Read only; never throws.
+     */
+    static boolean masksLaunch(UUID playerId) {
+        try {
+            Open open = active();
+            if (open == null) return false;
+            return open.frame.suspended() || open.frame.foreign() || playerId == null
+                    || !playerId.equals(open.playerId);
+        } catch (Throwable failure) {
+            report("launch", failure);
+            return true;
+        }
+    }
+
+    /**
      * Graves design r6, 1.7 route B (step 0b's scope part, installed in {@link GraveTakerEvidence}): whether this
      * thread's open scope is the player's own and at this grave now. Read only; never throws.
      */
