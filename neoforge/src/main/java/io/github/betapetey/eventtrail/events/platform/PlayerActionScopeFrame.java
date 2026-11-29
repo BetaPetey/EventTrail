@@ -107,6 +107,8 @@ final class PlayerActionScopeFrame {
     final Object clickedLevel;
     final BlockPos clicked;
     final Thread thread;
+    /** D3: a fixed sequence's spots (a TICKET frame only), or null. */
+    final Set<BlockPos> spots;
     private final Map<Key, Touch> touches = new LinkedHashMap<>();
     private final Set<Key> owned = new HashSet<>();
     private final Set<Key> dropCells = new HashSet<>();
@@ -134,10 +136,23 @@ final class PlayerActionScopeFrame {
     private boolean ticketWorkSeen;
 
     PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked, Thread thread) {
+        this(kind, clickedLevel, clicked, thread, null);
+    }
+
+    /**
+     * D3: a TICKET frame of a fixed sequence keeps first touches only at {@code spots}, the positions the player's
+     * action fixed (immutable, the origin among them; see {@link SequenceTickets#spots}); null for every other frame.
+     */
+    PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked, Thread thread,
+                           Set<BlockPos> spots) {
         this.kind = Objects.requireNonNull(kind, "kind");
         this.clickedLevel = clickedLevel;
         this.clicked = clicked == null ? null : clicked.immutable();
         this.thread = thread;
+        if (spots != null && kind != PlayerActionScopeRules.Kind.TICKET) {
+            throw new IllegalArgumentException("only a TICKET frame has sequence spots");
+        }
+        this.spots = spots == null ? null : Set.copyOf(spots);
         // A destroy scope is one destroyBlock call of its clicked position, open for the scope's whole life.
         if (kind == PlayerActionScopeRules.Kind.DESTROY && clickedLevel != null && this.clicked != null) {
             destroying.put(new Key(clickedLevel, this.clicked), 1);
@@ -283,11 +298,13 @@ final class PlayerActionScopeFrame {
 
     /**
      * GF-SCOPE-TICKET: the position is in the origin's own level (identity) and within the later-tick reach of the
-     * origin on every axis ({@link LaterTickPlacements#MAX_REACH}).
+     * origin on every axis ({@link LaterTickPlacements#MAX_REACH}); for a fixed sequence's frame (D3), it is one of
+     * the sequence's spots (each within that reach).
      */
     boolean nearTicketOrigin(Key key) {
         if (clicked == null || clickedLevel == null || key.level() != clickedLevel) return false;
         BlockPos position = key.position();
+        if (spots != null) return position != null && spots.contains(position);
         int reach = LaterTickPlacements.MAX_REACH;
         return Math.abs(position.getX() - clicked.getX()) <= reach
                 && Math.abs(position.getY() - clicked.getY()) <= reach

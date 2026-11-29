@@ -63,7 +63,9 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -147,6 +149,7 @@ public final class PlayerActionScopes {
     private static final LongAdder NOT_CHECKED = new LongAdder();
     private static final LongAdder LOCATION_WITHHELD = new LongAdder();
     private static final LongAdder TICKETS_REFUSED = new LongAdder();
+    private static final LongAdder SEQUENCE_STARTS_REFUSED = new LongAdder();
     private static final LongAdder PAYLOAD_SENDERS_REFUSED = new LongAdder();
 
     private static final StackWalker WALKER = StackWalker.getInstance();
@@ -336,6 +339,8 @@ public final class PlayerActionScopes {
         bus.addListener(EventPriority.LOWEST, false, BlockEvent.EntityPlaceEvent.class, PlayerActionScopes::onPlace);
         bus.addListener(EventPriority.LOWEST, false, EntityJoinLevelEvent.class, PlayerActionScopes::onEntityJoin);
         bus.addListener(EventPriority.LOWEST, true, BonemealEvent.class, PlayerActionScopes::onBoneMeal);
+        // D3: the sequence cleanup listeners (the same four events).
+        SequenceTickets.register(bus);
         // GF-SCOPE-TICKET: the ticket cleanup listeners (chunk and level unload, logout, server stop).
         ScopeTickets.register(bus);
     }
@@ -346,7 +351,7 @@ public final class PlayerActionScopes {
         try {
             BlockPos clicked = packet.getHitResult().getBlockPos();
             Scope scope = open(PlayerActionScopeRules.Kind.USE_ON, player, clicked, packet.getHand(), null);
-            watchDirectStore(scope, clicked);
+            watchDirectStore(scope, clicked, packet.getHand());
             return scope;
         } catch (Throwable failure) {
             report("open", failure);
@@ -374,7 +379,7 @@ public final class PlayerActionScopes {
                     InteractionHand.MAIN_HAND, null);
             // GF-DIRECTSTORE: a left click's start only (abort and stop destroy never begin a direct store).
             if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
-                watchDirectStore(scope, packet.getPos());
+                watchDirectStore(scope, packet.getPos(), InteractionHand.MAIN_HAND);
             }
             return scope;
         } catch (Throwable failure) {
@@ -385,12 +390,13 @@ public final class PlayerActionScopes {
 
     /**
      * GF-DIRECTSTORE: a newly opened outermost scope watches the clicked block entity's own stores (a nested or
-     * foreign scope, or no scope, watches nothing).
+     * foreign scope, or no scope, watches nothing). {@code hand}: the scope's hand (FU-300: a creative deposit's held
+     * stack is read from it only).
      */
-    private static void watchDirectStore(Scope scope, BlockPos clicked) {
+    private static void watchDirectStore(Scope scope, BlockPos clicked, InteractionHand hand) {
         if (!(scope instanceof Open open) || open.closed || open.directStore != null || clicked == null) return;
         try {
-            open.directStore = DirectStoreActions.begin(open.player, open.player.serverLevel(), clicked);
+            open.directStore = DirectStoreActions.begin(open.player, open.player.serverLevel(), clicked, hand);
         } catch (Throwable failure) {
             report("direct store", failure);
         }
@@ -1019,6 +1025,202 @@ public final class PlayerActionScopes {
         return NOOP;
     }
 
+    // ----- D3: a fixed sequence a player sets off -------------------------------------------------------------------
+
+    /** D5 (Owner): a creative player starts a sequence as a survival player does; adventure and spectator do not. */
+    static boolean startsSequences(GameType mode) {
+        return mode == GameType.SURVIVAL || mode == GameType.CREATIVE;
+    }
+
+    /**
+     * D3: the live player whose own action at {@code position} of {@code level} is running on this thread now (his
+     * use-on click of that block, or his break of it), or null. Read only, like {@link #useOnPlayerAt}; survival or
+     * creative ({@link #startsSequences}), never a FakePlayer. Never throws.
+     */
+    static ServerPlayer sequenceStarterAt(Level level, BlockPos position) {
+        try {
+            Open open = active();
+            if (open == null) return null;
+            ServerPlayer player = open.player;
+            return sequenceStarterAt(open.frame, player, level, position, () -> externallyMasked(level),
+                    () -> !player.isRemoved() && !player.hasDisconnected() && player.isAlive()
+                            && player.level() == level
+                            && startsSequences(player.gameMode.getGameModeForPlayer())
+                            && !NeoForgePlayerProvenance.isSynthetic(player));
+        } catch (Throwable failure) {
+            report("sequence starter", failure);
+            return null;
+        }
+    }
+
+    /**
+     * The starter rule on the frame alone: {@code scopePlayer} only when the frame is a player's own (never a
+     * TICKET frame: a mod's later work starts nothing) and either a USE_ON frame clicked at {@code level} (identity)
+     * and {@code position} or breaking that position now; with no foreign handle and no suspension open on it now, not
+     * {@code masked}, and then {@code live} (asked last, only when all else passed).
+     */
+    static <P> P sequenceStarterAt(PlayerActionScopeFrame frame, P scopePlayer, Object level, BlockPos position,
+                                   BooleanSupplier masked, BooleanSupplier live) {
+        if (frame == null || scopePlayer == null || level == null || position == null) return null;
+        if (frame.kind == PlayerActionScopeRules.Kind.TICKET) return null;
+        PlayerActionScopeFrame.Key key = new PlayerActionScopeFrame.Key(level, position);
+        boolean own = (frame.kind == PlayerActionScopeRules.Kind.USE_ON && frame.isClicked(key))
+                || frame.destroying(key);
+        if (!own) return null;
+        if (frame.foreign() || frame.suspended()) return null;
+        if (masked.getAsBoolean()) return null;
+        return live.getAsBoolean() ? scopePlayer : null;
+    }
+
+    /**
+     * D3 (Owner 2:17 PM 11-29, option A): a mod's adapter calls this when a structure starts its fixed sequence at
+     * {@code origin}: its own length of {@code ticks} game ticks and every position it will change ({@code spots},
+     * each within {@link LaterTickPlacements#MAX_REACH} of the origin, at most {@link SequenceTickets#MAX_SPOTS}).
+     * When the start runs inside a live player's own action at one of {@code startedAt} (at most
+     * {@link SequenceTickets#MAX_SPOTS} positions, each within that reach of the origin; {@link #sequenceStarterAt},
+     * admitted), the sequence becomes that player's until it ends (overlaps: see {@link SequenceTickets}); any other
+     * start (redstone, a machine, a FakePlayer) names nobody and ends the player sequences it overlaps. True when the
+     * sequence is now the player's. Server thread only; never throws.
+     *
+     * <p>Only for a structure that runs at most one chain per origin at a time: a second trigger while a chain runs
+     * there starts nothing there, whoever or whatever triggers it (a player, redstone or a machine). And this is
+     * called on every start route that does start a chain (a click, a break, redstone, a machine), not only the
+     * player's. Each adapter's own check shows both from the mod's bytecode, with a test; the model is the Eternal
+     * Starlight keyhole's pending-tick test (a tick already queued, by a click or by redstone, starts nothing). A
+     * structure that cannot show both does not use this API: the core keeps no window over every start (Advisor
+     * MAJOR-A, open), so there a later starter could be credited with a chain still running from an earlier
+     * start.</p>
+     *
+     * <p>Adapter contract (own check 1 NIT-2, MINOR-1; Advisor CS3): only for a fixed sequence the player's own
+     * action sets off, never for a random or boss reward or for work a machine chooses itself; {@code spots} only as
+     * that action fixed them; {@code ticks} covers the longest run the sequence can take (a step after its life names
+     * nobody); only when this action really started the sequence (a structure already running, or already queued by
+     * redstone, is not started again by a click); each step inside {@link #openSequence}, closed, and
+     * {@link #endSequence} after the last step, both in a {@code finally}; and {@link #endSequence} from the origin
+     * block's own removal when no step of it is open, so a replaced origin block never runs on the first player's
+     * credit. Every adapter that calls {@link #openSequence} calls {@link #endSequence} from that removal, and its own
+     * check tests an origin broken and replaced mid-sequence (the next step names nobody).</p>
+     */
+    public static boolean startSequence(String sequence, Level level, List<BlockPos> startedAt, BlockPos origin,
+                                        int ticks, Collection<BlockPos> spots) {
+        try {
+            if (sequence == null || !(level instanceof ServerLevel serverLevel) || origin == null
+                    || startedAt == null) return refuseSequence();
+            MinecraftServer server = serverLevel.getServer();
+            if (server == null || !server.isSameThread()) return refuseSequence();
+            ResourceLocation dimension = serverLevel.dimension().location();
+            Set<BlockPos> fixed = SequenceTickets.spots(origin, spots);
+            // Advisor P2 fold: the start positions are bounded like the spots; a list out of bounds finds no player,
+            // so the start names nobody, ends the player sequences it overlaps and is counted.
+            List<BlockPos> starts = SequenceTickets.startedAt(origin, startedAt);
+            ServerPlayer starter = null;
+            for (BlockPos at : starts == null ? List.<BlockPos>of() : starts) {
+                starter = sequenceStarterAt(serverLevel, at);
+                if (starter != null) break;
+            }
+            if (starter == null || !NeoForgePlayerProvenance.isAdmittedPlayer(starter)) {
+                // No player set it off: by design it names nobody, and a player's sequence it overlaps ends now.
+                SequenceTickets.unowned(dimension, fixed == null ? Set.of(origin.immutable()) : fixed);
+                return starts == null ? refuseSequence() : false;
+            }
+            long life = SequenceTickets.life(ticks);
+            if (fixed == null || life < 0) return refuseSequence();
+            ResourceLocation originBlock = BuiltInRegistries.BLOCK.getKey(serverLevel.getBlockState(origin).getBlock());
+            Optional<ActorProvenance> actor = NeoForgePlayerProvenance.capture(starter,
+                    ActorProvenance.Causality.IMMEDIATE_SECONDARY, LaterTickPlacements.DETAIL_PREFIX + originBlock);
+            if (actor.isEmpty()) return refuseSequence();
+            var recording = EventTrailManager.getInstance().recordingSnapshot();
+            long now = serverLevel.getGameTime();
+            LaterTickPlacements.Stamp stamp = LaterTickPlacements.sequenceStamp(actor.get(),
+                    new WeakReference<>(starter), dimension, origin, originBlock, now, recording.serverRunId(),
+                    recording.generation());
+            return SequenceTickets.start(new SequenceTickets.Entry(sequence, stamp, fixed, life), now);
+        } catch (Throwable failure) {
+            report("sequence", failure);
+            return refuseSequence();
+        }
+    }
+
+    /**
+     * D3: a mod's adapter calls this around each step of a started sequence at {@code origin} (try-with-resources).
+     * For the player's live sequence of that name there, it opens a TICKET scope that keeps first touches at the
+     * sequence's spots only and credits their place and break rows to that player, under the ticket's guards
+     * ({@link #ticketDecision}; the origin may change, as the sequence changes it itself) and its one nesting rule
+     * ({@link #ticketScope}). With no player's sequence there (redstone, a machine, a restart) the step names nobody,
+     * by design: with no scope open on this thread nothing opens and nothing is counted; with one open, that scope
+     * gets the ticket's counted foreign handle and keeps no touch while the step runs (own check 1 NIT-1). Never
+     * throws.
+     */
+    public static Scope openSequence(String sequence, Level level, BlockPos origin) {
+        try {
+            ServerLevel serverLevel = level instanceof ServerLevel given ? given : null;
+            MinecraftServer server = serverLevel == null ? null : serverLevel.getServer();
+            SequenceTickets.Entry entry = serverLevel == null || server == null || origin == null || sequence == null
+                    ? null : SequenceTickets.find(serverLevel.dimension().location(), origin, sequence);
+            if (entry == null) {
+                PlayerActionScopeFrame outer = outerFrame();
+                return outer == null ? NOOP : ticketScope(TicketRefusal.NOT_CONFIRMED, null, outer, () -> NOOP);
+            }
+            LaterTickPlacements.Stamp stamp = entry.stamp;
+            ServerPlayer player = stamp.player().get();
+            TicketRefusal refusal = ticketDecision(
+                    stamp::confirmed,
+                    server::isSameThread,
+                    () -> {
+                        var recording = EventTrailManager.getInstance().recordingSnapshot();
+                        return stamp.sameRecording(recording.serverRunId(), recording.generation());
+                    },
+                    () -> stamp.sameDimension(serverLevel.dimension().location()),
+                    () -> stamp.origin().equals(origin),
+                    () -> SequenceTickets.current(entry),
+                    () -> SequenceTickets.unexpired(entry, serverLevel.getGameTime()),
+                    () -> player != null && player.getUUID().equals(stamp.playerId()) && server.getPlayerList() != null
+                            && LaterTickPlacements.stillOnline(stamp.player(), ServerPlayer::isRemoved,
+                                    () -> server.getPlayerList().getPlayer(stamp.playerId())),
+                    () -> true,
+                    () -> !(OPEN.get() > 0 && ACTIVE.get() != null),
+                    () -> !NeoForgePlacementAuditBridge.capturing(),
+                    () -> !CommandCreditGuard.active(),
+                    () -> NeoForgePlayerProvenance.isAdmittedPlayer(player));
+            if (endsTicket(refusal)) SequenceTickets.end(entry);
+            return ticketScope(refusal, null, outerFrame(), () -> {
+                Open open = new Open(new PlayerActionScopeFrame(PlayerActionScopeRules.Kind.TICKET, serverLevel, origin,
+                        Thread.currentThread(), entry.spots), player, stamp);
+                ACTIVE.set(open);
+                OPEN.incrementAndGet();
+                return open;
+            });
+        } catch (Throwable failure) {
+            report("sequence open", failure);
+            try {
+                return ticketScope(TicketRefusal.NOT_CONFIRMED, null, outerFrame(), () -> NOOP);
+            } catch (Throwable ignored) {
+                // Nothing open to mask.
+            }
+            return refuseTicket();
+        }
+    }
+
+    /** D3: the adapter's sequence at {@code origin} ended (its last step ran, or it stopped): its credit ends now. */
+    public static void endSequence(String sequence, Level level, BlockPos origin) {
+        try {
+            if (!(level instanceof ServerLevel serverLevel) || origin == null || sequence == null) return;
+            SequenceTickets.end(SequenceTickets.find(serverLevel.dimension().location(), origin, sequence));
+        } catch (Throwable failure) {
+            report("sequence end", failure);
+        }
+    }
+
+    /** Sequence starts refused (a bad start, an overlap with a live sequence, no room), since this process started. */
+    public static long sequenceStartsRefused() {
+        return SEQUENCE_STARTS_REFUSED.sum() + SequenceTickets.refused();
+    }
+
+    private static boolean refuseSequence() {
+        SEQUENCE_STARTS_REFUSED.increment();
+        return false;
+    }
+
     // ----- the observer and its masks -------------------------------------------------------------------------------
 
     /**
@@ -1242,8 +1444,8 @@ public final class PlayerActionScopes {
      * <p>Null unless a USE_ON scope is open on this thread, clicked in this very level at this position; no other real
      * player's nested action and no mod's ticket work runs inside it now; its observer is not masked now (a neighbour
      * update of another block, a chunk task, a command, an explosion removing blocks in that level); and its player
-     * is still live in that level (not removed, not disconnected, alive), in survival and not a FakePlayer. Never
-     * throws.</p>
+     * is still live in that level (not removed, not disconnected, alive), in survival or creative (FU-300, Owner D5;
+     * never adventure or spectator) and not a FakePlayer. Never throws.</p>
      *
      * <p>The bone-meal-already-used mask and the part-removal bridge's ownership of a clicked position are left out on
      * purpose: neither applies to its callers, and DirectStore's claim step still stops double rows.</p>
@@ -1256,7 +1458,7 @@ public final class PlayerActionScopes {
             return useOnPlayerAt(open.frame, player, level, position, () -> externallyMasked(level),
                     () -> !player.isRemoved() && !player.hasDisconnected() && player.isAlive()
                             && player.level() == level
-                            && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL
+                            && CreativeStoreMoves.admitsMode(player.gameMode.getGameModeForPlayer())
                             && !NeoForgePlayerProvenance.isSynthetic(player));
         } catch (Throwable failure) {
             report("scope actor", failure);

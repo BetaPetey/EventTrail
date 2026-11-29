@@ -237,6 +237,21 @@ public final class LaterTickPlacements {
         }
     }
 
+    /**
+     * D3 (Owner 2:17 PM 11-29): the stamp of a fixed sequence a player's own action set off
+     * ({@link PlayerActionScopes#startSequence}). It is confirmed by that action itself (the action's own scope found
+     * the player), not by a published place, and it is held only by {@link SequenceTickets}: it is never issued into
+     * {@link ScopeTickets}, so it is never a current ticket, {@link #place} refuses it and
+     * {@link PlayerActionScopes#openTicket} refuses it. No adapter ever holds it.
+     */
+    static Stamp sequenceStamp(ActorProvenance actor, Reference<ServerPlayer> player, ResourceLocation dimensionId,
+                               BlockPos origin, ResourceLocation originBlock, long gameTime, UUID serverRunId,
+                               long generation) {
+        Stamp stamp = new Stamp(actor, player, dimensionId, origin, originBlock, gameTime, serverRunId, generation);
+        stamp.confirmed = true;
+        return stamp;
+    }
+
     /** Why {@link #stamp} took no stamp, in guard order. */
     enum StampRefusal {
         NONE, NOT_SERVER_THREAD, NO_BOUNDARY, NOT_BOUNDARY_PLAYER, NOT_BOUNDARY_LEVEL, NOT_ADMITTED, CREATIVE, FULL

@@ -19,6 +19,7 @@ import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -26,6 +27,11 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.CampfireBlockEntity;
+import net.minecraft.world.level.block.entity.ChiseledBookShelfBlockEntity;
+import net.minecraft.world.level.block.entity.DecoratedPotBlockEntity;
+import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
+import net.minecraft.world.level.block.entity.LecternBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.apache.logging.log4j.LogManager;
 
@@ -35,29 +41,35 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
 
 /**
- * GF-DIRECTSTORE, part A: one right click (or the start of a left click) of a survival player on a block entity that
- * moves items between their inventory and one plain item store of that block entity, with no menu, writes its deposit
- * and withdrawal rows (ML-4). It runs inside the GF-SCOPE use-on and start-destroy scopes: {@link #begin} reads the
- * stores when the scope opens, {@link #finish} reads them again when it closes, after the game's call.
+ * GF-DIRECTSTORE, part A: one right click (or the start of a left click) of a survival or creative player (FU-300,
+ * Owner D5) on a block entity that moves items between their inventory and one plain item store of that block entity,
+ * with no menu, writes its deposit and withdrawal rows (ML-4). It runs inside the GF-SCOPE use-on and start-destroy
+ * scopes: {@link #begin} reads the stores when the scope opens, {@link #finish} reads them again when it closes, after
+ * the game's call.
  *
  * <p>Rows only when every guard passes, in this order; any other case writes nothing (when in doubt, no row). At
- * begin: survival only; the clicked block entity is loaded and present; no live claim at its position (an exact
+ * begin: survival or creative only ({@link CreativeStoreMoves#admitsMode}; adventure and spectator never); the clicked
+ * block entity is loaded and present; no live claim at its position (an exact
  * bridge or adapter owns it, Owner Q523); no loot table still to roll; no menu open; the exact 41-slot player
  * inventory; the stores, the inventory, the cursor and the location binding read. At close, from the scope: no claim
  * while the watch was open; no other player's nested action and no mod's later-tick ticket work (Advisor M1); no
  * item entity joined (spills are part E2); no container, drop or pickup row and no block row by another writer while the scope was open, and no GF-SCOPE row planned at the
  * clicked position (the observer runs first at the close); the clicked position not owned by a bridge; no block change
- * other than at the clicked position, none masked and none unchecked. From the world ({@link #worldGuards}): the same player, still survival, the same
+ * other than at the clicked position, none masked and none unchecked. From the world ({@link #worldGuards}): the same player, still in the game mode of begin, the same
  * inventory and menu and cursor; the same block entity object at the position, not removed, of the same Block; still
  * no loot table. Then exactly one changed store, proven (see {@link DirectStoreSources}), whose change the player's
- * inventory exactly balances (exact components, no cursor escrow); the recording policy per direction; and the
- * counted capture gate last.</p>
+ * inventory exactly balances (exact components, no cursor escrow) or, for a creative player only, whose change
+ * {@link CreativeStoreMoves#prove} proves on the store side (the game skips the hand's shrink, or deletes a take-out
+ * into a full inventory), only at a block entity of an audited vanilla class ({@link #CREATIVE_PUT_STORES},
+ * {@link #CREATIVE_DELETED_TAKE_STORES}; Advisor M1: every other block entity keeps the exact balance); the recording
+ * policy per direction; and the counted capture gate last.</p>
  *
  * <p>Never throws: every EventTrail failure is caught as a {@link Throwable}, counted and logged under its own rate
  * gate, so the game's call is never affected.</p>
@@ -103,6 +115,60 @@ public final class DirectStoreActions {
         for (Refusal refusal : Refusal.values()) COUNTS.put(refusal, new LongAdder());
     }
 
+    /**
+     * FU-300 C1 (Advisor M1): the block entities, by exact class (never a subclass), where a creative player's deposit
+     * with no hand loss is accepted. Each is vanilla 1.21.1 (NeoForge 21.1.247 sources, read as text): its click puts
+     * one copy of the held stack into the named field, the block entity's real store, through
+     * {@code ItemStack.consumeAndReturn(1, player)}, whose {@code consume} skips the shrink for a player with infinite
+     * materials (ItemStack.java:1061-1071).
+     * <ul>
+     *     <li>{@link ChiseledBookShelfBlockEntity}: {@code items} (ChiseledBookShelfBlockEntity.java:27, the list
+     *     getItem reads, :87-88); ChiseledBookShelfBlock.java:159 {@code setItem(slot, stack.consumeAndReturn(1,
+     *     player))}.</li>
+     *     <li>{@link DecoratedPotBlockEntity}: {@code item} (DecoratedPotBlockEntity.java:30); DecoratedPotBlock.java:119
+     *     {@code consumeAndReturn(1, player)}, then :122 {@code setTheItem} or :125 {@code grow(1)} of the stored
+     *     stack.</li>
+     *     <li>{@link JukeboxBlockEntity}: {@code item} (JukeboxBlockEntity.java:26); JukeboxPlayable.java:71
+     *     {@code consumeAndReturn(1, player)}, :73 {@code setTheItem}.</li>
+     *     <li>{@link LecternBlockEntity}: {@code book} (LecternBlockEntity.java:124); LecternBlock.java:176
+     *     {@code setBook(stack.consumeAndReturn(1, entity))}.</li>
+     *     <li>{@link CampfireBlockEntity}: {@code items} (CampfireBlockEntity.java:35); CampfireBlockEntity.java:168
+     *     {@code items.set(i, stack.consumeAndReturn(1, entity))} in placeFood, called with the hand's stack
+     *     (CampfireBlock.java:95, :98).</li>
+     * </ul>
+     * Every other block entity (any mod's, or a subclass of one of these) keeps the exact survival balance for a
+     * creative player too: a creative put the hand does not show is then not logged there (KL).
+     */
+    static final Set<Class<?>> CREATIVE_PUT_STORES = Set.of(ChiseledBookShelfBlockEntity.class,
+            DecoratedPotBlockEntity.class, JukeboxBlockEntity.class, LecternBlockEntity.class, CampfireBlockEntity.class);
+
+    /**
+     * FU-300 C1 (Advisor M1): the block entities, by exact class, where a creative player's take-out with no gain into
+     * a full inventory is accepted. {@link ChiseledBookShelfBlockEntity} only: ChiseledBookShelfBlock.java:166 takes the
+     * book out of {@code items} (ChiseledBookShelfBlockEntity.java:92-94) and :171 gives it through
+     * {@code Inventory.add}, which for a player with infinite materials deletes a stack none of which fits and returns
+     * true (Inventory.java:248-250 for a damaged stack, :265-267 otherwise), so :172's drop does not run. The other put
+     * stores give nothing to the player by a click: the record pops out as an item entity (JukeboxBlockEntity.java:57-59,
+     * refused as ITEM_DROPPED), the lectern's book leaves through its menu (LecternBlock.java:291), and the pot and the
+     * campfire have no take-out click (DecoratedPotBlock.java:157-162).
+     */
+    static final Set<Class<?>> CREATIVE_DELETED_TAKE_STORES = Set.of(ChiseledBookShelfBlockEntity.class);
+
+    /**
+     * FU-300 C1 (own check NIT-2): why a creative watch's store-side proof gave no row, by {@link CreativeStoreMoves}
+     * outcome; {@link #CREATIVE_NOT_AUDITED} counts a block entity outside the audited classes. Each is also counted
+     * UNBALANCED.
+     */
+    private static final Map<CreativeStoreMoves.Outcome, LongAdder> CREATIVE_REFUSALS =
+            new EnumMap<>(CreativeStoreMoves.Outcome.class);
+    private static final LongAdder CREATIVE_NOT_AUDITED = new LongAdder();
+
+    static {
+        for (CreativeStoreMoves.Outcome outcome : CreativeStoreMoves.Outcome.values()) {
+            CREATIVE_REFUSALS.put(outcome, new LongAdder());
+        }
+    }
+
     /** What the scope saw while the watch was open, read at its close (its guard order is {@link #scopeGuards}). */
     record ScopeEvidence(boolean foreign, boolean dropped, boolean itemRows, boolean blockRows,
                          boolean bridgeOwned, boolean otherBlockChange) {
@@ -128,7 +194,7 @@ public final class DirectStoreActions {
      * also counts, after these guards pass, CLAIMED (a live claim at the position, or a watch still open on the
      * thread), UNREADABLE (a store that could not be read) and FAILED (a caught failure).
      */
-    enum BeginRefusal { NOT_IN_LEVEL, NOT_SURVIVAL, NOT_LOADED, NO_BLOCK_ENTITY, LOOT_PENDING, MENU_OPEN, INVENTORY }
+    enum BeginRefusal { NOT_IN_LEVEL, GAME_MODE, NOT_LOADED, NO_BLOCK_ENTITY, LOOT_PENDING, MENU_OPEN, INVENTORY }
 
     /**
      * What begin's guards read, asked lazily in {@link #beginGuards}' order, so a later read is never made when an
@@ -160,7 +226,7 @@ public final class DirectStoreActions {
     /** Begin's guards in order (pure over the view); null when all pass. */
     static BeginRefusal beginGuards(BeginView view) {
         if (!view.inLevel()) return BeginRefusal.NOT_IN_LEVEL;
-        if (view.mode() != GameType.SURVIVAL) return BeginRefusal.NOT_SURVIVAL;
+        if (!CreativeStoreMoves.admitsMode(view.mode())) return BeginRefusal.GAME_MODE;
         if (!view.chunkLoaded()) return BeginRefusal.NOT_LOADED;
         if (view.blockEntity() == null || view.blockEntityRemoved()) return BeginRefusal.NO_BLOCK_ENTITY;
         // A loot table still to roll: reading a store would roll it; never read.
@@ -172,8 +238,12 @@ public final class DirectStoreActions {
         return null;
     }
 
-    /** What the watch saw at begin, compared by identity at its close ({@link #worldGuards}). */
-    record Expected(Object level, Object inventory, Object menu, ItemStack cursor, Object blockEntity, Block block) {
+    /**
+     * What the watch saw at begin, compared by identity at its close ({@link #worldGuards}); {@code mode} is the
+     * player's game mode at begin (survival or creative).
+     */
+    record Expected(Object level, GameType mode, Object inventory, Object menu, ItemStack cursor, Object blockEntity,
+                    Block block) {
     }
 
     /** What the world guards read at the close, asked lazily in {@link #worldGuards}' order. */
@@ -210,12 +280,15 @@ public final class DirectStoreActions {
 
     /**
      * The world guards in order (pure over the view); null when all pass. The same player, in the same level, still
-     * survival, with the same inventory object; the same menu and cursor; the chunk loaded and the very block entity
+     * in the game mode of begin (a switch between survival and creative, or to any other mode, inside the action
+     * refuses), with the same inventory object; the same menu and cursor; the chunk loaded and the very block entity
      * object seen at begin at the position (a replaced object, the Cobblemon lectern's case, refuses), not removed,
      * of the same Block in the level and in the block entity; still no loot table to roll.
      */
     static Refusal worldGuards(Expected expected, WorldView now) {
-        if (now.playerRemoved() || now.playerLevel() != expected.level() || now.mode() != GameType.SURVIVAL
+        if (now.playerRemoved() || now.playerLevel() != expected.level()) return Refusal.PLAYER_CHANGED;
+        GameType mode = now.mode();
+        if (mode != expected.mode() || !CreativeStoreMoves.admitsMode(mode)
                 || now.inventory() != expected.inventory()) return Refusal.PLAYER_CHANGED;
         if (now.menu() != expected.menu() || !ItemStack.matches(expected.cursor(), now.carried())) {
             return Refusal.MENU_CHANGED;
@@ -270,14 +343,17 @@ public final class DirectStoreActions {
         final DirectStoreSources.Layout layout;
         final List<DirectStoreSources.Reading> before;
         final Map<InventoryItemIdentity, Long> playerBefore;
+        /** A copy of the scope's hand's stack at begin (FU-300: a creative deposit's held stack). */
+        final ItemStack held;
         final PhysicalContainerLocationBinding location;
         final long when = System.currentTimeMillis();
         boolean ended;
 
         Watch(DirectStoreClaims.Watch claims, ServerPlayer player, ServerLevel level, BlockPos position,
-              BlockEntity blockEntity, Block block, Inventory inventory, AbstractContainerMenu menu, ItemStack cursor,
-              DirectStoreSources.Layout layout, List<DirectStoreSources.Reading> before,
-              Map<InventoryItemIdentity, Long> playerBefore, PhysicalContainerLocationBinding location) {
+              BlockEntity blockEntity, Block block, GameType mode, Inventory inventory, AbstractContainerMenu menu,
+              ItemStack cursor, DirectStoreSources.Layout layout, List<DirectStoreSources.Reading> before,
+              Map<InventoryItemIdentity, Long> playerBefore, ItemStack held,
+              PhysicalContainerLocationBinding location) {
             this.claims = claims;
             this.player = player;
             this.level = level;
@@ -286,10 +362,11 @@ public final class DirectStoreActions {
             this.block = block;
             this.inventory = inventory;
             this.menu = menu;
-            this.expected = new Expected(level, inventory, menu, cursor, blockEntity, block);
+            this.expected = new Expected(level, mode, inventory, menu, cursor, blockEntity, block);
             this.layout = layout;
             this.before = before;
             this.playerBefore = playerBefore;
+            this.held = held;
             this.location = location;
         }
     }
@@ -366,8 +443,11 @@ public final class DirectStoreActions {
     private DirectStoreActions() {
     }
 
-    /** Opens a watch at the clicked block entity, or null when a begin guard refuses. Never throws. */
-    static Watch begin(ServerPlayer player, ServerLevel level, BlockPos clicked) {
+    /**
+     * Opens a watch at the clicked block entity, or null when a begin guard refuses. {@code hand}: the scope's hand,
+     * whose stack is a creative deposit's held stack (null: none). Never throws.
+     */
+    static Watch begin(ServerPlayer player, ServerLevel level, BlockPos clicked, InteractionHand hand) {
         try {
             if (player == null || level == null || clicked == null) return null;
             BlockPos position = clicked.immutable();
@@ -406,8 +486,9 @@ public final class DirectStoreActions {
                     DirectStoreClaims.endWatch(claims);
                     return null;
                 }
-                return new Watch(claims, player, level, position, blockEntity, state.getBlock(), inventory, menu,
-                        menu.getCarried().copy(), layout, before, playerBefore, location.get());
+                return new Watch(claims, player, level, position, blockEntity, state.getBlock(), view.mode(), inventory,
+                        menu, menu.getCarried().copy(), layout, before, playerBefore,
+                        hand == null ? ItemStack.EMPTY : player.getItemInHand(hand).copy(), location.get());
             } catch (DirectStoreSources.Unreadable unreadable) {
                 DirectStoreClaims.endWatch(claims);
                 count(Refusal.UNREADABLE);
@@ -479,10 +560,18 @@ public final class DirectStoreActions {
             }
             default -> { }
         }
-        List<PhysicalInventoryActionCorrelator.Transfer> transfers = balance(
-                DirectStoreSources.totals(watch.before.get(selection.index())), watch.playerBefore,
-                DirectStoreSources.totals(after.get(selection.index())), playerAfter);
-        if (transfers == null) return Refusal.UNBALANCED;
+        Map<InventoryItemIdentity, Long> storeBefore = DirectStoreSources.totals(watch.before.get(selection.index()));
+        Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(after.get(selection.index()));
+        List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
+                storeAfter, playerAfter);
+        if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {
+            // FU-300 (Owner D5): the scope's guards passed, so no other player's action and no ticket work ran in it.
+            balanced = creativeBalance(CreativeStoreMoves.actor(player, false), watch.held,
+                    watch.blockEntity.getClass(), storeBefore, watch.playerBefore, storeAfter, playerAfter,
+                    item -> !CreativeStoreMoves.hasRoomFor(watch.inventory, item));
+        }
+        if (balanced == null) return Refusal.UNBALANCED;
+        List<PhysicalInventoryActionCorrelator.Transfer> transfers = balanced;
         if (transfers.isEmpty()) return Refusal.NO_CHANGE;
         Optional<ContainerTarget> target = watch.location.currentTarget();
         if (target.isEmpty()) return Refusal.NO_LOCATION;
@@ -517,6 +606,37 @@ public final class DirectStoreActions {
         return result.transfers();
     }
 
+    /**
+     * FU-300 (Owner D5): a creative player's own move that {@link #balance} cannot see, proven on the store side by
+     * {@link CreativeStoreMoves#prove} with {@code held}, the scope's hand's stack at begin. Advisor M1: only at a block
+     * entity whose exact class {@code store} is audited; a deposit only at {@link #CREATIVE_PUT_STORES}, a take-out with
+     * no gain only at {@link #CREATIVE_DELETED_TAKE_STORES} and only where {@code full} says the game deleted it (a full
+     * inventory). Null (counted by cause) when it does not prove.
+     */
+    static List<PhysicalInventoryActionCorrelator.Transfer> creativeBalance(
+            CreativeStoreMoves.Actor actor, ItemStack held, Class<?> store,
+            Map<InventoryItemIdentity, Long> storeBefore, Map<InventoryItemIdentity, Long> playerBefore,
+            Map<InventoryItemIdentity, Long> storeAfter, Map<InventoryItemIdentity, Long> playerAfter,
+            Predicate<InventoryItemIdentity> full) {
+        boolean puts = store != null && CREATIVE_PUT_STORES.contains(store);
+        boolean deletes = store != null && CREATIVE_DELETED_TAKE_STORES.contains(store);
+        if (!puts && !deletes) {
+            CREATIVE_NOT_AUDITED.increment();
+            return null;
+        }
+        CreativeStoreMoves.Proof proof = CreativeStoreMoves.prove(actor, held, storeBefore, storeAfter, playerBefore,
+                playerAfter, item -> deletes && full.test(item));
+        if (!proof.proven()) {
+            CREATIVE_REFUSALS.get(proof.outcome()).increment();
+            return null;
+        }
+        if (proof.transfer().direction() == TransactionDirection.DEPOSIT && !puts) {
+            CREATIVE_NOT_AUDITED.increment();
+            return null;
+        }
+        return List.of(proof.transfer());
+    }
+
     static Map<InventoryItemIdentity, Long> playerTotals(Inventory inventory) throws DirectStoreSources.Unreadable {
         if (inventory.getClass() != Inventory.class || inventory.getContainerSize() != PLAYER_SLOTS) {
             throw new DirectStoreSources.Unreadable("inventory");
@@ -537,6 +657,16 @@ public final class DirectStoreActions {
     /** Counted outcomes (tests and status). */
     static long counted(Refusal refusal) {
         return COUNTS.get(refusal).sum();
+    }
+
+    /** A creative watch's store-side refusals by outcome (tests and status; own check NIT-2). */
+    static long countedCreative(CreativeStoreMoves.Outcome outcome) {
+        return CREATIVE_REFUSALS.get(outcome).sum();
+    }
+
+    /** Creative store-side proofs refused because the block entity's exact class is not audited (Advisor M1). */
+    static long countedCreativeNotAudited() {
+        return CREATIVE_NOT_AUDITED.sum();
     }
 
     private static void count(Refusal refusal) {
