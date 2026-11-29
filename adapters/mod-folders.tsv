@@ -95,7 +95,9 @@ io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsScannerBinding	
 io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsScannerCarrier	rftools	rftoolsstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsScannerOperations	rftools	rftoolsstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsStorageMenuAdapter	rftools	rftoolsstorage	adapter
+io.github.betapetey.eventtrail.inventory.adapters.sgjourney.SgJourneyCoverActions	sgjourney	sgjourney	support
 io.github.betapetey.eventtrail.inventory.adapters.simpletomb.SimpleTombGraveSpec	simpletomb	simpletomb	support
+io.github.betapetey.eventtrail.inventory.adapters.snowyspirit.SnowySpiritWreathActions	snowyspirit	snowyspirit	support
 io.github.betapetey.eventtrail.inventory.adapters.sophisticated.BackpackMenuActions	sophisticated	sophisticatedbackpacks,sophisticatedstoragecreateintegration,sophisticatedstorageinmotion	support
 io.github.betapetey.eventtrail.inventory.adapters.sophisticated.LinkedGroupWatch	sophisticated	sophisticatedcore	support
 io.github.betapetey.eventtrail.inventory.adapters.sophisticated.SophisticatedBackpacksMenuAdapter	sophisticated	sophisticatedbackpacks	adapter
@@ -244,5 +246,8 @@ io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStoragePacketMixin	pock
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsRequestPacketMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMenuMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMixin	rftools	rftoolsstorage	mixin
+io.github.betapetey.eventtrail.mixin.sgjourney.SgJourneyBreakEventMixin	sgjourney	sgjourney	mixin
+io.github.betapetey.eventtrail.mixin.sgjourney.SgJourneyCoverBlockMixin	sgjourney	sgjourney	mixin
+io.github.betapetey.eventtrail.mixin.snowyspirit.SnowySpiritWreathHandlerMixin	snowyspirit	snowyspirit	mixin
 io.github.betapetey.eventtrail.mixin.sophisticated.SophisticatedLinkedCommitMixin	sophisticated	sophisticatedcore	mixin
 io.github.betapetey.eventtrail.mixin.storagemotion.StorageInMotionMotionMixin	storagemotion	sophisticatedstorageinmotion	mixin

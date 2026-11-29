@@ -12,7 +12,7 @@ import java.util.Optional;
  * twenty menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other twenty-eight keys cover the
+ * today each mod has one); the other thirty keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
@@ -109,7 +109,11 @@ public enum AdapterKey {
     /** Create Ore Excavation drill bit deposit and withdrawal bridge key (two hook classes, no menu). */
     CREATE_ORE_EXCAVATION(Kind.BRIDGE, "createoreexcavation", "Create Ore Excavation"),
     /** Ecologics Pot deposit bridge key (two hook classes, no menu). */
-    ECOLOGICS(Kind.BRIDGE, "ecologics", "Ecologics");
+    ECOLOGICS(Kind.BRIDGE, "ecologics", "Ecologics"),
+    /** Stargate Journey cover bridge key (two hooks, no menu). */
+    SGJOURNEY(Kind.BRIDGE, "sgjourney", "Stargate Journey"),
+    /** Snowy Spirit wreath deposit bridge key (one hook class, no menu). */
+    SNOWY_SPIRIT(Kind.BRIDGE, "snowyspirit", "Snowy Spirit");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

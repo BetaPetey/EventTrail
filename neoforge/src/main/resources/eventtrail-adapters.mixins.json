@@ -139,7 +139,10 @@
     "createoreexcavation.CreateOreExcavationExcavatorMixin",
     "createoreexcavation.CreateOreExcavationPlayerPacketMixin",
     "ecologics.EcologicsPlayerPacketMixin",
-    "ecologics.EcologicsPotBlockMixin"
+    "ecologics.EcologicsPotBlockMixin",
+    "sgjourney.SgJourneyCoverBlockMixin",
+    "sgjourney.SgJourneyBreakEventMixin",
+    "snowyspirit.SnowySpiritWreathHandlerMixin"
   ],
   "injectors": {
     "defaultRequire": 0
