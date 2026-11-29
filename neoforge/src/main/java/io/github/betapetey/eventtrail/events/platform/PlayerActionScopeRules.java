@@ -90,7 +90,10 @@ final class PlayerActionScopeRules {
      * sneak take from a grave: no use scope, so it takes no inventory snapshot and is never a withdrawal candidate.
      * TICKET (GF-SCOPE-TICKET, Owner Q522) is a mod's own later-tick work opened from a player's recorded place: the
      * masks of a USE_ON scope whose clicked block is the origin, but no use scope (no inventory snapshot, no
-     * withdrawal, no right-click harvest), so it writes place and break rows only.
+     * withdrawal, no right-click harvest), so it writes place and break rows only. GF-SCOPE-PAYLOAD: PAYLOAD (the one
+     * main-thread task of a server-bound custom payload), MENU_BUTTON (a menu's clickMenuButton) and USE_TICK (an
+     * item's use tick, finish or release) are no use scopes either: no inventory snapshot, no withdrawal, no
+     * right-click harvest.
      */
     enum Kind {
         USE,
@@ -100,7 +103,10 @@ final class PlayerActionScopeRules {
         INTERACT,
         STEERED,
         GRAVE_SNEAK,
-        TICKET;
+        TICKET,
+        PAYLOAD,
+        MENU_BUTTON,
+        USE_TICK;
 
         boolean isUse() {
             return this == USE || this == USE_ON;

@@ -33,6 +33,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
@@ -40,6 +41,8 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -107,6 +110,12 @@ import java.util.stream.Stream;
  * outside it is credited from the ticket. The adapter contract:
  * Direct, immediate completion only; never a machine's list, queue or timer.</p>
  *
+ * <p>GF-SCOPE-PAYLOAD: the same scope also opens around the one server-thread task of a real player's server-bound
+ * custom payload ({@link #payloadWork}), around a menu's {@code clickMenuButton} from his button click
+ * ({@link #openMenuButton}), and around the player's item use tick and release ({@link #openUseTick},
+ * {@link #openUseRelease}). Same observer, masks, row cap and rows; none of them is a use scope, and none stays open
+ * past its one call: work it queues for later is outside every scope.</p>
+ *
  * <p>EventTrail's own failures are caught as {@code HookGuard} does ({@link Throwable}), so the game's call and the
  * other writers' offers always run; every failure is counted and logged through its own rate gate.</p>
  */
@@ -134,6 +143,7 @@ public final class PlayerActionScopes {
     private static final LongAdder NOT_CHECKED = new LongAdder();
     private static final LongAdder LOCATION_WITHHELD = new LongAdder();
     private static final LongAdder TICKETS_REFUSED = new LongAdder();
+    private static final LongAdder PAYLOAD_SENDERS_REFUSED = new LongAdder();
 
     private static final StackWalker WALKER = StackWalker.getInstance();
 
@@ -521,6 +531,173 @@ public final class PlayerActionScopes {
         return type == MoverType.PLAYER && vehicle != null && vehicleClass != null
                 && !LivingEntity.class.isAssignableFrom(vehicleClass) && player != null && vehicle != player
                 && controller == player && rootVehicle == vehicle;
+    }
+
+    // ----- GF-SCOPE-PAYLOAD -----------------------------------------------------------------------------------------
+
+    /**
+     * GF-SCOPE-PAYLOAD (1): the work NeoForge's server payload context hands to {@code enqueueWork} for a server-bound
+     * custom payload (every main-thread handler through {@code MainThreadPayloadHandler}, and the main-thread work of a
+     * network-thread handler). Handed over off the server thread (the queued case), the returned task opens a PAYLOAD
+     * scope for the payload's sender when it runs on the server thread, runs {@code work} inside it and closes it when
+     * {@code work} returns or throws; nothing the work queues further is inside it. Handed over on the server thread
+     * (run inline) {@code work} is returned unchanged: inside a handler it joins the scope already open, and with no
+     * scope open (a context kept and used on a later tick) it credits nothing (Owner Q522). With no play-phase sender
+     * (the configuration phase) {@code work} is returned unchanged; a null task stays null. The sender is read from
+     * the connection when the task runs.
+     */
+    public static Runnable payloadWork(Object listener, ResourceLocation payloadId, Runnable work) {
+        if (work == null || !(listener instanceof ServerGamePacketListenerImpl connection)) return work;
+        return payloadRun(onServerThread(connection), work, () -> openPayload(connection, payloadId));
+    }
+
+    /** GF-SCOPE-PAYLOAD (1): as {@link #payloadWork(Object, ResourceLocation, Runnable)}, for value-returning work. */
+    public static <T> Supplier<T> payloadWork(Object listener, ResourceLocation payloadId, Supplier<T> work) {
+        if (work == null || !(listener instanceof ServerGamePacketListenerImpl connection)) return work;
+        return payloadGet(onServerThread(connection), work, () -> openPayload(connection, payloadId));
+    }
+
+    /**
+     * Whether {@code enqueueWork} is called on the connection's server thread (where NeoForge runs the task inline),
+     * read as NeoForge reads it. A failure to read counts and answers true, so the task is handed on unwrapped and
+     * credits nothing new (fail closed).
+     */
+    private static boolean onServerThread(ServerGamePacketListenerImpl connection) {
+        try {
+            return connection.getMainThreadEventLoop().isSameThread();
+        } catch (Throwable failure) {
+            report("payload", failure);
+            return true;
+        }
+    }
+
+    /** The payload task: unchanged when handed over on the server thread (or null), else run inside {@code opener}. */
+    static Runnable payloadRun(boolean onServerThread, Runnable work, Supplier<Scope> opener) {
+        if (work == null || onServerThread) return work;
+        return () -> {
+            try (Scope scope = opener.get()) {
+                work.run();
+            }
+        };
+    }
+
+    /** As {@link #payloadRun}, for value-returning work. */
+    static <T> Supplier<T> payloadGet(boolean onServerThread, Supplier<T> work, Supplier<Scope> opener) {
+        if (work == null || onServerThread) return work;
+        return () -> {
+            try (Scope scope = opener.get()) {
+                return work.get();
+            }
+        };
+    }
+
+    /**
+     * The PAYLOAD scope of one payload task: the connection's player now, while still in the world (not removed);
+     * then {@link #open}'s guards (server thread, nesting, never a FakePlayer, no gadget in hand, the very object the
+     * player list holds). A sender that is gone opens nothing (counted); with a scope open on this thread that work
+     * gets a foreign handle, so it is never the open scope's.
+     */
+    static Scope openPayload(ServerGamePacketListenerImpl connection, ResourceLocation payloadId) {
+        try {
+            ServerPlayer player = connection == null ? null : connection.player;
+            if (!senderPresent(player != null, () -> player.isRemoved())) {
+                PAYLOAD_SENDERS_REFUSED.increment();
+                return refusedWork(outerFrame());
+            }
+            return open(PlayerActionScopeRules.Kind.PAYLOAD, player, null, null, payloadDetail(payloadId));
+        } catch (Throwable failure) {
+            report("payload", failure);
+            try {
+                return refusedWork(outerFrame());
+            } catch (Throwable ignored) {
+                return NOOP;
+            }
+        }
+    }
+
+    /** Whether a payload's sender can be credited at all: there is one, and its player object is not removed. */
+    static boolean senderPresent(boolean present, BooleanSupplier removed) {
+        return present && !removed.getAsBoolean();
+    }
+
+    /** Refused work never joins a scope open on this thread ({@code outer}, or null): a foreign handle, else nothing. */
+    static Scope refusedWork(PlayerActionScopeFrame outer) {
+        return outer == null ? NOOP : new Foreign(outer);
+    }
+
+    /** The detail of a PAYLOAD scope's rows. */
+    static String payloadDetail(ResourceLocation payloadId) {
+        return payloadId == null ? "payload" : "payload " + payloadId;
+    }
+
+    /**
+     * GF-SCOPE-PAYLOAD (2): a menu's {@code clickMenuButton} called from {@code handleContainerButtonClick} for the
+     * clicking player (an enchanting, stonecutter or lectern button, a mod's screen button sent as a button click).
+     */
+    public static Scope openMenuButton(Player player, AbstractContainerMenu menu) {
+        try {
+            if (!(player instanceof ServerPlayer serverPlayer)) return NOOP;
+            return open(PlayerActionScopeRules.Kind.MENU_BUTTON, serverPlayer, null, null, menuButtonDetail(menu));
+        } catch (Throwable failure) {
+            report("open", failure);
+            return NOOP;
+        }
+    }
+
+    /** The detail of a MENU_BUTTON scope's rows: the menu type's id when it can be read. */
+    static String menuButtonDetail(AbstractContainerMenu menu) {
+        try {
+            ResourceLocation type = menu == null ? null : BuiltInRegistries.MENU.getKey(menu.getType());
+            if (type != null) return "menu button " + type;
+        } catch (Throwable unreadable) {
+            // The player's own inventory menu has no type: the plain detail.
+        }
+        return "menu button";
+    }
+
+    /**
+     * GF-SCOPE-PAYLOAD (3): one use tick of a ServerPlayer's item in use ({@code LivingEntity#updatingUsingItem}:
+     * {@code onUseTick}, and on the last tick {@code finishUsingItem}). Opens only while the player is using an item; the
+     * detail is {@link #useTickDetail} of the used hand's item. Any other living entity opens nothing.
+     */
+    public static Scope openUseTick(LivingEntity entity) {
+        try {
+            if (!(entity instanceof ServerPlayer player) || !player.isUsingItem()) return NOOP;
+            return open(PlayerActionScopeRules.Kind.USE_TICK, player, null, null,
+                    useTickDetail(player.getItemInHand(player.getUsedItemHand())));
+        } catch (Throwable failure) {
+            report("open", failure);
+            return NOOP;
+        }
+    }
+
+    /**
+     * GF-SCOPE-PAYLOAD (3): a ServerPlayer's {@code LivingEntity#releaseUsingItem} ({@code releaseUsing}) with an item
+     * in use. Inside handlePlayerAction's scope (RELEASE_USE_ITEM) it joins that scope; elsewhere it opens its own.
+     */
+    public static Scope openUseRelease(LivingEntity entity) {
+        try {
+            if (!(entity instanceof ServerPlayer player) || player.getUseItem().isEmpty()) return NOOP;
+            return open(PlayerActionScopeRules.Kind.USE_TICK, player, null, null,
+                    useTickDetail(player.getItemInHand(player.getUsedItemHand())));
+        } catch (Throwable failure) {
+            report("open", failure);
+            return NOOP;
+        }
+    }
+
+    /**
+     * The detail of a USE_TICK scope's rows: "using &lt;item id&gt;", so its rows group apart from a right-click's
+     * "held &lt;item id&gt;" (the detail only keys burst grouping, LookupGrouper); "player action" with no item.
+     */
+    static String useTickDetail(ItemStack used) {
+        if (used == null || used.isEmpty()) return "player action";
+        return "using " + BuiltInRegistries.ITEM.getKey(used.getItem());
+    }
+
+    /** GF-SCOPE-PAYLOAD: payload tasks whose sender was gone when they ran (nothing opened), since this started. */
+    public static long payloadSendersRefused() {
+        return PAYLOAD_SENDERS_REFUSED.sum();
     }
 
     /** How {@link #open} answers, in its guard order. */
