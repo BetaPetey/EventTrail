@@ -37,6 +37,7 @@ io.github.betapetey.eventtrail.inventory.adapters.create.CreateOpeningScope	crea
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateOrientedPose	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateStorageCarrier	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.SophisticatedCreateMountedMenuAdapter	create+sophisticated	create,sophisticatedstorage,sophisticatedstoragecreateintegration	adapter
+io.github.betapetey.eventtrail.inventory.adapters.custommachinery.CustomMachineryMenuAdapter	custommachinery	custommachinery	adapter
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderFrequencyCarrier	enderstorage	enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderMenuCarrier	enderstorage	enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderMountedAnchor	enderstorage	enderstorage	support
@@ -45,6 +46,7 @@ io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderStorageBindi
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderStorageCarrier	enderstorage	enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderStorageMenuAdapter	enderstorage	enderstorage	adapter
 io.github.betapetey.eventtrail.inventory.adapters.epitaphs.EpitaphsGraveSpec	epitaphs	epitaphs	support
+io.github.betapetey.eventtrail.inventory.adapters.excessiveutilities.BagOfHoldingMenuAdapter	excessiveutilities	excessive_utilities	adapter
 io.github.betapetey.eventtrail.inventory.adapters.functionalstorage.FunctionalStorageDirectActions	functionalstorage	functionalstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraveSpec	gravestone	gravestone	support
 io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraves	gravestone	gravestone	support
@@ -57,6 +59,7 @@ io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTabAccess
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTerminalsBinding	integrated	integratedterminals	support
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTerminalsMenuAdapter	integrated	integratedterminals	adapter
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTerminalsOperations	integrated	integratedterminals	support
+io.github.betapetey.eventtrail.inventory.adapters.legendarymonuments.LegendaryMonumentsMenuAdapter	legendarymonuments	legendarymonuments	adapter
 io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrMenuAdapter	lootr	lootr	adapter
 io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrPersonalMode	lootr	lootr	support
 io.github.betapetey.eventtrail.inventory.adapters.mekanism.MekanismMenuAdapter	mekanism	mekanism	adapter

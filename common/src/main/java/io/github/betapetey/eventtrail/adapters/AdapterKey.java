@@ -9,10 +9,10 @@ import java.util.Optional;
  * <p>The OFF state, the de-duplicated skip warnings and the hook family gate
  * are kept per key, never per adapter id string, because an adapter id names a
  * behaviour path and one adapter may choose between several paths. Each of the
- * sixteen menu keys belongs to exactly one specification of
+ * nineteen menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other twenty-two keys cover the
+ * today each mod has one); the other twenty-three keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
@@ -91,7 +91,13 @@ public enum AdapterKey {
      * ordinal moves, so a changed member turns off only the placement hook, never the part reader
      * ({@link #PARTS_INTEGRATED_DYNAMICS}). Rows leave through the part-removal bridge.
      */
-    PARTS_INTEGRATED_DYNAMICS_PLACE(Kind.BRIDGE, "integrateddynamics", "Integrated Dynamics part placement");
+    PARTS_INTEGRATED_DYNAMICS_PLACE(Kind.BRIDGE, "integrateddynamics", "Integrated Dynamics part placement"),
+    /** Menu key added with the Excessive Utilities Bag of Holding adapter. */
+    EXCESSIVE_UTILITIES(Kind.MENU, "excessive_utilities", "Excessive Utilities"),
+    /** Menu key added with the Custom Machinery adapter. */
+    CUSTOM_MACHINERY(Kind.MENU, "custommachinery", "Custom Machinery"),
+    /** Menu key added with the Legendary Monuments Key Items adapter. */
+    LEGENDARY_MONUMENTS(Kind.MENU, "legendarymonuments", "Legendary Monuments");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

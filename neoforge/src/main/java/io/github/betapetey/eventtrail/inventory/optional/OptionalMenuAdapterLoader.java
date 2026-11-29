@@ -213,7 +213,40 @@ public final class OptionalMenuAdapterLoader {
                     Set.of("tfar.metalbarrels.menu.MetalBarrelMenu"),
                     false,
                     "metalbarrels-",
-                    "io.github.betapetey.eventtrail.inventory.adapters.metalbarrels.MetalBarrelsMenuAdapter"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.metalbarrels.MetalBarrelsMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.EXCESSIVE_UTILITIES,
+                    "excessive_utilities",
+                    "Excessive Utilities",
+                    "1.12.0-build.77",
+                    Map.of("aaron", "1.21.1-1.23.0-build.46"),
+                    "Excessive Utilities 1.12.0-build.77 with Aaron 1.21.1-1.23.0-build.46 Bag of Holding menu: the held bag's container, keyed on the bag id, re-proven at every action",
+                    Set.of("dev.aaronhowser.mods.excessive_utilities.menu.bag_of_holding.BagOfHoldingMenu"),
+                    false,
+                    "excessiveutilities-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.excessiveutilities.BagOfHoldingMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.CUSTOM_MACHINERY,
+                    "custommachinery",
+                    "Custom Machinery",
+                    "1.21.1-0.10.74",
+                    Map.of(),
+                    "Custom Machinery 1.21.1-0.10.74 machine menu: the menu's item component slots over the machine tile, re-proven at every action",
+                    Set.of("fr.frinn.custommachinery.common.init.CustomMachineContainer"),
+                    false,
+                    "custommachinery-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.custommachinery.CustomMachineryMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.LEGENDARY_MONUMENTS,
+                    "legendarymonuments",
+                    "Legendary Monuments",
+                    "8.2-Keep-Fighting",
+                    Map.of(),
+                    "Legendary Monuments 8.2-Keep-Fighting Key Items menu: the 63 key slots over the player's own store, re-proven at every action",
+                    Set.of("com.jorgaomc.legendarymonuments.menu.KeyItemsMenu"),
+                    false,
+                    "legendarymonuments-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.legendarymonuments.LegendaryMonumentsMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();
@@ -251,7 +284,7 @@ public final class OptionalMenuAdapterLoader {
     }
 
     /**
-     * Read-only current state of all adapter keys (the 16 menu keys and the bridge and location keys):
+     * Read-only current state of all adapter keys (the 19 menu keys and the bridge and location keys):
      * the published startup decision with every key the fail-safe switched OFF since server start merged
      * in as its OFF state. Obtaining it never emits warnings.
      */
