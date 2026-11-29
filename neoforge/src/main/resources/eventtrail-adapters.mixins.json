@@ -142,7 +142,15 @@
     "ecologics.EcologicsPotBlockMixin",
     "sgjourney.SgJourneyCoverBlockMixin",
     "sgjourney.SgJourneyBreakEventMixin",
-    "snowyspirit.SnowySpiritWreathHandlerMixin"
+    "snowyspirit.SnowySpiritWreathHandlerMixin",
+    "electroenergetics.ElectroenergeticsPlayerPacketMixin",
+    "electroenergetics.ElectroenergeticsPanelBlockMixin",
+    "electroenergetics.ElectroenergeticsFuseHolderBlockMixin",
+    "createsubmarine.CreateSubmarineMineMixin",
+    "berrypouch.BerryPouchHarvestMixin",
+    "foundation.FoundationStorageBlockMixin",
+    "foundation.VineryWineBottleBlockMixin",
+    "snowrealmagic.SnowRealMagicAttackMixin"
   ],
   "injectors": {
     "defaultRequire": 0

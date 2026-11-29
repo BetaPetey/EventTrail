@@ -13,9 +13,13 @@ import java.util.Optional;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.AE2;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_CAST;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_ITEM;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.BERRY_POUCH;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BUILDING_GADGETS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_SUBMARINE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.ELECTROENERGETICS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ENDER_STORAGE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.FOUNDATION_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.FUNCTIONAL_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.GRAVESTONE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.INTEGRATED_TERMINALS;
@@ -31,6 +35,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.REFINED_STORAGE
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.RFTOOLS_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SABLE_FRAME;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SGJOURNEY;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.SNOW_REAL_MAGIC;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_BACKPACKS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_LINKED_GROUPS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_STORAGE_CREATE;
@@ -42,9 +47,10 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_MOB_SPAW
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_ORE_EXCAVATION;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ECOLOGICS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SNOWY_SPIRIT;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.VINERY;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 138 optional-mod hook classes (work map R4-wire; the
+ * The hook-to-key table: which adapter keys own each of the 146 optional-mod hook classes (work map R4-wire; the
  * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
  * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
  * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
@@ -53,7 +59,11 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.SNOWY_SPIRIT;
  * Blazier hooks, the 126th is Nether Chested's menu-bind hook, the 127th and 128th are Create:Mechanical
  * Confection's food tray hooks, the 129th to 131st are Create: Mob Spawners' mechanical spawner hooks, the 132nd and
  * 133rd are Create Ore Excavation's excavator hooks, the 134th and 135th are Ecologics' Pot hooks, the 136th and
- * 137th are Stargate Journey's cover hooks, and the 138th is Snowy Spirit's wreath hook class).
+ * 137th are Stargate Journey's cover hooks, the 138th is Snowy Spirit's wreath hook class, the 139th to 141st are
+ * Create: Electro Energetics' packet, panel and fuse holder hooks, the 142nd is Create Submarine's Underwater Mine
+ * blast hook, the 143rd is Berry Pouch's apricorn basket harvest, row berrypouch#0, the 144th is Let's Do
+ * Foundation's storage block, the 145th is Vinery's wine bottle block, row vinery#3, and the 146th is Snow! Real
+ * Magic's covered-block break, row snowrealmagic#3).
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
@@ -344,6 +354,20 @@ public final class HookCatalog {
         one(rows, SGJOURNEY, "sgjourney.SgJourneyCoverBlockMixin", "sgjourney.SgJourneyBreakEventMixin");
         // Snowy Spirit records a wreath deposit at the door.
         one(rows, SNOWY_SPIRIT, "snowyspirit.SnowySpiritWreathHandlerMixin");
+        // Create: Electro Energetics: the player's use-item packet, the electrical panel (attach, sneak-wrench removal) and the fuse holder (insert, take-back).
+        one(rows, ELECTROENERGETICS, "electroenergetics.ElectroenergeticsPlayerPacketMixin",
+                "electroenergetics.ElectroenergeticsPanelBlockMixin", "electroenergetics.ElectroenergeticsFuseHolderBlockMixin");
+        // Create Deep Seas (create_submarine): the Underwater Mine's blast, one neutral explosion session.
+        one(rows, CREATE_SUBMARINE,
+                "createsubmarine.CreateSubmarineMineMixin");
+        // Berry Pouch: the apricorn basket harvest click, its pickup rows (row berrypouch#0; the break and place rows are GF-SCOPE's).
+        one(rows, BERRY_POUCH,
+                "berrypouch.BerryPouchHarvestMixin");
+        // Let's Do Foundation storage and Vinery's wine bottle block: direct deposit and withdrawal (no menu opens).
+        one(rows, FOUNDATION_STORAGE, "foundation.FoundationStorageBlockMixin");
+        one(rows, VINERY, "foundation.VineryWineBottleBlockMixin");
+        // Snow! Real Magic: the left-click on a snow layer that hides a plant (a direct break; no menu opens).
+        one(rows, SNOW_REAL_MAGIC, "snowrealmagic.SnowRealMagicAttackMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

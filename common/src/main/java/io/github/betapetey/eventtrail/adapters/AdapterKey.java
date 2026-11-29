@@ -12,7 +12,7 @@ import java.util.Optional;
  * twenty menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other thirty keys cover the
+ * today each mod has one); the other thirty-six keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
@@ -113,7 +113,19 @@ public enum AdapterKey {
     /** Stargate Journey cover bridge key (two hooks, no menu). */
     SGJOURNEY(Kind.BRIDGE, "sgjourney", "Stargate Journey"),
     /** Snowy Spirit wreath deposit bridge key (one hook class, no menu). */
-    SNOWY_SPIRIT(Kind.BRIDGE, "snowyspirit", "Snowy Spirit");
+    SNOWY_SPIRIT(Kind.BRIDGE, "snowyspirit", "Snowy Spirit"),
+    /** Create: Electro Energetics direct-action bridge key (three hook classes, no menu). */
+    ELECTROENERGETICS(Kind.BRIDGE, "electroenergetics", "Create: Electro Energetics"),
+    /** Create Submarine (Create Deep Seas): the Underwater Mine's blast, written as one neutral explosion session. */
+    CREATE_SUBMARINE(Kind.BRIDGE, "create_submarine", "Create Submarine"),
+    /** Berry Pouch: the Apricorn Basket harvest hook (pickup rows). A bridge key on Berry Pouch's mod id; no menu specification belongs to it. */
+    BERRY_POUCH(Kind.BRIDGE, "berrypouch", "Berry Pouch"),
+    /** Let's Do Foundation storage (Vinery's racks, bottle storage and wine box and Foundation's wall shelf): the deposit and withdrawal of its storage blocks (a direct operation). A bridge key on Foundation's mod id; no menu specification belongs to it. */
+    FOUNDATION_STORAGE(Kind.BRIDGE, "foundation", "Let's Do Foundation storage"),
+    /** Vinery: the wine bottle block's own deposit and withdrawal (a direct operation). A bridge key on Vinery's mod id; no menu specification belongs to it. */
+    VINERY(Kind.BRIDGE, "vinery", "Vinery wine bottles"),
+    /** Snow! Real Magic: the covered-block break hook (a left-click on a snow layer that hides a plant). A bridge key on the mod's id; no menu specification belongs to it. */
+    SNOW_REAL_MAGIC(Kind.BRIDGE, "snowrealmagic", "Snow! Real Magic!");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

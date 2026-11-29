@@ -17,6 +17,7 @@ io.github.betapetey.eventtrail.events.parts.EnderIoPartSlots	enderio	enderio	sup
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartReader	integrated	integrateddynamics	part-reader
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartSlots	integrated	integrateddynamics	support
+io.github.betapetey.eventtrail.events.snowrealmagic.SnowRealMagicCoveredBreak	snowrealmagic	snowrealmagic	support
 io.github.betapetey.eventtrail.events.spells.ArsCastAuditBridge	ars	ars_nouveau	support
 io.github.betapetey.eventtrail.events.spells.ArsEngineCreditGuard	ars	ars_nouveau	support
 io.github.betapetey.eventtrail.events.spells.ArsItemAuditRuntime	ars	ars_nouveau	support
@@ -26,8 +27,10 @@ io.github.betapetey.eventtrail.events.spells.ArsSpellAuditRuntime	ars	ars_nouvea
 io.github.betapetey.eventtrail.events.spells.IronsCastAuditBridge	irons	irons_spellbooks	support
 io.github.betapetey.eventtrail.events.spells.IronsEngineCreditGuard	irons	irons_spellbooks	support
 io.github.betapetey.eventtrail.events.spells.IronsSpellAuditRuntime	irons	irons_spellbooks	support
+io.github.betapetey.eventtrail.events.submarine.CreateSubmarineMineBlasts	createsubmarine	create_submarine	support
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MenuAdapter	ae2	ae2	adapter
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2WtlibMenuAdapter	ae2	ae2wtlib	adapter
+io.github.betapetey.eventtrail.inventory.adapters.berrypouch.BerryPouchHarvestActions	berrypouch	berrypouch	support
 io.github.betapetey.eventtrail.inventory.adapters.corpse.CorpseGraveSpec	corpse	corpse	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEnderMountedAnchor	create+enderstorage	create,enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEntityCarrier	create	create	support
@@ -42,6 +45,7 @@ io.github.betapetey.eventtrail.inventory.adapters.createmobspawners.CreateMobSpa
 io.github.betapetey.eventtrail.inventory.adapters.createoreexcavation.CreateOreExcavationDrillActions	createoreexcavation	createoreexcavation	support
 io.github.betapetey.eventtrail.inventory.adapters.custommachinery.CustomMachineryMenuAdapter	custommachinery	custommachinery	adapter
 io.github.betapetey.eventtrail.inventory.adapters.ecologics.EcologicsPotActions	ecologics	ecologics	support
+io.github.betapetey.eventtrail.inventory.adapters.electroenergetics.ElectroenergeticsDirectActions	electroenergetics	electroenergetics	support
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderFrequencyCarrier	enderstorage	enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderMenuCarrier	enderstorage	enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderMountedAnchor	enderstorage	enderstorage	support
@@ -51,6 +55,7 @@ io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderStorageCarri
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderStorageMenuAdapter	enderstorage	enderstorage	adapter
 io.github.betapetey.eventtrail.inventory.adapters.epitaphs.EpitaphsGraveSpec	epitaphs	epitaphs	support
 io.github.betapetey.eventtrail.inventory.adapters.excessiveutilities.BagOfHoldingMenuAdapter	excessiveutilities	excessive_utilities	adapter
+io.github.betapetey.eventtrail.inventory.adapters.foundation.FoundationStorageActions	foundation	foundation,vinery	support
 io.github.betapetey.eventtrail.inventory.adapters.functionalstorage.FunctionalStorageDirectActions	functionalstorage	functionalstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraveSpec	gravestone	gravestone	support
 io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraves	gravestone	gravestone	support
@@ -187,6 +192,7 @@ io.github.betapetey.eventtrail.mixin.arsitem.ArsItemResolverMixin	ars	ars_nouvea
 io.github.betapetey.eventtrail.mixin.arsitem.ArsItemSelfMixin	ars	ars_nouveau	mixin
 io.github.betapetey.eventtrail.mixin.arsitem.ArsItemTossMixin	ars	ars_nouveau	mixin
 io.github.betapetey.eventtrail.mixin.arsitem.ArsItemTouchMixin	ars	ars_nouveau	mixin
+io.github.betapetey.eventtrail.mixin.berrypouch.BerryPouchHarvestMixin	berrypouch	berrypouch	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCarriageMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateControlledMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateEntityBindingMixin	create	create	mixin
@@ -204,14 +210,20 @@ io.github.betapetey.eventtrail.mixin.createmobspawners.CreateMobSpawnersSpawnerB
 io.github.betapetey.eventtrail.mixin.createmobspawners.CreateMobSpawnersSpawnerEntityMixin	createmobspawners	create_mob_spawners	mixin
 io.github.betapetey.eventtrail.mixin.createoreexcavation.CreateOreExcavationExcavatorMixin	createoreexcavation	createoreexcavation	mixin
 io.github.betapetey.eventtrail.mixin.createoreexcavation.CreateOreExcavationPlayerPacketMixin	createoreexcavation	createoreexcavation	mixin
+io.github.betapetey.eventtrail.mixin.createsubmarine.CreateSubmarineMineMixin	createsubmarine	create_submarine	mixin
 io.github.betapetey.eventtrail.mixin.ecologics.EcologicsPlayerPacketMixin	ecologics	ecologics	mixin
 io.github.betapetey.eventtrail.mixin.ecologics.EcologicsPotBlockMixin	ecologics	ecologics	mixin
+io.github.betapetey.eventtrail.mixin.electroenergetics.ElectroenergeticsFuseHolderBlockMixin	electroenergetics	electroenergetics	mixin
+io.github.betapetey.eventtrail.mixin.electroenergetics.ElectroenergeticsPanelBlockMixin	electroenergetics	electroenergetics	mixin
+io.github.betapetey.eventtrail.mixin.electroenergetics.ElectroenergeticsPlayerPacketMixin	electroenergetics	electroenergetics	mixin
 io.github.betapetey.eventtrail.mixin.enderstorage.EnderChestOpenMixin	enderstorage	enderstorage	mixin
 io.github.betapetey.eventtrail.mixin.enderstorage.EnderFrequencyEpochMixin	enderstorage	enderstorage	mixin
 io.github.betapetey.eventtrail.mixin.enderstorage.EnderItemCapabilityMixin	enderstorage	enderstorage	mixin
 io.github.betapetey.eventtrail.mixin.enderstorage.EnderMenuCarrierMixin	enderstorage	enderstorage	mixin
 io.github.betapetey.eventtrail.mixin.enderstorage.EnderPouchOpenMixin	enderstorage	enderstorage	mixin
 io.github.betapetey.eventtrail.mixin.enderstorage.EnderStorageEpochMixin	enderstorage	enderstorage	mixin
+io.github.betapetey.eventtrail.mixin.foundation.FoundationStorageBlockMixin	foundation	foundation	mixin
+io.github.betapetey.eventtrail.mixin.foundation.VineryWineBottleBlockMixin	foundation	vinery	mixin
 io.github.betapetey.eventtrail.mixin.gravestone.GraveStoneBlockMixin	gravestone	gravestone	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedChannelMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedComponentStorageAccessor	integrated	integratedterminals	mixin
@@ -248,6 +260,7 @@ io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMenuMixin	rftools	rft
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.sgjourney.SgJourneyBreakEventMixin	sgjourney	sgjourney	mixin
 io.github.betapetey.eventtrail.mixin.sgjourney.SgJourneyCoverBlockMixin	sgjourney	sgjourney	mixin
+io.github.betapetey.eventtrail.mixin.snowrealmagic.SnowRealMagicAttackMixin	snowrealmagic	snowrealmagic	mixin
 io.github.betapetey.eventtrail.mixin.snowyspirit.SnowySpiritWreathHandlerMixin	snowyspirit	snowyspirit	mixin
 io.github.betapetey.eventtrail.mixin.sophisticated.SophisticatedLinkedCommitMixin	sophisticated	sophisticatedcore	mixin
 io.github.betapetey.eventtrail.mixin.storagemotion.StorageInMotionMotionMixin	storagemotion	sophisticatedstorageinmotion	mixin
