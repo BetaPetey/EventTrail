@@ -5,6 +5,7 @@ import io.github.betapetey.eventtrail.commands.InspectCommand;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.core.EventTrailRuntimeCoordinator;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.evidence.ExplosionPartPublisher;
 import io.github.betapetey.eventtrail.events.parts.PartRemovalItemCollector;
 import io.github.betapetey.eventtrail.events.platform.CommandCreditGuard;
@@ -163,6 +164,12 @@ public final class EventTrailMod {
     }
 
     private static void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        // deathdrop-fix-01 (Owner 3:40 AM 11-28, item 3): vanilla fires this event before it closes the leaving
+        // player's open screen, and the cleanup below removes the container session; a take still on the cursor is
+        // published first, so it is not lost when the close drops the cursor.
+        if (event.getEntity() instanceof ServerPlayer player && ownsPlayerState(player)) {
+            UniversalContainerTracker.publishHeldTakeBeforeForcedClose(player);
+        }
         playerLeft(event.getEntity(), EventTrailMod::clearPlayerRuntimeState);
     }
 

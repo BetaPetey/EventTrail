@@ -1557,6 +1557,177 @@ public final class UniversalContainerTracker {
     }
 
     /**
+     * deathdrop-fix-01 (Owner 3:40 AM and 4:47 AM 11-28, item 3): a take from the device onto the cursor is held as
+     * escrow until a later click or a live close writes it. Whatever closes the screen, when the close puts the cursor
+     * on the ground ({@link #cursorFallsOnClose}: a death, a disconnect, a dimension change, or a live close whose
+     * inventory cannot take the stack), the drop window records that drop, so the take is published here first:
+     * exactly one WITHDRAWAL, then the drop. The menu-close hooks call this before the drop window opens; the logout
+     * cleanup calls it before it removes the session (vanilla fires the logout event before it closes the screen). A
+     * close that returns the cursor to the inventory is not touched (resolvePhysicalClose writes that take as before),
+     * and neither is a close inside a click (resolvePhysicalClose counts that one as before).
+     *
+     * <p>Every other outcome with a held take clears the escrow, so no later point can write it again: a refused take
+     * is counted as a close-cursor drop (as resolvePhysicalClose counts its refusals), and a capture-gate refusal is
+     * counted by the gate. The R2-menu outermost catch applies.</p>
+     */
+    public static void publishHeldTakeBeforeForcedClose(ServerPlayer player) {
+        try {
+            heldTakeBeforeForcedClose(player, PRODUCTION_FORCED_CLOSE_IO);
+        } catch (Throwable failure) {
+            entryFailed("forced close", player, failure);
+        }
+    }
+
+    /** What {@link #heldTakeBeforeForcedClose} did; a refusal names the failed check. */
+    enum ForcedCloseTake {
+        CURSOR_STAYS, UNTRACKED, NO_SESSION, NOT_HELD, IN_CLICK, PUBLISHED, CAPTURE_REFUSED,
+        ADAPTER_DISABLED("adapter-disabled"), ESCROW_INCOMPLETE("escrow-incomplete"),
+        ESCROW_MISMATCH("escrow-mismatch"), CURSOR_UNREADABLE("cursor-unreadable"),
+        NOT_ON_CURSOR("not-on-cursor"), TARGET_LOST("target-lost"), ADAPTER_FAILED("adapter-failed");
+
+        private final String untracedDetail;
+
+        ForcedCloseTake() {
+            this(null);
+        }
+
+        ForcedCloseTake(String untracedDetail) {
+            this.untracedDetail = untracedDetail;
+        }
+
+        String untracedDetail() {
+            return untracedDetail;
+        }
+    }
+
+    /** deathdrop-fix-01 test seam: the capture gate, the current target and the publish of the take. */
+    interface ForcedCloseIo {
+        boolean admitCapture();
+
+        Optional<ContainerTarget> target(Supplier<Optional<ContainerTarget>> current);
+
+        void publish(ServerPlayer player, InventoryTransactionEvidence take);
+    }
+
+    private static final ForcedCloseIo PRODUCTION_FORCED_CLOSE_IO = new ForcedCloseIo() {
+        @Override
+        public boolean admitCapture() {
+            return EventTrailManager.getInstance().admitCapture();
+        }
+
+        @Override
+        public Optional<ContainerTarget> target(Supplier<Optional<ContainerTarget>> current) {
+            return current.get();
+        }
+
+        @Override
+        public void publish(ServerPlayer player, InventoryTransactionEvidence take) {
+            publishTransfers(player, List.of(take));
+        }
+    };
+
+    static ForcedCloseTake heldTakeBeforeForcedClose(ServerPlayer player, ForcedCloseIo io) {
+        if (player == null || !cursorFallsOnClose(player)) return ForcedCloseTake.CURSOR_STAYS;
+        // GF-FAKEPLAYER-ID: as the close of an admitted session, type-only.
+        if (!trackedActorType(player)) return ForcedCloseTake.UNTRACKED;
+        Session session = SESSIONS.get(player.getUUID());
+        if (session == null
+                || session.strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL
+                || !isExactMenuIdentity(session.menu, player.containerMenu)) {
+            return ForcedCloseTake.NO_SESSION;
+        }
+        if (session.cursorEscrow.isEmpty() && session.cursorRoleEscrow.isEmpty()) return ForcedCloseTake.NOT_HELD;
+        if (session.actionInProgress) return ForcedCloseTake.IN_CLICK;
+
+        ForcedCloseTake outcome = resolveForcedCloseTake(player, session, io);
+        if (outcome.untracedDetail() != null) closeCursorUntraced(session, outcome.untracedDetail());
+        // Published or refused, the take leaves the escrow here, so it is never written again.
+        session.cursorEscrow = Optional.empty();
+        session.cursorRoleEscrow = Optional.empty();
+        return outcome;
+    }
+
+    private static ForcedCloseTake resolveForcedCloseTake(ServerPlayer player, Session session, ForcedCloseIo io) {
+        if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
+            return ForcedCloseTake.ADAPTER_DISABLED;
+        }
+        if (session.cursorEscrow.isEmpty() || session.cursorRoleEscrow.isEmpty()) {
+            return ForcedCloseTake.ESCROW_INCOMPLETE;
+        }
+        PhysicalInventoryActionCorrelator.CursorEscrow escrow = session.cursorEscrow.orElseThrow();
+        PhysicalInventoryRoleResolver.RoleEscrow roleEscrow = session.cursorRoleEscrow.orElseThrow();
+        if (!roleEscrow.item().equals(escrow.item()) || roleEscrow.quantity() != escrow.quantity()) {
+            return ForcedCloseTake.ESCROW_MISMATCH;
+        }
+        // The cursor is not part of the inventory, so death loot leaves it as it was; the take must still be on it.
+        Snapshot cursor = snapshotCursor(session.menu);
+        if (!cursor.complete) return ForcedCloseTake.CURSOR_UNREADABLE;
+        if (!isHeldOnCursor(cursor.totals, escrow.item(), escrow.quantity())) return ForcedCloseTake.NOT_ON_CURSOR;
+        if (!io.admitCapture()) return ForcedCloseTake.CAPTURE_REFUSED;
+
+        long adapterFailures = GuardedMenuAdapter.failuresOnThisThread();
+        Optional<ContainerTarget> target = io.target(() -> currentPhysicalTarget(player, session));
+        if (target == null || target.isEmpty()) return ForcedCloseTake.TARGET_LOST;
+        if (adapterFailedSince(adapterFailures)) return ForcedCloseTake.ADAPTER_FAILED;
+
+        io.publish(player, physicalTransferEvidence(player, session, session.nextActionSequence(),
+                new PhysicalInventoryRoleResolver.RoleTransfer(
+                        TransactionDirection.WITHDRAWAL,
+                        escrow.item(),
+                        escrow.quantity(),
+                        roleEscrow.role()),
+                target.orElseThrow()));
+        return ForcedCloseTake.PUBLISHED;
+    }
+
+    /**
+     * Whether a close of the open screen now puts the carried stack on the ground, as vanilla's
+     * AbstractContainerMenu.removed decides: always when the player is not alive (dead, or removed from its world for a
+     * dimension change) or has disconnected; on a live close only when the inventory cannot take the whole stack
+     * (Inventory.placeItemBackInInventory then drops the rest through Player.drop).
+     */
+    static boolean cursorFallsOnClose(ServerPlayer player) {
+        if (!player.isAlive() || player.hasDisconnected()) return true;
+        AbstractContainerMenu menu = player.containerMenu;
+        ItemStack carried = menu == null ? ItemStack.EMPTY : menu.getCarried();
+        return !carried.isEmpty() && !inventoryTakesWhole(player.getInventory(), carried);
+    }
+
+    /**
+     * Inventory.placeItemBackInInventory's room for the stack: matching partial stacks in the main inventory and the
+     * offhand (getSlotWithRemainingSpace), then empty main-inventory slots (getFreeSlot).
+     */
+    static boolean inventoryTakesWhole(Inventory inventory, ItemStack stack) {
+        int max = stack.getMaxStackSize();
+        long room = 0L;
+        for (ItemStack slot : inventory.items) {
+            room += slot.isEmpty() ? max : roomOnStack(slot, stack, max);
+        }
+        for (ItemStack slot : inventory.offhand) {
+            room += slot.isEmpty() ? 0 : roomOnStack(slot, stack, max);
+        }
+        return room >= stack.getCount();
+    }
+
+    private static int roomOnStack(ItemStack slot, ItemStack stack, int max) {
+        return stack.isStackable() && ItemStack.isSameItemSameComponents(slot, stack) && slot.getCount() < max
+                ? max - slot.getCount()
+                : 0;
+    }
+
+    /** The cursor still holds at least the escrowed quantity of the escrowed item, and nothing else. */
+    static boolean isHeldOnCursor(
+            Map<InventoryItemIdentity, Long> cursorTotals,
+            InventoryItemIdentity escrowItem,
+            long escrowQuantity) {
+        if (cursorTotals == null || escrowItem == null || escrowQuantity <= 0L) return false;
+        for (Map.Entry<InventoryItemIdentity, Long> entry : cursorTotals.entrySet()) {
+            if (!entry.getKey().equals(escrowItem)) return false;
+        }
+        return cursorTotals.getOrDefault(escrowItem, 0L) >= escrowQuantity;
+    }
+
+    /**
      * Stop/restart cleanup. It never fabricates a close or a transfer. af-3 (Owner decision R-M1/R-m6 b, re-check
      * m4): each open transaction session and an in-flight authoritative action dropped here is counted once as a
      * skipped capture attempt; the container-access bridge counts its own sessions.
