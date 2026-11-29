@@ -157,7 +157,14 @@
     "storageracks.StorageRacksControllerInventoryMixin",
     "apothicenchanting.ApothicEnchantingClickMixin",
     "apothicenchanting.ApothicEnchantingLibraryTileMixin",
-    "apothicenchanting.ApothicEnchantingMenuRemovedMixin"
+    "apothicenchanting.ApothicEnchantingMenuRemovedMixin",
+    "createtweakedcontrollers.TweakedControllersPacketMixin",
+    "createtweakedcontrollers.TweakedLecternBlockEntityMixin",
+    "createtweakedcontrollers.TweakedLecternBlockMixin",
+    "createtweakedcontrollers.TweakedLinkedControllerItemMixin",
+    "storagenetwork.StorageNetworkDrawerMixin",
+    "someassemblyrequired.SomeAssemblyRequiredPacketMixin",
+    "someassemblyrequired.SomeAssemblyRequiredSandwichMixin"
   ],
   "injectors": {
     "defaultRequire": 0

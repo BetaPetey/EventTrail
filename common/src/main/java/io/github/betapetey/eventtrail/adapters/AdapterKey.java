@@ -12,7 +12,7 @@ import java.util.Optional;
  * twenty-five menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other thirty-eight keys cover the
+ * today each mod has one); the other forty-one keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
@@ -142,7 +142,13 @@ public enum AdapterKey {
     /** Cobblemon: Mega Showdown menu key added with the Tera Pouch and Zygarde Cube adapter. */
     MEGA_SHOWDOWN(Kind.MENU, "mega_showdown", "Cobblemon: Mega Showdown"),
     /** The Bumblezone: menu key added with the Crystalline Flower adapter. */
-    THE_BUMBLEZONE(Kind.MENU, "the_bumblezone", "The Bumblezone");
+    THE_BUMBLEZONE(Kind.MENU, "the_bumblezone", "The Bumblezone"),
+    /** Create: Tweaked Controllers lectern dock, swap and take-out bridge key (four hook classes, no menu). */
+    CREATE_TWEAKED_CONTROLLERS(Kind.BRIDGE, "create_tweaked_controllers", "Create: Tweaked Controllers"),
+    /** Simple Storage Network drawer withdrawal bridge (one hook class, no menu). */
+    STORAGE_NETWORK(Kind.BRIDGE, "storagenetwork", "Simple Storage Network"),
+    /** Create: Some Assembly Required: pieces added to and taken from a placed sandwich (bridge key, hooks only, no menu specification). */
+    SOME_ASSEMBLY_REQUIRED(Kind.BRIDGE, "someassemblyrequired", "Create: Some Assembly Required");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

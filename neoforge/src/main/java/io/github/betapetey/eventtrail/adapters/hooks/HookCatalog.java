@@ -38,6 +38,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.RFTOOLS_STORAGE
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SABLE_FRAME;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SGJOURNEY;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SNOW_REAL_MAGIC;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOME_ASSEMBLY_REQUIRED;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_BACKPACKS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_LINKED_GROUPS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_STORAGE_CREATE;
@@ -52,9 +53,11 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.SNOWY_SPIRIT;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.VINERY;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_RACKS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSLOCATORS;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_TWEAKED_CONTROLLERS;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 153 optional-mod hook classes (work map R4-wire; the
+ * The hook-to-key table: which adapter keys own each of the 160 optional-mod hook classes (work map R4-wire; the
  * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
  * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
  * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
@@ -69,8 +72,10 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSLOCATORS;
  * Foundation's storage block, the 145th is Vinery's wine bottle block, row vinery#3, the 146th is Snow! Real
  * Magic's covered-block break, row snowrealmagic#3, the 147th is Mekanism's meltdown loop hook, the 148th is
  * Translocators' crafting grid, row translocators#7, the 149th and 150th are Storage Racks' Insert-screen click
- * hook and controller-inventory hook, and the 151st to 153rd are Apothic Enchanting's Enchantment Library click
- * hook, deposit hook and close hook).
+ * hook and controller-inventory hook, the 151st to 153rd are Apothic Enchanting's Enchantment Library click hook,
+ * deposit hook and close hook, the 154th to 157th are Create: Tweaked Controllers' packet, item, lectern block and
+ * lectern block entity hooks, the 158th is Simple Storage Network's drawer left-click hook, and the 159th and 160th
+ * are Create: Some Assembly Required's use-packet and sandwich hooks).
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
@@ -389,6 +394,19 @@ public final class HookCatalog {
                 "apothicenchanting.ApothicEnchantingClickMixin",
                 "apothicenchanting.ApothicEnchantingLibraryTileMixin",
                 "apothicenchanting.ApothicEnchantingMenuRemovedMixin");
+        // Create: Tweaked Controllers (row create_tweaked_controllers#2): the dock, the swap and the take-out of the
+        // controller on the lectern.
+        one(rows, CREATE_TWEAKED_CONTROLLERS,
+                "createtweakedcontrollers.TweakedControllersPacketMixin",
+                "createtweakedcontrollers.TweakedLecternBlockEntityMixin",
+                "createtweakedcontrollers.TweakedLecternBlockMixin",
+                "createtweakedcontrollers.TweakedLinkedControllerItemMixin");
+        // Simple Storage Network: the Network Drawer's left-click extraction (the listener and its hand-over call).
+        one(rows, STORAGE_NETWORK, "storagenetwork.StorageNetworkDrawerMixin");
+        // Create: Some Assembly Required: the player's use-item packet and the sandwich block entity's use methods.
+        one(rows, SOME_ASSEMBLY_REQUIRED,
+                "someassemblyrequired.SomeAssemblyRequiredPacketMixin",
+                "someassemblyrequired.SomeAssemblyRequiredSandwichMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
