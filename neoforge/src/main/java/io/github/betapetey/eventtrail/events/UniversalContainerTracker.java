@@ -3685,7 +3685,7 @@ public final class UniversalContainerTracker {
     }
 
     private static String interactionLabel(String label) {
-        return label == null || label.isBlank() ? "Container" : label;
+        return ContainerTarget.entityLabel(label);
     }
 
     /** Vanilla adapters have no optional fail-safe key to disable. Count and report the failed observation once. */

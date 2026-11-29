@@ -70,6 +70,14 @@ public record ContainerTarget(
         return block(dimensionId, position, label, BackingContextKind.ENTITY_BOUND, entityKey(entityId));
     }
 
+    /**
+     * FU-272: the one label rule of an entity-held store, for the menu path and every entity-store writer: the
+     * entity's display name, or {@code "Container"} when it is null or blank.
+     */
+    public static String entityLabel(String displayName) {
+        return displayName == null || displayName.isBlank() ? "Container" : displayName;
+    }
+
     /** The one stable key of an entity-held store: {@code eventtrail:entity:<uuid>}. */
     public static String entityKey(UUID entityId) {
         return ENTITY_KEY_PREFIX + Objects.requireNonNull(entityId, "entityId");

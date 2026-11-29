@@ -180,6 +180,8 @@ public final class PlayerActionScopes {
         boolean itemRows;
         /** GF-DIRECTSTORE: the direct-store watch of the clicked block entity, or null. */
         DirectStoreActions.Watch directStore;
+        /** GF-VANILLA-ENTITY: the entity-store watch of the clicked entity, or null. */
+        EntityStoreActions.Watch entityStore;
         boolean closed;
 
         Open(PlayerActionScopeFrame frame, ServerPlayer player, String detail, List<ItemStack> inventoryBefore) {
@@ -458,10 +460,25 @@ public final class PlayerActionScopes {
             String fallback = null;
             Entity target = packet.getTarget(player.serverLevel());
             if (target != null) fallback = "clicked " + BuiltInRegistries.ENTITY_TYPE.getKey(target.getType());
-            return open(PlayerActionScopeRules.Kind.INTERACT, player, null, hand, fallback);
+            Scope scope = open(PlayerActionScopeRules.Kind.INTERACT, player, null, hand, fallback);
+            watchEntityStore(scope, target);
+            return scope;
         } catch (Throwable failure) {
             report("open", failure);
             return NOOP;
+        }
+    }
+
+    /**
+     * GF-VANILLA-ENTITY: a newly opened outermost interact scope watches what the clicked entity holds (a nested or
+     * foreign scope, or no scope, watches nothing).
+     */
+    private static void watchEntityStore(Scope scope, Entity target) {
+        if (!(scope instanceof Open open) || open.closed || open.entityStore != null || target == null) return;
+        try {
+            open.entityStore = EntityStoreActions.begin(open.player, target);
+        } catch (Throwable failure) {
+            report("entity store", failure);
         }
     }
 
@@ -1405,6 +1422,24 @@ public final class PlayerActionScopes {
             report("close", failure);
         }
         finishDirectStore(open, clickedRow);
+        finishEntityStore(open);
+    }
+
+    /**
+     * GF-VANILLA-ENTITY: the entity-store watch's close, with what this scope saw while it was open (any block change,
+     * the observer's rows included, refuses it).
+     */
+    private static void finishEntityStore(Open open) {
+        EntityStoreActions.Watch watch = open.entityStore;
+        if (watch == null) return;
+        open.entityStore = null;
+        try {
+            EntityStoreActions.finish(watch, EntityStoreActions.scopeEvidence(open.frame, open.itemRows,
+                    !open.blockRowsWritten.isEmpty()));
+        } catch (Throwable failure) {
+            report("entity store", failure);
+            EntityStoreActions.finish(watch, null); // ends the watch once, writes nothing (never throws)
+        }
     }
 
     /** GF-DIRECTSTORE: the watch's close, with what this scope saw while it was open (DirectStoreActions' order). */
