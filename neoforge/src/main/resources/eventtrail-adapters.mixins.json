@@ -126,7 +126,20 @@
     "ae2inplace.AdvAeQuantumCrafterPasteMixin",
     "ae2inplace.ApnPatternPasteMixin",
     "gravestone.GraveStoneBlockMixin",
-    "integrated.IntegratedPartPlacementMixin"
+    "integrated.IntegratedPartPlacementMixin",
+    "mynethersdelight.MyNethersDelightBlazierBlockMixin",
+    "mynethersdelight.MyNethersDelightBlazierEntityMixin",
+    "mynethersdelight.MyNethersDelightPlayerPacketMixin",
+    "netherchested.NetherChestedMenuMixin",
+    "createconfection.CreateConfectionFoodTrayMixin",
+    "createconfection.CreateConfectionPlayerPacketMixin",
+    "createmobspawners.CreateMobSpawnersPlayerPacketMixin",
+    "createmobspawners.CreateMobSpawnersSpawnerBlockMixin",
+    "createmobspawners.CreateMobSpawnersSpawnerEntityMixin",
+    "createoreexcavation.CreateOreExcavationExcavatorMixin",
+    "createoreexcavation.CreateOreExcavationPlayerPacketMixin",
+    "ecologics.EcologicsPlayerPacketMixin",
+    "ecologics.EcologicsPotBlockMixin"
   ],
   "injectors": {
     "defaultRequire": 0

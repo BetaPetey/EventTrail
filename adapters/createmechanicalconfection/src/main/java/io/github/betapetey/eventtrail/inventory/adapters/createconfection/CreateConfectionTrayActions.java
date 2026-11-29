@@ -1,0 +1,297 @@
+package io.github.betapetey.eventtrail.inventory.adapters.createconfection;
+
+import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
+import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
+import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
+import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
+import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
+import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
+import io.github.betapetey.eventtrail.inventory.core.EvidenceKind;
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
+import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
+import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
+import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
+import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
+import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
+import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Container;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import org.apache.logging.log4j.LogManager;
+
+import java.util.concurrent.atomic.AtomicLong;
+
+/** Records the vanilla hand and inventory operations inside a player's food tray interaction. */
+public final class CreateConfectionTrayActions {
+    private static final ThreadLocal<Packet> PACKET = new ThreadLocal<>();
+    private static final ThreadLocal<Interaction> INTERACTION = new ThreadLocal<>();
+    private static final AtomicLong NEXT_INTERACTION = new AtomicLong();
+    private static final String PROVIDER = "createmechanicalconfection-tray-0.3.0";
+    private static final RateLimitedDiagnosticGate NOT_RECORDED = new RateLimitedDiagnosticGate(60_000);
+    private static final boolean DROPPED_COUNTS_AS_WITHDRAWN = true; // Owner Q515 for this job; false = only what entered the inventory counts
+
+    private CreateConfectionTrayActions() {}
+
+    public static Packet beginPacket(ServerPlayer player, BlockPos pos, InteractionHand hand) {
+        Packet previous = PACKET.get();
+        if (previous != null) {
+            previous.valid = false;
+            return null;
+        }
+        try {
+            if (!eligible(player) || pos == null || hand == null) return null;
+            ServerLevel level = player.serverLevel();
+            if (!level.hasChunkAt(pos) || !player.canInteractWithBlock(pos, 1.0)) return null;
+            Packet packet = new Packet(player, level, pos.immutable());
+            PACKET.set(packet);
+            return packet;
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            failed("adapter:CreateConfectionTrayActions.beginPacket", failure);
+            return null;
+        }
+    }
+
+    public static void finishPacket(Packet packet, boolean completed) {
+        if (packet == null) return;
+        // A completed tray interaction closes and publishes at its own return. Any scope still open here is incomplete.
+        packet.valid = false;
+        Interaction interaction = INTERACTION.get();
+        if (interaction != null && interaction.packet == packet) {
+            interaction.valid = false;
+            INTERACTION.remove();
+        }
+        if (PACKET.get() == packet) PACKET.remove();
+    }
+
+    public static Interaction beginInteraction(Level level, BlockPos pos, Player player) {
+        Interaction previous = INTERACTION.get();
+        if (previous != null) {
+            previous.valid = false;
+            return null;
+        }
+        Packet packet = PACKET.get();
+        if (packet == null || !packet.valid || packet.interactions >= 2) return null;
+        try {
+            if (!(level instanceof ServerLevel serverLevel) || serverLevel != packet.level
+                    || player != packet.player || serverLevel != packet.player.serverLevel()
+                    || !packet.pos.equals(pos) || !eligible(packet.player)) return null;
+            var frame = AuditBlockLocations.capture(serverLevel, pos);
+            if (frame.isEmpty() || !frame.get().isCurrent()) return null;
+            String label = trayLabel(serverLevel, pos);
+            if (!EventTrailManager.getInstance().admitCapture()) return null;
+            long id = NEXT_INTERACTION.incrementAndGet();
+            if (id <= 0) return null;
+            Interaction interaction = new Interaction(packet, frame.get(), label, id);
+            packet.interactions++;
+            INTERACTION.set(interaction);
+            return interaction;
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            failed("adapter:CreateConfectionTrayActions.beginInteraction", failure);
+            return null;
+        }
+    }
+
+    public static void deposit(ItemStack stack, int amount, Runnable call) {
+        Interaction interaction = INTERACTION.get();
+        ItemStack copy = ItemStack.EMPTY;
+        int countBefore = 0;
+        if (canCaptureMove(interaction) && amount == 1) {
+            try {
+                if (stack != null && !stack.isEmpty()) {
+                    countBefore = stack.getCount();
+                    copy = stack.copyWithCount(1);
+                }
+            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                interaction.valid = false;
+                failed("adapter:CreateConfectionTrayActions.depositBefore", failure);
+            }
+        }
+
+        runMove(interaction, call);
+
+        if (copy == ItemStack.EMPTY || !canCaptureMove(interaction)) return;
+        try {
+            if (stack.getCount() == countBefore - 1) {
+                interaction.move = new Move(TransactionDirection.DEPOSIT, copy);
+            } else {
+                interaction.valid = false;
+            }
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            interaction.valid = false;
+            failed("adapter:CreateConfectionTrayActions.depositAfter", failure);
+        }
+    }
+
+    public static void withdraw(Inventory inventory, ItemStack stack, Runnable call) {
+        Interaction interaction = INTERACTION.get();
+        ItemStack copy = ItemStack.EMPTY;
+        int inBefore = 0;
+        if (canCaptureMove(interaction) && inventory != null && inventory.player == interaction.packet.player) {
+            try {
+                if (stack != null && !stack.isEmpty()) {
+                    copy = stack.copy();
+                    inBefore = count(inventory.player, copy);
+                }
+            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                interaction.valid = false;
+                failed("adapter:CreateConfectionTrayActions.withdrawBefore", failure);
+            }
+        }
+
+        runMove(interaction, call);
+
+        if (copy == ItemStack.EMPTY || !canCaptureMove(interaction)) return;
+        try {
+            int entered = Math.min(copy.getCount(), Math.max(0, count(inventory.player, copy) - inBefore));
+            int amount = DROPPED_COUNTS_AS_WITHDRAWN ? copy.getCount() : entered;
+            if (amount > 0) {
+                interaction.move = new Move(TransactionDirection.WITHDRAWAL, copy.copyWithCount(amount));
+            }
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            interaction.valid = false;
+            failed("adapter:CreateConfectionTrayActions.withdrawAfter", failure);
+        }
+    }
+
+    private static boolean canCaptureMove(Interaction interaction) {
+        if (interaction == null || !interaction.valid || PACKET.get() != interaction.packet
+                || !interaction.packet.valid) return false;
+        if (interaction.move == null) return true;
+        interaction.valid = false;
+        return false;
+    }
+
+    private static void runMove(Interaction interaction, Runnable call) {
+        boolean returned = false;
+        try {
+            call.run();
+            returned = true;
+        } finally {
+            if (!returned && interaction != null) interaction.valid = false;
+        }
+    }
+
+    private static int count(Player player, ItemStack item) {
+        Container slots = player.getInventory();
+        int total = 0;
+        for (int slot = 0; slot < slots.getContainerSize(); slot++) {
+            ItemStack stack = slots.getItem(slot);
+            if (ItemStack.isSameItemSameComponents(item, stack)) total += stack.getCount();
+        }
+        return total;
+    }
+
+    public static void finishInteraction(Interaction interaction, boolean consumed) {
+        if (interaction == null) return;
+        try {
+            Packet packet = interaction.packet;
+            Move move = interaction.move;
+            if (INTERACTION.get() != interaction || !consumed || !interaction.valid || move == null
+                    || PACKET.get() != packet || !packet.valid || !enabled(packet.player)
+                    || packet.player.serverLevel() != packet.level
+                    || !ContainerTransactionRecordingPolicy.enabled(move.direction())) return;
+            var currentLocation = interaction.frame.currentLocation();
+            if (currentLocation.isEmpty()) return;
+            var location = currentLocation.get();
+            BlockPos position = location.position();
+            String dimension = location.dimensionId().toString();
+            ContainerTarget target = ContainerTarget.block(dimension, position, interaction.label,
+                    BackingContextKind.WORLD_BLOCK, dimension + "|" + position.getX() + "," + position.getY()
+                            + "," + position.getZ() + "|createmechanicalconfection");
+            EventTrailManager manager = EventTrailManager.getInstance();
+            boolean stored = ActionRecordBatch.collect(manager::tryLogAll, batch -> {
+                var evidence = new InventoryTransactionEvidence(interaction.when, packet.player.getUUID(),
+                        packet.player.getGameProfile().getName(), false, interaction.id, 1L, move.direction(),
+                        InventoryItemIdentity.of(move.stack()), move.stack().getCount(), target, PROVIDER,
+                        EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
+                batch.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite()));
+            });
+            if (!stored) actionNotRecorded(new IllegalStateException("Food tray action was refused by the audit batch"));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            actionNotRecorded(failure);
+        } finally {
+            interaction.valid = false;
+            if (INTERACTION.get() == interaction) INTERACTION.remove();
+        }
+    }
+
+    private static String trayLabel(ServerLevel level, BlockPos pos) {
+        var state = level.getBlockState(pos);
+        if (state.isAir()) return AdapterKey.CREATE_MECHANICAL_CONFECTION.displayName();
+        String name = state.getBlock().getName().getString();
+        return name.isBlank() ? AdapterKey.CREATE_MECHANICAL_CONFECTION.displayName() : name;
+    }
+
+    private static boolean enabled(ServerPlayer player) {
+        return eligible(player) && EventTrailManager.getInstance().admitCapture();
+    }
+
+    private static boolean eligible(ServerPlayer player) {
+        return player != null && !EventTrailEventHandler.isFakePlayer(player)
+                && player.server != null && player.server.isSameThread() && !player.isRemoved()
+                && !player.isSpectator() && !player.isCreative()
+                && player.serverLevel().getEntity(player.getUUID()) == player;
+    }
+
+    private static void actionNotRecorded(Throwable failure) {
+        failed("adapter:CreateConfectionTrayActions.finishInteraction", failure);
+        try {
+            NOT_RECORDED.acquire().ifPresent(emission -> LogManager.getLogger("eventtrail").warn(
+                    "Could not record a Create:Mechanical Confection food tray action ({}); no row was written; "
+                            + "suppressed {} such failure(s) since the last warning",
+                    EventTrailDiagnostics.safeFailureSummary(failure), emission.suppressedSinceLastEmission()));
+        } catch (RuntimeException | LinkageError | StackOverflowError ignored) {
+            // A diagnostic failure must not affect the interaction.
+        }
+    }
+
+    private static void failed(String site, Throwable failure) {
+        try {
+            AdapterFailSafe.report(AdapterKey.CREATE_MECHANICAL_CONFECTION, site, failure);
+        } catch (RuntimeException | LinkageError | StackOverflowError ignored) {
+            // The mod's operation must still run if the fail-safe itself is unavailable.
+        }
+    }
+
+    public static final class Packet {
+        private final ServerPlayer player;
+        private final ServerLevel level;
+        private final BlockPos pos;
+        private boolean valid = true;
+        private int interactions;
+
+        private Packet(ServerPlayer player, ServerLevel level, BlockPos pos) {
+            this.player = player;
+            this.level = level;
+            this.pos = pos;
+        }
+    }
+
+    public static final class Interaction {
+        private final Packet packet;
+        private final AuditBlockLocations.Frame frame;
+        private final String label;
+        private final long id;
+        private final long when = System.currentTimeMillis();
+        private boolean valid = true;
+        private Move move;
+
+        private Interaction(Packet packet, AuditBlockLocations.Frame frame, String label, long id) {
+            this.packet = packet;
+            this.frame = frame;
+            this.label = label;
+            this.id = id;
+        }
+    }
+
+    private record Move(TransactionDirection direction, ItemStack stack) {}
+}

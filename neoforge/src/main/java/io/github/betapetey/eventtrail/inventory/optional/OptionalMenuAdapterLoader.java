@@ -246,7 +246,16 @@ public final class OptionalMenuAdapterLoader {
                     Set.of("com.jorgaomc.legendarymonuments.menu.KeyItemsMenu"),
                     false,
                     "legendarymonuments-",
-                    "io.github.betapetey.eventtrail.inventory.adapters.legendarymonuments.LegendaryMonumentsMenuAdapter"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.legendarymonuments.LegendaryMonumentsMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.NETHER_CHESTED,
+                    "netherchested", "Nether Chested", "21.1.1",
+                    Map.of("limitlesscontainers", "21.1.0"),
+                    "Nether Chested 21.1.1 (LimitlessContainers 21.1.0) Nether Chest menu: exact NetherChestMenu over the block entity's own container, bound at createMenu and re-proven at every action",
+                    Set.of("fuzs.netherchested.world.inventory.NetherChestMenu"),
+                    false,
+                    "netherchested-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.netherchested.NetherChestedMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();
@@ -284,7 +293,7 @@ public final class OptionalMenuAdapterLoader {
     }
 
     /**
-     * Read-only current state of all adapter keys (the 19 menu keys and the bridge and location keys):
+     * Read-only current state of all adapter keys (the 20 menu keys and the bridge and location keys):
      * the published startup decision with every key the fail-safe switched OFF since server start merged
      * in as its OFF state. Obtaining it never emits warnings.
      */

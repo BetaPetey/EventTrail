@@ -34,14 +34,23 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_B
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_LINKED_GROUPS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_STORAGE_CREATE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_IN_MOTION;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.MY_NETHERS_DELIGHT;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.NETHER_CHESTED;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_MECHANICAL_CONFECTION;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_MOB_SPAWNERS;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_ORE_EXCAVATION;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.ECOLOGICS;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 122 optional-mod hook classes (work map R4-wire; the
+ * The hook-to-key table: which adapter keys own each of the 135 optional-mod hook classes (work map R4-wire; the
  * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
  * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
  * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
- * storage interaction call site, Part 1 SCM-ENDER, the 121st is Gravestone Mod's grave block, graves r6 M-GS, and the
- * 122nd is Integrated Dynamics' part placement, SA-integrated-parts).
+ * storage interaction call site, Part 1 SCM-ENDER, the 121st is Gravestone Mod's grave block, graves r6 M-GS, the
+ * 122nd is Integrated Dynamics' part placement, SA-integrated-parts, the 123rd to 125th are My Nether's Delight's
+ * Blazier hooks, the 126th is Nether Chested's menu-bind hook, the 127th and 128th are Create:Mechanical
+ * Confection's food tray hooks, the 129th to 131st are Create: Mob Spawners' mechanical spawner hooks, the 132nd and
+ * 133rd are Create Ore Excavation's excavator hooks, and the 134th and 135th are Ecologics' Pot hooks).
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
@@ -307,6 +316,27 @@ public final class HookCatalog {
         // changed member never stops the part reader.
         one(rows, PARTS_INTEGRATED_DYNAMICS_PLACE,
                 "integrated.IntegratedPartPlacementMixin");
+        // My Nether's Delight: the packet bracket and Blazier food transfers.
+        one(rows, MY_NETHERS_DELIGHT,
+                "mynethersdelight.MyNethersDelightBlazierBlockMixin",
+                "mynethersdelight.MyNethersDelightBlazierEntityMixin",
+                "mynethersdelight.MyNethersDelightPlayerPacketMixin");
+        // Nether Chested binds the returned menu to its block entity.
+        one(rows, NETHER_CHESTED, "netherchested.NetherChestedMenuMixin");
+        // Create:Mechanical Confection: the food tray's item moves and their player packet scope.
+        one(rows, CREATE_MECHANICAL_CONFECTION,
+                "createconfection.CreateConfectionFoodTrayMixin",
+                "createconfection.CreateConfectionPlayerPacketMixin");
+        // Create: Mob Spawners mechanical spawner (packet, interaction and ejection).
+        one(rows, CREATE_MOB_SPAWNERS,
+                "createmobspawners.CreateMobSpawnersPlayerPacketMixin",
+                "createmobspawners.CreateMobSpawnersSpawnerBlockMixin",
+                "createmobspawners.CreateMobSpawnersSpawnerEntityMixin");
+        // Create Ore Excavation's drill bit moves and their player packet bracket.
+        one(rows, CREATE_ORE_EXCAVATION, "createoreexcavation.CreateOreExcavationExcavatorMixin",
+                "createoreexcavation.CreateOreExcavationPlayerPacketMixin");
+        // Ecologics Pot deposits: the player's use-item packet and the Pot's block interaction.
+        one(rows, ECOLOGICS, "ecologics.EcologicsPlayerPacketMixin", "ecologics.EcologicsPotBlockMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

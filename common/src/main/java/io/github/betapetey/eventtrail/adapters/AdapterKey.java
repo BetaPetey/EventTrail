@@ -9,10 +9,10 @@ import java.util.Optional;
  * <p>The OFF state, the de-duplicated skip warnings and the hook family gate
  * are kept per key, never per adapter id string, because an adapter id names a
  * behaviour path and one adapter may choose between several paths. Each of the
- * nineteen menu keys belongs to exactly one specification of
+ * twenty menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other twenty-three keys cover the
+ * today each mod has one); the other twenty-eight keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
@@ -97,7 +97,19 @@ public enum AdapterKey {
     /** Menu key added with the Custom Machinery adapter. */
     CUSTOM_MACHINERY(Kind.MENU, "custommachinery", "Custom Machinery"),
     /** Menu key added with the Legendary Monuments Key Items adapter. */
-    LEGENDARY_MONUMENTS(Kind.MENU, "legendarymonuments", "Legendary Monuments");
+    LEGENDARY_MONUMENTS(Kind.MENU, "legendarymonuments", "Legendary Monuments"),
+    /** My Nether's Delight Blazier food deposit and lit-branch withdrawal bridge (three hooks, no menu). */
+    MY_NETHERS_DELIGHT(Kind.BRIDGE, "mynethersdelight", "My Nether's Delight"),
+    /** Menu key added with the Nether Chested adapter. */
+    NETHER_CHESTED(Kind.MENU, "netherchested", "Nether Chested"),
+    /** Create:Mechanical Confection food tray deposit and withdrawal bridge (two hook classes, no menu). */
+    CREATE_MECHANICAL_CONFECTION(Kind.BRIDGE, "createmechanicalconfection", "Create:Mechanical Confection"),
+    /** Create: Mob Spawners mechanical spawner Soul Catcher deposits and withdrawals (three hooks, no menu). */
+    CREATE_MOB_SPAWNERS(Kind.BRIDGE, "create_mob_spawners", "Create: Mob Spawners"),
+    /** Create Ore Excavation drill bit deposit and withdrawal bridge key (two hook classes, no menu). */
+    CREATE_ORE_EXCAVATION(Kind.BRIDGE, "createoreexcavation", "Create Ore Excavation"),
+    /** Ecologics Pot deposit bridge key (two hook classes, no menu). */
+    ECOLOGICS(Kind.BRIDGE, "ecologics", "Ecologics");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {
