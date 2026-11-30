@@ -8,10 +8,10 @@ import java.util.List;
 /**
  * GF-VANILLA-ENTITY: a per-mod entity-holder reader. It answers one question: "for this entity, which stacks does the
  * mod's own holder keep right now?" (a cart's record, a boat's banner, a stand's accessory slots). The entity-store
- * rule ({@code EntityStoreActions}) asks every registered reader before and after a real survival player's own
- * right click on an entity, adds what they return to the vanilla holders it reads itself (an item frame's item and
- * every equipment slot of a living entity), and writes a deposit or withdrawal at the entity only when the player's
- * inventory exactly balances the change.
+ * rule ({@code EntityStoreActions}) asks every registered reader before and after a real survival or creative
+ * player's own right click on an entity, adds what they return to the vanilla holders it reads itself (an item
+ * frame's item and every equipment slot of a living entity), and writes a deposit or withdrawal at the entity only
+ * when the player's inventory exactly balances the change.
  *
  * <p>The contract, for every implementation:</p>
  * <ul>
@@ -27,8 +27,8 @@ import java.util.List;
  *   <li>It may throw: the registry runs every call through {@code AdapterFailSafe} under the reader's key (a missing
  *       class, field or method switches that key off until restart; any other failure skips that read), and an
  *       action whose readers did not answer the same way before and after writes no row.</li>
- *   <li>It decides nothing about the player: the rule refuses synthetic and non-survival players and every action
- *       its guards cannot prove.</li>
+ *   <li>It decides nothing about the player: the rule refuses synthetic players, players in neither survival nor
+ *       creative, and every action its guards cannot prove.</li>
  * </ul>
  */
 public interface EntityHolderReader {

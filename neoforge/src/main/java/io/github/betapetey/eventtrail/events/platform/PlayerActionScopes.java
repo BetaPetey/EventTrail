@@ -467,7 +467,7 @@ public final class PlayerActionScopes {
             Entity target = packet.getTarget(player.serverLevel());
             if (target != null) fallback = "clicked " + BuiltInRegistries.ENTITY_TYPE.getKey(target.getType());
             Scope scope = open(PlayerActionScopeRules.Kind.INTERACT, player, null, hand, fallback);
-            watchEntityStore(scope, target);
+            watchEntityStore(scope, target, hand);
             return scope;
         } catch (Throwable failure) {
             report("open", failure);
@@ -477,12 +477,12 @@ public final class PlayerActionScopes {
 
     /**
      * GF-VANILLA-ENTITY: a newly opened outermost interact scope watches what the clicked entity holds (a nested or
-     * foreign scope, or no scope, watches nothing).
+     * foreign scope, or no scope, watches nothing). FU-338: {@code hand} is the clicking hand (a creative deposit's).
      */
-    private static void watchEntityStore(Scope scope, Entity target) {
+    private static void watchEntityStore(Scope scope, Entity target, InteractionHand hand) {
         if (!(scope instanceof Open open) || open.closed || open.entityStore != null || target == null) return;
         try {
-            open.entityStore = EntityStoreActions.begin(open.player, target);
+            open.entityStore = EntityStoreActions.begin(open.player, target, hand);
         } catch (Throwable failure) {
             report("entity store", failure);
         }
