@@ -63,7 +63,7 @@ public final class CreateOreExcavationDrillActions {
             Packet packet = new Packet(player, player.serverLevel(), hand);
             PACKET.set(packet);
             return packet;
-        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+        } catch (Throwable failure) {
             failed("adapter:CreateOreExcavationDrillActions.beginPacket", failure);
             return null;
         }
@@ -95,7 +95,7 @@ public final class CreateOreExcavationDrillActions {
             if (!recorded) {
                 actionNotRecorded(new IllegalStateException("Audit storage declined the drill bit move"));
             }
-        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+        } catch (Throwable failure) {
             actionNotRecorded(failure);
         } finally {
             packet.valid = false;
@@ -132,7 +132,7 @@ public final class CreateOreExcavationDrillActions {
             Interaction action = new Interaction(packet, frame, System.currentTimeMillis(), id, label);
             INTERACTION.set(action);
             return action;
-        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+        } catch (Throwable failure) {
             failed("adapter:CreateOreExcavationDrillActions.beginInteraction", failure);
             return null;
         }
@@ -156,7 +156,7 @@ public final class CreateOreExcavationDrillActions {
                 heldBefore = held.getCount();
                 heldCopy = held.copyWithCount(1);
                 drillBefore = drill.get().copy();
-            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            } catch (Throwable failure) {
                 action.valid = false;
                 failed("adapter:CreateOreExcavationDrillActions.insertClick", failure);
                 return call.get();
@@ -173,7 +173,7 @@ public final class CreateOreExcavationDrillActions {
                 } else {
                     action.valid = false;
                 }
-            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            } catch (Throwable failure) {
                 action.valid = false;
                 failed("adapter:CreateOreExcavationDrillActions.insertClick", failure);
             }
@@ -193,7 +193,7 @@ public final class CreateOreExcavationDrillActions {
             try {
                 // Inventory.add can empty the same stack that the controller passed in.
                 drillBefore = drill.get().copy();
-            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            } catch (Throwable failure) {
                 action.valid = false;
                 failed("adapter:CreateOreExcavationDrillActions.takeClick", failure);
                 return call.get();
@@ -208,7 +208,7 @@ public final class CreateOreExcavationDrillActions {
                 } else {
                     action.valid = false;
                 }
-            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            } catch (Throwable failure) {
                 action.valid = false;
                 failed("adapter:CreateOreExcavationDrillActions.takeClick", failure);
             }

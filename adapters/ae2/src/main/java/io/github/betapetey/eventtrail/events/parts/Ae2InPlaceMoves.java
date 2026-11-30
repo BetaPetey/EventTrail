@@ -12,6 +12,8 @@ import appeng.recipes.game.CraftingUnitTransformRecipe;
 import appeng.util.SettingsFrom;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.hooks.HookGuard;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import net.minecraft.core.BlockPos;
@@ -224,6 +226,7 @@ public final class Ae2InPlaceMoves implements PartRemovalAuditBridge.InPlaceSide
             Map<InventoryItemIdentity, Long> playerBefore =
                     live == null ? Map.of() : InPlaceMoveAudit.totals(playerStacks(live));
             int mark = frame == null ? 0 : frame.collectedMark();
+            long commandEntries = CommandEntryCount.count();
             try {
                 once.call();
             } catch (Throwable modFailure) {
@@ -233,6 +236,11 @@ public final class Ae2InPlaceMoves implements PartRemovalAuditBridge.InPlaceSide
                 throw modFailure;
             }
             S after = side.read();
+            // FU-035 (FU-058b): a command may have changed the side. Suppress this window's report and count.
+            if (PartRemovalAuditBridge.commandMasks(false, commandEntries, CommandEntryCount::count,
+                    CommandPresence::inCommand)) {
+                return;
+            }
             InPlaceMoveAudit.afterCall(key, site, side.changed(before, after), paste, handles, live != null,
                     live != null && live.getAbilities().instabuild, target.position() != null, frame,
                     hand -> hand instanceof IMemoryCard,

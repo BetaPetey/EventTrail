@@ -41,12 +41,13 @@ public final class IntegrationStatusDisplay {
      * The authoritative adapters (AE2, Refined Storage, Integrated Terminals, RFTools Storage, Pocket Storage,
      * Occultism) record only through their hooks; the bound adapters keep a binding only while
      * {@link AdapterFailSafe#active(AdapterKey)} holds (Occultism, Ender Storage, RFTools scanner, Create mounted,
-     * Storage in Motion). A MENU key in neither set reads "hooks stopped" with no claim about its other actions.
+     * Storage in Motion, Nether Chested). A MENU key in neither set reads "hooks stopped" with no claim about its other
+     * actions.
      */
     static final Set<AdapterKey> OFF_WHEN_HOOKS_STOP = Collections.unmodifiableSet(EnumSet.of(
             AdapterKey.AE2, AdapterKey.REFINED_STORAGE, AdapterKey.INTEGRATED_TERMINALS, AdapterKey.OCCULTISM,
             AdapterKey.RFTOOLS_STORAGE, AdapterKey.POCKET_STORAGE, AdapterKey.CREATE, AdapterKey.ENDER_STORAGE,
-            AdapterKey.STORAGE_IN_MOTION));
+            AdapterKey.STORAGE_IN_MOTION, AdapterKey.NETHER_CHESTED));
 
     /**
      * Graves L-0 (D-482, D-483): the bridge keys that have a key and a folder but no adapter yet. Their published entry
