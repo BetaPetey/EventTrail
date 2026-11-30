@@ -34,14 +34,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-/** Exact, action-scoped custody for a shulker box held in the opener's main inventory. */
+/** Exact, action-scoped custody for a shulker box held in the opener's main, hotbar, armor or offhand slots. */
 public final class QuarkHeldShulkerMenuAdapter implements MenuTransactionAdapter {
     private static final AdapterKey KEY = AdapterKey.QUARK;
     private static final String MENU_CLASS = "org.violetmoon.quark.content.management.inventory.HeldShulkerBoxMenu";
     private static final String CONTAINER_CLASS = "org.violetmoon.quark.content.management.inventory.HeldShulkerBoxContainer";
     private static final int BOX_CELLS = 27;
     private static final int INVENTORY_CELLS = 36;
-    private static final int MENU_SLOTS = BOX_CELLS + INVENTORY_CELLS - 1;
+    private static final int MENU_SLOTS_INSIDE = BOX_CELLS + INVENTORY_CELLS - 1;
+    private static final int MENU_SLOTS_OUTSIDE = BOX_CELLS + INVENTORY_CELLS;
+    private static final int LAST_HELD_SLOT = 40;
 
     public QuarkHeldShulkerMenuAdapter() {}
 
@@ -75,8 +77,8 @@ public final class QuarkHeldShulkerMenuAdapter implements MenuTransactionAdapter
             Chain chain = prove(context);
             if (chain == null) return Optional.empty();
             Container box = chain.box();
-            List<MenuPhysicalBacking.DeclaredSlot> declared = new ArrayList<>(MENU_SLOTS);
-            for (int index = 0; index < MENU_SLOTS; index++) {
+            List<MenuPhysicalBacking.DeclaredSlot> declared = new ArrayList<>(chain.slots().length);
+            for (int index = 0; index < chain.slots().length; index++) {
                 Slot slot = chain.slots()[index];
                 if (index < BOX_CELLS) {
                     int cell = slot.getContainerSlot();
@@ -140,9 +142,10 @@ public final class QuarkHeldShulkerMenuAdapter implements MenuTransactionAdapter
                 || player.containerMenu != menu || !MENU_CLASS.equals(menu.getClass().getName())) return null;
 
         Inventory inventory = player.getInventory();
-        if (inventory == null || inventory.getClass() != Inventory.class || menu.slots.size() != MENU_SLOTS) return null;
+        int menuSize = menu.slots.size();
+        if (inventory == null || inventory.getClass() != Inventory.class
+                || (menuSize != MENU_SLOTS_INSIDE && menuSize != MENU_SLOTS_OUTSIDE)) return null;
 
-        Slot[] slots = new Slot[MENU_SLOTS];
         Slot first = menu.slots.get(0);
         if (first == null) return null;
         Container box = first.container;
@@ -150,7 +153,6 @@ public final class QuarkHeldShulkerMenuAdapter implements MenuTransactionAdapter
             Slot slot = menu.slots.get(cell);
             if (slot == null || slot.getClass() != ShulkerBoxSlot.class
                     || slot.getContainerSlot() != cell || slot.container != box) return null;
-            slots[cell] = slot;
         }
         if (box == null || box == inventory || !CONTAINER_CLASS.equals(box.getClass().getName())
                 || box.getContainerSize() != BOX_CELLS) return null;
@@ -159,19 +161,22 @@ public final class QuarkHeldShulkerMenuAdapter implements MenuTransactionAdapter
         ItemStack stack = (ItemStack) readField(box, "stack", ItemStack.class);
         int heldSlot = (int) readField(box, "slot", int.class);
         int blockedSlot = (int) readField(menu, "blockedSlot", int.class);
-        if (owner != player || heldSlot < 0 || heldSlot >= INVENTORY_CELLS || heldSlot != blockedSlot
+        if (owner != player || heldSlot < 0 || heldSlot > LAST_HELD_SLOT || heldSlot != blockedSlot
                 || stack == null || stack.isEmpty() || !(stack.getItem() instanceof BlockItem item)
                 || !(item.getBlock() instanceof ShulkerBoxBlock) || inventory.getItem(heldSlot) != stack) return null;
 
+        boolean heldInside = heldSlot < INVENTORY_CELLS;
+        if (menuSize != (heldInside ? MENU_SLOTS_INSIDE : MENU_SLOTS_OUTSIDE)) return null;
+
+        Slot[] slots = menu.slots.toArray(new Slot[menuSize]);
         boolean[] seen = new boolean[INVENTORY_CELLS];
-        seen[heldSlot] = true;
-        for (int index = BOX_CELLS; index < MENU_SLOTS; index++) {
-            Slot slot = menu.slots.get(index);
+        if (heldInside) seen[heldSlot] = true;
+        for (int index = BOX_CELLS; index < slots.length; index++) {
+            Slot slot = slots[index];
             if (slot == null || slot.getClass() != Slot.class || slot.container != inventory) return null;
             int cell = slot.getContainerSlot();
             if (cell < 0 || cell >= INVENTORY_CELLS || seen[cell]) return null;
             seen[cell] = true;
-            slots[index] = slot;
         }
         return new Chain(box, stack, heldSlot, slots);
     }
