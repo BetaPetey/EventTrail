@@ -38,6 +38,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.PARTS_APPLIED_P
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.PARTS_INTEGRATED_DYNAMICS_PLACE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.POCKET_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.REFINED_STORAGE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.RELIQUIFIED_TWILIGHT_FOREST;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.RFTOOLS_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SABLE_FRAME;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SGJOURNEY;
@@ -61,7 +62,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_TWEAKED_
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 167 optional-mod hook classes (work map R4-wire; the
+ * The hook-to-key table: which adapter keys own each of the 169 optional-mod hook classes (work map R4-wire; the
  * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
  * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
  * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
@@ -81,8 +82,9 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK
  * lectern block entity hooks, the 158th is Simple Storage Network's drawer left-click hook, the 159th and 160th are
  * Create: Some Assembly Required's use-packet and sandwich hooks, the 161st and 162nd are Create: Connected's bridge
  * item and block hooks (later-tick ticket), the 163rd and 164th are Gears n' Kinetics' gear item and gear block hooks
- * (later-tick ticket), the 165th is the Easy Piglins barterer hook (direct withdrawal), and the 166th and 167th are
- * the Aeroworks console entity and block hooks (direct deposit and withdrawal)).
+ * (later-tick ticket), the 165th is the Easy Piglins barterer hook (direct withdrawal), the 166th and 167th are the
+ * Aeroworks console entity and block hooks (direct deposit and withdrawal), and the 168th and 169th are Reliquified
+ * Twilight Forest's click-event hook and its slot-click handler hook (click proof)).
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
@@ -429,6 +431,10 @@ public final class HookCatalog {
         one(rows, AEROWORKS,
                 "aeroworks.AeroworksConsoleEntityMixin",
                 "aeroworks.AeroworksConsoleBlockMixin");
+        // Reliquified Twilight Forest: the bundle-like relic click proof (Relics' click event constructor and the mod's slot-click handler); no menu opens.
+        one(rows, RELIQUIFIED_TWILIGHT_FOREST,
+                "reliquifiedtwilightforest.ReliquifiedClickEventMixin",
+                "reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

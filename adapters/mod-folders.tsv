@@ -20,6 +20,7 @@ io.github.betapetey.eventtrail.events.parts.EnderIoPartSlots	enderio	enderio	sup
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartReader	integrated	integrateddynamics	part-reader
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartSlots	integrated	integrateddynamics	support
+io.github.betapetey.eventtrail.events.reliquifiedtwilightforest.ReliquifiedSlotClickProof	reliquifiedtwilightforest	reliquified_twilight_forest	support
 io.github.betapetey.eventtrail.events.snowrealmagic.SnowRealMagicCoveredBreak	snowrealmagic	snowrealmagic	support
 io.github.betapetey.eventtrail.events.spells.ArsCastAuditBridge	ars	ars_nouveau	support
 io.github.betapetey.eventtrail.events.spells.ArsEngineCreditGuard	ars	ars_nouveau	support
@@ -288,6 +289,8 @@ io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageHandlerMixin	poc
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageItemMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageMenuMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStoragePacketMixin	pocketstorage	pocketstorage	mixin
+io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedClickEventMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin
+io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsRequestPacketMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMenuMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMixin	rftools	rftoolsstorage	mixin

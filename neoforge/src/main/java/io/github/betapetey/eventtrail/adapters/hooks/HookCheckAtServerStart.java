@@ -4,6 +4,7 @@ import io.github.betapetey.eventtrail.EventTrailIds;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
 import org.apache.logging.log4j.LogManager;
@@ -25,12 +26,15 @@ import java.util.StringJoiner;
 @EventBusSubscriber(modid = EventTrailIds.MOD_ID)
 public final class HookCheckAtServerStart {
     private static final Logger LOGGER = LogManager.getLogger(EventTrailIds.MOD_ID);
+    static final String ASYNC_MOD_ID = "async";
+    static final String ASYNC_WARNING = "Async: deaths that happen during parallel entity ticking are not recorded";
 
     private HookCheckAtServerStart() {
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public static void onServerAboutToStart(ServerAboutToStartEvent event) {
+        warnIfAsyncLoaded();
         try {
             LOGGER.info("[EVENTTRAIL_COMPATIBILITY] Hook-loader verdicts visible at server start: {} (hook verdicts"
                     + " loaded by {})", HookVerdicts.hookLoaderDecided() ? "yes" : "no",
@@ -52,6 +56,24 @@ public final class HookCheckAtServerStart {
         } catch (Throwable failure) {
             // The recomputation stops families itself when it fails; startup is never blocked.
             LOGGER.error("[EVENTTRAIL_COMPATIBILITY] The optional-mod hook check at server start failed ({})",
+                    failure.getClass().getSimpleName());
+        }
+    }
+
+    static String asyncWarning(boolean asyncLoaded) {
+        return asyncLoaded ? ASYNC_WARNING : null;
+    }
+
+    private static void warnIfAsyncLoaded() {
+        try {
+            ModList mods = ModList.get();
+            boolean loaded = mods != null && mods.isLoaded(ASYNC_MOD_ID);
+            String warning = asyncWarning(loaded);
+            if (warning != null) {
+                LOGGER.warn("[EVENTTRAIL_COMPATIBILITY] {}", warning);
+            }
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            LOGGER.error("[EVENTTRAIL_COMPATIBILITY] The Async check at server start failed ({})",
                     failure.getClass().getSimpleName());
         }
     }

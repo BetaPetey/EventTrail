@@ -12,7 +12,7 @@ import java.util.Optional;
  * twenty-five menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other forty-five keys cover the
+ * today each mod has one); the other forty-six keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
@@ -156,7 +156,9 @@ public enum AdapterKey {
     /** Easy Piglins barterer withdrawal bridge key (one hook class, no menu). */
     EASY_PIGLINS(Kind.BRIDGE, "easy_piglins", "Easy Piglins"),
     /** Create: Aeroworks console module deposit and wrench withdrawal bridge key (two hook classes, no menu). */
-    AEROWORKS(Kind.BRIDGE, "aeroworks", "Create: Aeroworks");
+    AEROWORKS(Kind.BRIDGE, "aeroworks", "Create: Aeroworks"),
+    /** Reliquified Twilight Forest: the bundle-like relics' right-click insert and pop, which Relics' click event cancels before vanilla's item-click step (the click proof). A bridge key on the mod's id; no menu specification belongs to it. */
+    RELIQUIFIED_TWILIGHT_FOREST(Kind.BRIDGE, "reliquified_twilight_forest", "Reliquified Twilight Forest");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

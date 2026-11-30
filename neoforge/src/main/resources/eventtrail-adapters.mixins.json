@@ -171,7 +171,9 @@
     "gnkinetics.GnKineticsGearBlockMixin",
     "easypiglins.EasyPiglinsBartererMixin",
     "aeroworks.AeroworksConsoleEntityMixin",
-    "aeroworks.AeroworksConsoleBlockMixin"
+    "aeroworks.AeroworksConsoleBlockMixin",
+    "reliquifiedtwilightforest.ReliquifiedClickEventMixin",
+    "reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin"
   ],
   "injectors": {
     "defaultRequire": 0
