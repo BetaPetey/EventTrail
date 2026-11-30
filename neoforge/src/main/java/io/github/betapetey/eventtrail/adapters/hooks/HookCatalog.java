@@ -11,17 +11,21 @@ import java.util.Objects;
 import java.util.Optional;
 
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.AE2;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.AEROWORKS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.APOTHIC_ENCHANTING;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_CAST;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_ITEM;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BERRY_POUCH;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BUILDING_GADGETS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_CONNECTED;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_SUBMARINE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.EASY_PIGLINS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ELECTROENERGETICS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ENDER_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.FOUNDATION_STORAGE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.FUNCTIONAL_STORAGE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.GNKINETICS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.GRAVESTONE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.INTEGRATED_TERMINALS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.IRONS;
@@ -57,7 +61,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_TWEAKED_
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 160 optional-mod hook classes (work map R4-wire; the
+ * The hook-to-key table: which adapter keys own each of the 167 optional-mod hook classes (work map R4-wire; the
  * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
  * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
  * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
@@ -74,8 +78,11 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK
  * Translocators' crafting grid, row translocators#7, the 149th and 150th are Storage Racks' Insert-screen click
  * hook and controller-inventory hook, the 151st to 153rd are Apothic Enchanting's Enchantment Library click hook,
  * deposit hook and close hook, the 154th to 157th are Create: Tweaked Controllers' packet, item, lectern block and
- * lectern block entity hooks, the 158th is Simple Storage Network's drawer left-click hook, and the 159th and 160th
- * are Create: Some Assembly Required's use-packet and sandwich hooks).
+ * lectern block entity hooks, the 158th is Simple Storage Network's drawer left-click hook, the 159th and 160th are
+ * Create: Some Assembly Required's use-packet and sandwich hooks, the 161st and 162nd are Create: Connected's bridge
+ * item and block hooks (later-tick ticket), the 163rd and 164th are Gears n' Kinetics' gear item and gear block hooks
+ * (later-tick ticket), the 165th is the Easy Piglins barterer hook (direct withdrawal), and the 166th and 167th are
+ * the Aeroworks console entity and block hooks (direct deposit and withdrawal)).
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
@@ -407,6 +414,21 @@ public final class HookCatalog {
         one(rows, SOME_ASSEMBLY_REQUIRED,
                 "someassemblyrequired.SomeAssemblyRequiredPacketMixin",
                 "someassemblyrequired.SomeAssemblyRequiredSandwichMixin");
+        // Create: Connected: the Kinetic Bridge's far end, one tick after the player's own place (later-tick ticket; no menu opens).
+        one(rows, CREATE_CONNECTED,
+                "createconnected.CreateConnectedBridgeItemMixin",
+                "createconnected.CreateConnectedBridgeBlockMixin");
+        // Create: Gears n' Kinetics: the gear ring set one tick after the player's own place of a gear (later-tick ticket; no menu opens).
+        one(rows, GNKINETICS,
+                "gnkinetics.GnKineticsGearItemMixin",
+                "gnkinetics.GnKineticsGearBlockMixin");
+        // Easy Piglins: the barterer's piglin withdrawal on the player's own shift-click.
+        one(rows, EASY_PIGLINS,
+                "easypiglins.EasyPiglinsBartererMixin");
+        // Create: Aeroworks: console module deposit and wrench withdrawal.
+        one(rows, AEROWORKS,
+                "aeroworks.AeroworksConsoleEntityMixin",
+                "aeroworks.AeroworksConsoleBlockMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

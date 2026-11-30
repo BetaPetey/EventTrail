@@ -164,7 +164,14 @@
     "createtweakedcontrollers.TweakedLinkedControllerItemMixin",
     "storagenetwork.StorageNetworkDrawerMixin",
     "someassemblyrequired.SomeAssemblyRequiredPacketMixin",
-    "someassemblyrequired.SomeAssemblyRequiredSandwichMixin"
+    "someassemblyrequired.SomeAssemblyRequiredSandwichMixin",
+    "createconnected.CreateConnectedBridgeItemMixin",
+    "createconnected.CreateConnectedBridgeBlockMixin",
+    "gnkinetics.GnKineticsGearItemMixin",
+    "gnkinetics.GnKineticsGearBlockMixin",
+    "easypiglins.EasyPiglinsBartererMixin",
+    "aeroworks.AeroworksConsoleEntityMixin",
+    "aeroworks.AeroworksConsoleBlockMixin"
   ],
   "injectors": {
     "defaultRequire": 0

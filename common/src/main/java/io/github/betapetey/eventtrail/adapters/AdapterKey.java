@@ -12,7 +12,7 @@ import java.util.Optional;
  * twenty-five menu keys belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other forty-one keys cover the
+ * today each mod has one); the other forty-five keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
@@ -148,7 +148,15 @@ public enum AdapterKey {
     /** Simple Storage Network drawer withdrawal bridge (one hook class, no menu). */
     STORAGE_NETWORK(Kind.BRIDGE, "storagenetwork", "Simple Storage Network"),
     /** Create: Some Assembly Required: pieces added to and taken from a placed sandwich (bridge key, hooks only, no menu specification). */
-    SOME_ASSEMBLY_REQUIRED(Kind.BRIDGE, "someassemblyrequired", "Create: Some Assembly Required");
+    SOME_ASSEMBLY_REQUIRED(Kind.BRIDGE, "someassemblyrequired", "Create: Some Assembly Required"),
+    /** Create: Connected: the Kinetic Bridge's far end, placed one tick after the player's own place of the bridge (the later-tick ticket). A bridge key on the mod's id; no menu specification belongs to it. */
+    CREATE_CONNECTED(Kind.BRIDGE, "create_connected", "Create: Connected"),
+    /** Create: Gears n' Kinetics: the planetary and ring gears' structure blocks, set one tick after the player's own place of the gear (the later-tick ticket). A bridge key on the mod's id; no menu specification belongs to it. */
+    GNKINETICS(Kind.BRIDGE, "gnkinetics", "Gears n' Kinetics"),
+    /** Easy Piglins barterer withdrawal bridge key (one hook class, no menu). */
+    EASY_PIGLINS(Kind.BRIDGE, "easy_piglins", "Easy Piglins"),
+    /** Create: Aeroworks console module deposit and wrench withdrawal bridge key (two hook classes, no menu). */
+    AEROWORKS(Kind.BRIDGE, "aeroworks", "Create: Aeroworks");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

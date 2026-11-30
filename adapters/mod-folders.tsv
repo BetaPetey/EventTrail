@@ -1,9 +1,11 @@
 # EventTrail mod-folder table (restructure item 21g). One row per Java source file that M2 moves into adapters/<folder>.
 # Columns are tab-separated: class, folder, mods, kinds. See the folder-check test for the rules.
 class	folder	mods	kinds
+io.github.betapetey.eventtrail.events.createconnected.CreateConnectedBridgeTickets	createconnected	create_connected	support
 io.github.betapetey.eventtrail.events.gadgets.BuildingGadgetsAuditBridge	gadgets	buildinggadgets2	support
 io.github.betapetey.eventtrail.events.gadgets.GadgetAuditRuntime	gadgets	buildinggadgets2,mininggadgets	support
 io.github.betapetey.eventtrail.events.gadgets.MiningGadgetAuditBridge	gadgets	mininggadgets	support
+io.github.betapetey.eventtrail.events.gnkinetics.GnKineticsGearTickets	gnkinetics	gnkinetics	support
 io.github.betapetey.eventtrail.events.location.sable.SableAuditCarrier	sable	sable	support
 io.github.betapetey.eventtrail.events.location.sable.SableAuditLocationProvider	sable	sable	support
 io.github.betapetey.eventtrail.events.location.sable.SableAuditState	sable	sable	support
@@ -31,6 +33,7 @@ io.github.betapetey.eventtrail.events.spells.IronsSpellAuditRuntime	irons	irons_
 io.github.betapetey.eventtrail.events.submarine.CreateSubmarineMineBlasts	createsubmarine	create_submarine	support
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MenuAdapter	ae2	ae2	adapter
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2WtlibMenuAdapter	ae2	ae2wtlib	adapter
+io.github.betapetey.eventtrail.inventory.adapters.aeroworks.AeroworksDirectActions	aeroworks	aeroworks	support
 io.github.betapetey.eventtrail.inventory.adapters.apothicenchanting.ApothicEnchantingBinding	apothicenchanting	apothic_enchanting	support
 io.github.betapetey.eventtrail.inventory.adapters.apothicenchanting.ApothicEnchantingMenuAdapter	apothicenchanting	apothic_enchanting	adapter
 io.github.betapetey.eventtrail.inventory.adapters.apothicenchanting.ApothicEnchantingOperations	apothicenchanting	apothic_enchanting	support
@@ -50,6 +53,7 @@ io.github.betapetey.eventtrail.inventory.adapters.createmobspawners.CreateMobSpa
 io.github.betapetey.eventtrail.inventory.adapters.createoreexcavation.CreateOreExcavationDrillActions	createoreexcavation	createoreexcavation	support
 io.github.betapetey.eventtrail.inventory.adapters.createtweakedcontrollers.CreateTweakedControllersActions	createtweakedcontrollers	create_tweaked_controllers	support
 io.github.betapetey.eventtrail.inventory.adapters.custommachinery.CustomMachineryMenuAdapter	custommachinery	custommachinery	adapter
+io.github.betapetey.eventtrail.inventory.adapters.easypiglins.EasyPiglinsDirectActions	easypiglins	easy_piglins	support
 io.github.betapetey.eventtrail.inventory.adapters.ecologics.EcologicsPotActions	ecologics	ecologics	support
 io.github.betapetey.eventtrail.inventory.adapters.electroenergetics.ElectroenergeticsDirectActions	electroenergetics	electroenergetics	support
 io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderFrequencyCarrier	enderstorage	enderstorage	support
@@ -197,6 +201,8 @@ io.github.betapetey.eventtrail.mixin.ae2inplace.Ae2CraftingUnitUpgradeMixin	ae2	
 io.github.betapetey.eventtrail.mixin.ae2inplace.Ae2MemoryCardPasteMixin	ae2	ae2	mixin
 io.github.betapetey.eventtrail.mixin.ae2inplace.Ae2PatternPasteMixin	ae2	ae2	mixin
 io.github.betapetey.eventtrail.mixin.ae2inplace.ApnPatternPasteMixin	ae2	appliedpneumatics	mixin
+io.github.betapetey.eventtrail.mixin.aeroworks.AeroworksConsoleBlockMixin	aeroworks	aeroworks	mixin
+io.github.betapetey.eventtrail.mixin.aeroworks.AeroworksConsoleEntityMixin	aeroworks	aeroworks	mixin
 io.github.betapetey.eventtrail.mixin.apothicenchanting.ApothicEnchantingClickMixin	apothicenchanting	apothic_enchanting	mixin
 io.github.betapetey.eventtrail.mixin.apothicenchanting.ApothicEnchantingLibraryTileMixin	apothicenchanting	apothic_enchanting	mixin
 io.github.betapetey.eventtrail.mixin.apothicenchanting.ApothicEnchantingMenuRemovedMixin	apothicenchanting	apothic_enchanting	mixin
@@ -222,6 +228,8 @@ io.github.betapetey.eventtrail.mixin.create.SophisticatedMountedMenuCarrierMixin
 io.github.betapetey.eventtrail.mixin.create.SophisticatedMountedOpenPacketMixin	create+sophisticated	sophisticatedstoragecreateintegration	mixin
 io.github.betapetey.eventtrail.mixin.createconfection.CreateConfectionFoodTrayMixin	createmechanicalconfection	createmechanicalconfection	mixin
 io.github.betapetey.eventtrail.mixin.createconfection.CreateConfectionPlayerPacketMixin	createmechanicalconfection	createmechanicalconfection	mixin
+io.github.betapetey.eventtrail.mixin.createconnected.CreateConnectedBridgeBlockMixin	createconnected	create_connected	mixin
+io.github.betapetey.eventtrail.mixin.createconnected.CreateConnectedBridgeItemMixin	createconnected	create_connected	mixin
 io.github.betapetey.eventtrail.mixin.createmobspawners.CreateMobSpawnersPlayerPacketMixin	createmobspawners	create_mob_spawners	mixin
 io.github.betapetey.eventtrail.mixin.createmobspawners.CreateMobSpawnersSpawnerBlockMixin	createmobspawners	create_mob_spawners	mixin
 io.github.betapetey.eventtrail.mixin.createmobspawners.CreateMobSpawnersSpawnerEntityMixin	createmobspawners	create_mob_spawners	mixin
@@ -232,6 +240,7 @@ io.github.betapetey.eventtrail.mixin.createtweakedcontrollers.TweakedControllers
 io.github.betapetey.eventtrail.mixin.createtweakedcontrollers.TweakedLecternBlockEntityMixin	createtweakedcontrollers	create_tweaked_controllers	mixin
 io.github.betapetey.eventtrail.mixin.createtweakedcontrollers.TweakedLecternBlockMixin	createtweakedcontrollers	create_tweaked_controllers	mixin
 io.github.betapetey.eventtrail.mixin.createtweakedcontrollers.TweakedLinkedControllerItemMixin	createtweakedcontrollers	create_tweaked_controllers	mixin
+io.github.betapetey.eventtrail.mixin.easypiglins.EasyPiglinsBartererMixin	easypiglins	easy_piglins	mixin
 io.github.betapetey.eventtrail.mixin.ecologics.EcologicsPlayerPacketMixin	ecologics	ecologics	mixin
 io.github.betapetey.eventtrail.mixin.ecologics.EcologicsPotBlockMixin	ecologics	ecologics	mixin
 io.github.betapetey.eventtrail.mixin.electroenergetics.ElectroenergeticsFuseHolderBlockMixin	electroenergetics	electroenergetics	mixin
@@ -245,6 +254,8 @@ io.github.betapetey.eventtrail.mixin.enderstorage.EnderPouchOpenMixin	enderstora
 io.github.betapetey.eventtrail.mixin.enderstorage.EnderStorageEpochMixin	enderstorage	enderstorage	mixin
 io.github.betapetey.eventtrail.mixin.foundation.FoundationStorageBlockMixin	foundation	foundation	mixin
 io.github.betapetey.eventtrail.mixin.foundation.VineryWineBottleBlockMixin	foundation	vinery	mixin
+io.github.betapetey.eventtrail.mixin.gnkinetics.GnKineticsGearBlockMixin	gnkinetics	gnkinetics	mixin
+io.github.betapetey.eventtrail.mixin.gnkinetics.GnKineticsGearItemMixin	gnkinetics	gnkinetics	mixin
 io.github.betapetey.eventtrail.mixin.gravestone.GraveStoneBlockMixin	gravestone	gravestone	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedChannelMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedComponentStorageAccessor	integrated	integratedterminals	mixin
