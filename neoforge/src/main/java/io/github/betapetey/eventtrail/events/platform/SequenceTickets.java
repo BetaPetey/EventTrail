@@ -34,8 +34,8 @@ import java.util.function.Predicate;
  * {@link PlayerActionScopes#openSequence} scopes, which credit place and break rows at those spots only.
  *
  * <p>A start whose spots overlap a live sequence of the same dimension is refused and counted, so a second player
- * starting the same structure is never credited. When the live sequence is the same player's, his first one is kept
- * (his own second start runs inside it). When it is another player's, it ends as well (own check 1 MAJOR-1): the mod may
+ * starting the same structure is never credited. When the live sequence is the same player's, their first one is kept
+ * (their own second start runs inside it). When it is another player's, it ends as well (own check 1 MAJOR-1): the mod may
  * now run the second player's chain at the same spots, and that work is never the first player's, so the overlap
  * names nobody. An adapter whose structure takes no second start while one runs (a keyhole's pending tick) calls
  * no second start, and there the first start wins. A start with no player (redstone, a machine, a
@@ -59,8 +59,8 @@ final class SequenceTickets {
     static final int MAX_SEQUENCES = 256;
     /** At most this many spots per sequence (the origin among them). */
     static final int MAX_SPOTS = 64;
-    /** The longest a sequence may run, in game ticks (ten seconds); a longer one is refused at its start. */
-    static final int MAX_SEQUENCE_TICKS = 200;
+    /** The longest a sequence may run, in game ticks (twelve seconds at 20 TPS); a longer one is refused at its start. */
+    static final int MAX_SEQUENCE_TICKS = 240;
     /** Ticks added to a sequence's own length, so its last step a tick late still counts. */
     static final int SLACK_TICKS = 5;
 
