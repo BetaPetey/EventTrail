@@ -251,7 +251,10 @@ public final class SgJourneyCoverActions {
             var property = (Property<?>) readField(owner, "PART", PART_DESCRIPTOR, EnumProperty.class, null);
             Object part = state.getValue(property);
             Object cover = readCoverObject(block, level, state, pos).orElse(null);
-            if (cover == null || !STARGATE_COVER.equals(cover.getClass().getName())) return null;
+            if (cover == null) return null;
+            if (!STARGATE_COVER.equals(cover.getClass().getName())) {
+                throw MissingAdapterMemberException.missing(STARGATE_COVER, "blockStates", STATES_DESCRIPTOR, null);
+            }
             var states = (HashMap<?, ?>) readField(cover.getClass(), "blockStates", STATES_DESCRIPTOR, HashMap.class, cover);
             return new Cover(states, part, (BlockState) states.get(part));
         } catch (InvocationTargetException failure) {
