@@ -64,6 +64,16 @@ public final class DisplayNameResolver {
     private DisplayNameResolver() {}
 
     /**
+     * Stop/restart cleanup: forgets the cached mod language tables, so a stopped server holds none and the next
+     * server start (an integrated or restarted server) reads its own mods' tables again. The cache is a
+     * ConcurrentHashMap of unmodifiable tables, so a reader on another thread keeps the table it already holds
+     * and a later lookup refills the cache lazily.
+     */
+    public static void clearRuntimeState() {
+        LANG_CACHE.clear();
+    }
+
+    /**
      * Resolves one canonical block-state label for every EventTrail renderer.
      * A captured block-entity custom name is authoritative presentation data;
      * the canonical registry id remains unchanged in the stored block state.

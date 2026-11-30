@@ -215,6 +215,7 @@ final class ProductionRuntimeServices implements EventTrailRuntimeServices {
         ExtendedLookup.clearRuntimeState();
         InspectCommand.clearRuntimeState();
         UniversalContainerTracker.clearRuntimeState();
+        io.github.betapetey.eventtrail.util.DisplayNameResolver.clearRuntimeState();
         // Last, so nothing here (not even a failure to load the class) can skip the clears above (recheck-02 R2-3).
         io.github.betapetey.eventtrail.events.parts.PartRemovalAuditBridge.stopServer();
     }

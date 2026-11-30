@@ -17,6 +17,7 @@ import io.github.betapetey.eventtrail.permissions.EventTrailPermissions;
 import io.github.betapetey.eventtrail.storage.AdvancedLogStorage;
 import io.github.betapetey.eventtrail.storage.JdbcShutdownDiagnostics;
 import io.github.betapetey.eventtrail.storage.SQLiteStorage;
+import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -135,6 +136,9 @@ public final class EventTrailMod {
         EventTrailManager.getInstance().shutdown();
         EventTrailManager.getInstance().bindServer(null);
         EventTrailPermissions.clearSelection();
+        // Again after the players were removed and the worlds saved (after the stop above), so a name looked up on
+        // that path is not kept past the stop.
+        DisplayNameResolver.clearRuntimeState();
     }
 
     private static void onPlayerLogin(PlayerEvent.PlayerLoggedInEvent event) {
