@@ -19,11 +19,12 @@ import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
 /** A fresh proof of the library block and the three slots owned by its menu. */
 record ApothicEnchantingBinding(ServerPlayer player, AbstractContainerMenu menu, SimpleContainer io,
-                               BlockEntity tile, ServerLevel level, BlockPos pos) {
+                                BlockEntity tile, ServerLevel level, BlockPos pos, GameType openingMode) {
     private static final String LIBRARY_MENU = "dev.shadowsoffire.apothic_enchanting.library.EnchLibraryContainer";
     private static final String LIBRARY_TILE = "dev.shadowsoffire.apothic_enchanting.library.EnchLibraryTile";
     private static final String BLOCK_ENTITY_MENU = "dev.shadowsoffire.placebo.menu.BlockEntityMenu";
@@ -59,12 +60,13 @@ record ApothicEnchantingBinding(ServerPlayer player, AbstractContainerMenu menu,
                 || !(player.distanceToSqr(pos.getX(), pos.getY(), pos.getZ()) < 256.0)
                 || !stationary(level, pos)) return null;
 
-        return new ApothicEnchantingBinding(player, menu, io, tile, level, pos.immutable());
+        return new ApothicEnchantingBinding(player, menu, io, tile, level, pos.immutable(),
+                player.gameMode.getGameModeForPlayer());
     }
 
     static boolean human(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player) && !player.isSpectator()
-                && !player.isCreative() && !player.isRemoved() && player.getServer() != null
+                && !player.isRemoved() && player.getServer() != null
                 && player.getServer().isSameThread() && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -93,7 +95,7 @@ record ApothicEnchantingBinding(ServerPlayer player, AbstractContainerMenu menu,
     boolean current() {
         var actual = ApothicEnchantingMenuAdapter.current(new MenuAdapterContext(menu, player, false)).orElse(null);
         return actual != null && actual.menu == menu && actual.tile == tile && actual.io == io
-                && actual.level == level && actual.pos.equals(pos);
+                && actual.level == level && actual.pos.equals(pos) && actual.openingMode == openingMode;
     }
 
     ContainerTarget target() {

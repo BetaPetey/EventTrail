@@ -24,6 +24,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import org.apache.logging.log4j.LogManager;
@@ -91,7 +92,7 @@ public final class StorageNetworkDrawerActions {
             if (!isDrawer(state)
                     || !ContainerTransactionRecordingPolicy.enabled(TransactionDirection.WITHDRAWAL)) return;
             var located = scope.frame.currentLocation();
-            if (located.isEmpty()) return;
+            if (located.isEmpty() || scope.player.gameMode.getGameModeForPlayer() != scope.openingMode) return;
             var location = located.get();
             String label = state.isAir() ? "" : state.getBlock().getName().getString();
             ContainerTarget target = ContainerTarget.block(location.dimensionId().toString(), location.position(),
@@ -204,7 +205,7 @@ public final class StorageNetworkDrawerActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -230,6 +231,7 @@ public final class StorageNetworkDrawerActions {
 
     public static final class Scope {
         private final ServerPlayer player;
+        private final GameType openingMode;
         private final ServerLevel level;
         private final BlockPos pos;
         private final AuditBlockLocations.Frame frame;
@@ -242,6 +244,7 @@ public final class StorageNetworkDrawerActions {
 
         private Scope(ServerPlayer player, ServerLevel level, BlockPos pos, AuditBlockLocations.Frame frame, long id) {
             this.player = player;
+            this.openingMode = player.gameMode.getGameModeForPlayer();
             this.level = level;
             this.pos = pos;
             this.frame = frame;

@@ -25,6 +25,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.items.IItemHandler;
 import org.apache.logging.log4j.LogManager;
@@ -124,7 +125,7 @@ public final class FunctionalStorageDirectActions {
             Action action = packet.finished;
             if (!action.current() || !action.after.equals(action.snapshot())) return;
             Optional<ContainerTarget> target = action.location.currentTarget();
-            if (target.isEmpty()) return;
+            if (target.isEmpty() || packet.player.gameMode.getGameModeForPlayer() != packet.openingMode) return;
             // A2-44: the entire bounded set is assembled into one batch and handed to storage once, all or none. A
             // row build that throws discards the whole action before anything is handed over.
             ActionRecordBatch.collect(EventTrailManager.getInstance()::tryLogAll, batch -> {
@@ -318,7 +319,7 @@ public final class FunctionalStorageDirectActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -358,6 +359,7 @@ public final class FunctionalStorageDirectActions {
 
     public static final class Packet {
         final ServerPlayer player;
+        final GameType openingMode;
         final ServerLevel level;
         final BlockPos pos;
         final InteractionHand hand;
@@ -370,6 +372,7 @@ public final class FunctionalStorageDirectActions {
 
         private Packet(ServerPlayer player, BlockPos pos, InteractionHand hand, TransactionDirection direction, long id) {
             this.player = player;
+            this.openingMode = player.gameMode.getGameModeForPlayer();
             this.level = player.serverLevel();
             this.pos = pos;
             this.hand = hand;
@@ -448,7 +451,8 @@ public final class FunctionalStorageDirectActions {
                     || !java.util.Objects.equals(controller, tile.getControllerPos())
                     || tile.getStorageUpgrades() != storageUpgradeHandler || tile.getUtilityUpgrades() != utilityUpgradeHandler
                     || !sameStacks(storageUpgrades, copyStacks(storageUpgradeHandler, 4))
-                    || !sameStacks(utilityUpgrades, copyStacks(utilityUpgradeHandler, 3))) return false;
+                    || !sameStacks(utilityUpgrades, copyStacks(utilityUpgradeHandler, 3))
+                    || packet.player.gameMode.getGameModeForPlayer() != packet.openingMode) return false;
             if (handler.getStoredStacks().size() != cells.size()) return false;
             for (int i = 0; i < cells.size(); i++) if (handler.getStoredStacks().get(i) != cells.get(i)) return false;
             return true;

@@ -18,6 +18,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 
 /** Correlates the controller's insert calls with custody loss during the player's click. */
 public final class StorageRacksOperations {
@@ -75,7 +76,8 @@ public final class StorageRacksOperations {
             if (!(actor instanceof ServerPlayer player) || !human(player) || player.containerMenu != menu
                     || CommandPresence.inCommand()) return null;
             var binding = StorageRacksMenuAdapter.current(new MenuAdapterContext(menu, player, false)).orElse(null);
-            return binding == null ? null : new Action(binding, custody(player.getInventory(), menu.getCarried()));
+            return binding == null ? null : new Action(binding, custody(player.getInventory(), menu.getCarried()),
+                    player.gameMode.getGameModeForPlayer());
         } catch (RuntimeException | LinkageError failure) {
             StorageRacksMenuAdapter.observationFailed("adapter:StorageRacksOperations.begin", failure);
             return null;
@@ -123,6 +125,7 @@ public final class StorageRacksOperations {
             if (ACTIVE.get() != action || !action.valid || action.deposits.isEmpty() || CommandPresence.inCommand()
                     || !action.binding.current()) return;
             ServerPlayer player = action.binding.player();
+            if (player.gameMode.getGameModeForPlayer() != action.openingMode) return;
             var after = custody(player.getInventory(), action.binding.menu().getCarried());
             if (!action.valid) return;
             if (!conserves(action.before, after, action.deposits)) {
@@ -161,7 +164,7 @@ public final class StorageRacksOperations {
 
     static boolean human(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player) && !player.isSpectator()
-                && !player.isCreative() && !player.isRemoved() && player.getServer() != null
+                && !player.isRemoved() && player.getServer() != null
                 && player.getServer().isSameThread() && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -201,15 +204,17 @@ public final class StorageRacksOperations {
     private static final class Action {
         final StorageRacksBinding binding;
         final Map<InventoryItemIdentity, Long> before;
+        final GameType openingMode;
         final Map<InventoryItemIdentity, Long> deposits = new LinkedHashMap<>();
         final long countedMark = AdapterFailSafe.countedOnThisThread(AdapterKey.STORAGE_RACKS);
         boolean valid = true;
         boolean setterSeen;
         boolean recorded;
 
-        Action(StorageRacksBinding binding, Map<InventoryItemIdentity, Long> before) {
+        Action(StorageRacksBinding binding, Map<InventoryItemIdentity, Long> before, GameType openingMode) {
             this.binding = binding;
             this.before = before;
+            this.openingMode = openingMode;
         }
     }
 }

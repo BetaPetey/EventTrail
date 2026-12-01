@@ -24,6 +24,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import org.apache.logging.log4j.LogManager;
 
@@ -216,7 +217,7 @@ public final class TranslocatorsGridActions {
                     || action.level.getBlockEntity(action.pos) != action.grid || !matchesGrid(action)) return;
 
             ContainerTarget target = action.binding.currentTarget().orElse(null);
-            if (target == null) return;
+            if (target == null || action.player.gameMode.getGameModeForPlayer() != action.openingMode) return;
 
             EventTrailManager manager = EventTrailManager.getInstance();
             ActionRecordBatch.collect(manager::tryLogAll, batch -> {
@@ -263,7 +264,7 @@ public final class TranslocatorsGridActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -287,6 +288,7 @@ public final class TranslocatorsGridActions {
 
     private static final class Action {
         private final ServerPlayer player;
+        private final GameType openingMode;
         private final ServerLevel level;
         private final BlockPos pos;
         private final BlockEntity grid;
@@ -305,6 +307,7 @@ public final class TranslocatorsGridActions {
         private Action(ServerPlayer player, ServerLevel level, BlockPos pos, BlockEntity grid, ItemStack[] items,
                        int slot, long id, PhysicalContainerLocationBinding binding) {
             this.player = player;
+            this.openingMode = player.gameMode.getGameModeForPlayer();
             this.level = level;
             this.pos = pos;
             this.grid = grid;
