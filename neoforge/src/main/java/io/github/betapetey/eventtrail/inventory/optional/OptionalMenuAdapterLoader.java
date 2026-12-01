@@ -349,7 +349,7 @@ public final class OptionalMenuAdapterLoader {
     }
 
     /**
-     * Read-only current state of all adapter keys (the 25 menu keys and the bridge and location keys):
+     * Read-only current state of all adapter keys (the menu keys and the bridge and location keys):
      * the published startup decision with every key the fail-safe switched OFF since server start merged
      * in as its OFF state. Obtaining it never emits warnings.
      */

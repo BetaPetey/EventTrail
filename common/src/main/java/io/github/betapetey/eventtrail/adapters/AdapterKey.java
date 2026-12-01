@@ -8,11 +8,11 @@ import java.util.Optional;
  *
  * <p>The OFF state, the de-duplicated skip warnings and the hook family gate
  * are kept per key, never per adapter id string, because an adapter id names a
- * behaviour path and one adapter may choose between several paths. Each of the
- * twenty-five menu keys belongs to exactly one specification of
+ * behaviour path and one adapter may choose between several paths. Each menu
+ * key belongs to exactly one specification of
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
- * today each mod has one); the other forty-six keys cover the
+ * today each mod has one); the other keys cover the
  * optional-mod bridges (the three part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have

@@ -62,29 +62,10 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_TWEAKED_
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK;
 
 /**
- * The hook-to-key table: which adapter keys own each of the 169 optional-mod hook classes (work map R4-wire; the
- * 112th, Sophisticated part 4's linked-group commit hook, was the first hook added after the count fixture's capture,
- * the next six are the AE2 in-place hook family of parts readers design-03 section 5, one key per hooked mod, the
- * 119th is the Create train carriage's rotation hook, Part 1 SA-create-mounted, the 120th is the Create mounted
- * storage interaction call site, Part 1 SCM-ENDER, the 121st is Gravestone Mod's grave block, graves r6 M-GS, the
- * 122nd is Integrated Dynamics' part placement, SA-integrated-parts, the 123rd to 125th are My Nether's Delight's
- * Blazier hooks, the 126th is Nether Chested's menu-bind hook, the 127th and 128th are Create:Mechanical
- * Confection's food tray hooks, the 129th to 131st are Create: Mob Spawners' mechanical spawner hooks, the 132nd and
- * 133rd are Create Ore Excavation's excavator hooks, the 134th and 135th are Ecologics' Pot hooks, the 136th and
- * 137th are Stargate Journey's cover hooks, the 138th is Snowy Spirit's wreath hook class, the 139th to 141st are
- * Create: Electro Energetics' packet, panel and fuse holder hooks, the 142nd is Create Submarine's Underwater Mine
- * blast hook, the 143rd is Berry Pouch's apricorn basket harvest, row berrypouch#0, the 144th is Let's Do
- * Foundation's storage block, the 145th is Vinery's wine bottle block, row vinery#3, the 146th is Snow! Real
- * Magic's covered-block break, row snowrealmagic#3, the 147th is Mekanism's meltdown loop hook, the 148th is
- * Translocators' crafting grid, row translocators#7, the 149th and 150th are Storage Racks' Insert-screen click
- * hook and controller-inventory hook, the 151st to 153rd are Apothic Enchanting's Enchantment Library click hook,
- * deposit hook and close hook, the 154th to 157th are Create: Tweaked Controllers' packet, item, lectern block and
- * lectern block entity hooks, the 158th is Simple Storage Network's drawer left-click hook, the 159th and 160th are
- * Create: Some Assembly Required's use-packet and sandwich hooks, the 161st and 162nd are Create: Connected's bridge
- * item and block hooks (later-tick ticket), the 163rd and 164th are Gears n' Kinetics' gear item and gear block hooks
- * (later-tick ticket), the 165th is the Easy Piglins barterer hook (direct withdrawal), the 166th and 167th are the
- * Aeroworks console entity and block hooks (direct deposit and withdrawal), and the 168th and 169th are Reliquified
- * Twilight Forest's click-event hook and its slot-click handler hook (click proof)).
+ * The hook-to-key table: which adapter keys own each optional-mod hook class (work map R4-wire). Rows are appended in
+ * the order the hooks were added, from Sophisticated part 4's linked-group commit hook (the first hook added after
+ * the count capture) on, each adapter's hooks together. The number of hooks is not written here: each adapter's hook
+ * family declares its own hook classes, and the hook tests hold this table to their sum.
  *
  * <p>Each row names one hook class, relative to the mixin package as in the hook list, and its keys. The first key is
  * the one the hook's own handlers report under; any further key is another family that needs the hook. A hook is
