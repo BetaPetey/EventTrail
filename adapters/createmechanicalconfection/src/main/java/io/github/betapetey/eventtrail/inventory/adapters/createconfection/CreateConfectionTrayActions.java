@@ -25,6 +25,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.apache.logging.log4j.LogManager;
 
@@ -83,7 +84,7 @@ public final class CreateConfectionTrayActions {
         try {
             if (!(level instanceof ServerLevel serverLevel) || serverLevel != packet.level
                     || player != packet.player || serverLevel != packet.player.serverLevel()
-                    || !packet.pos.equals(pos) || !eligible(packet.player)) return null;
+                    || !packet.pos.equals(pos) || !packet.modeUnchanged() || !eligible(packet.player)) return null;
             var frame = AuditBlockLocations.capture(serverLevel, pos);
             if (frame.isEmpty() || !frame.get().isCurrent()) return null;
             String label = trayLabel(serverLevel, pos);
@@ -195,8 +196,8 @@ public final class CreateConfectionTrayActions {
         try {
             Packet packet = interaction.packet;
             Move move = interaction.move;
-            if (INTERACTION.get() != interaction || !consumed || !interaction.valid || move == null
-                    || PACKET.get() != packet || !packet.valid || !enabled(packet.player)
+            if (INTERACTION.get() != interaction || PACKET.get() != packet || !packet.valid
+                    || !packet.modeUnchanged() || !consumed || !interaction.valid || move == null || !enabled(packet.player)
                     || packet.player.serverLevel() != packet.level
                     || !ContainerTransactionRecordingPolicy.enabled(move.direction())) return;
             var currentLocation = interaction.frame.currentLocation();
@@ -238,7 +239,7 @@ public final class CreateConfectionTrayActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -264,6 +265,7 @@ public final class CreateConfectionTrayActions {
 
     public static final class Packet {
         private final ServerPlayer player;
+        private final GameType mode;
         private final ServerLevel level;
         private final BlockPos pos;
         private boolean valid = true;
@@ -271,8 +273,16 @@ public final class CreateConfectionTrayActions {
 
         private Packet(ServerPlayer player, ServerLevel level, BlockPos pos) {
             this.player = player;
+            this.mode = player.gameMode.getGameModeForPlayer();
             this.level = level;
             this.pos = pos;
+        }
+
+        private boolean modeUnchanged() {
+            if (player.gameMode.getGameModeForPlayer() == mode) return true;
+            // A later switch back must not make this packet's evidence publishable.
+            valid = false;
+            return false;
         }
     }
 

@@ -30,6 +30,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LecternBlock;
@@ -84,7 +85,7 @@ public final class CreateTweakedControllersActions {
             AuditLocation withdrawalLocation = currentLocation(packet.withdrawal);
             if ((packet.deposit != null && depositLocation == null)
                     || (packet.withdrawal != null && withdrawalLocation == null) || !packet.valid
-                    || CommandPresence.inCommand()) return;
+                    || CommandPresence.inCommand() || !packet.modeUnchanged()) return;
 
             EventTrailManager manager = EventTrailManager.getInstance();
             boolean stored = ActionRecordBatch.collect(manager::tryLogAll, batch -> {
@@ -299,7 +300,8 @@ public final class CreateTweakedControllersActions {
         Packet packet = PACKET.get();
         InteractionHand hand = context.getHand();
         if (packet == null || !packet.matches(player, context.getLevel(), context.getClickedPos())
-                || hand != packet.hand || !eligible(player) || !oneItem(stack) || stack != player.getItemInHand(hand)) {
+                || hand != packet.hand || !packet.modeUnchanged() || !eligible(player)
+                || !oneItem(stack) || stack != player.getItemInHand(hand)) {
             return null;
         }
         BlockState state = packet.level.getBlockState(packet.pos);
@@ -314,7 +316,9 @@ public final class CreateTweakedControllersActions {
         if (!canOpenInteraction() || !tweakedLectern(block) || !(actor instanceof ServerPlayer player)
                 || !player.isShiftKeyDown()) return null;
         Packet packet = PACKET.get();
-        if (packet == null || !packet.matches(player, level, pos) || !eligible(player)) return null;
+        if (packet == null || !packet.matches(player, level, pos) || !packet.modeUnchanged() || !eligible(player)) {
+            return null;
+        }
         BlockState state = level.getBlockState(pos);
         if (state.getBlock() != block) return null;
         BlockEntity source = level.getBlockEntity(pos);
@@ -374,7 +378,7 @@ public final class CreateTweakedControllersActions {
         if (interaction == null) return;
         Packet packet = interaction.packet;
         try {
-            if (INTERACTION.get() != interaction || !interaction.active() || result == null
+            if (INTERACTION.get() != interaction || !interaction.active() || !packet.modeUnchanged() || result == null
                     || !result.consumesAction() || CommandPresence.inCommand() || !enabled(packet.player)
                     || packet.player.serverLevel() != packet.level) return;
             BlockState state = packet.level.getBlockState(packet.pos);
@@ -448,7 +452,7 @@ public final class CreateTweakedControllersActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -524,6 +528,7 @@ public final class CreateTweakedControllersActions {
 
     public static final class Packet {
         private final ServerPlayer player;
+        private final GameType mode;
         private final ServerLevel level;
         private final BlockPos pos;
         private final InteractionHand hand;
@@ -534,10 +539,18 @@ public final class CreateTweakedControllersActions {
 
         private Packet(ServerPlayer player, ServerLevel level, BlockPos pos, InteractionHand hand, long when) {
             this.player = player;
+            this.mode = player.gameMode.getGameModeForPlayer();
             this.level = level;
             this.pos = pos;
             this.hand = hand;
             this.when = when;
+        }
+
+        private boolean modeUnchanged() {
+            if (player.gameMode.getGameModeForPlayer() == mode) return true;
+            // A later switch back must not make this packet's evidence publishable.
+            valid = false;
+            return false;
         }
 
         private boolean matches(ServerPlayer actor, Level world, BlockPos target) {

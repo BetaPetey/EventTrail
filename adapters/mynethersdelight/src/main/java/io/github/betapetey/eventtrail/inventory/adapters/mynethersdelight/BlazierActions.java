@@ -25,6 +25,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.apache.logging.log4j.LogManager;
 
@@ -92,7 +93,7 @@ public final class BlazierActions {
             Packet packet = PACKET.get();
             if (packet == null || !packet.valid || !(level instanceof ServerLevel serverLevel)
                     || player != packet.player || serverLevel != packet.player.serverLevel()
-                    || !packet.pos.equals(pos) || !eligible(packet.player)
+                    || !packet.pos.equals(pos) || !packet.modeUnchanged() || !eligible(packet.player)
                     || packet.interactions >= MAX_INTERACTIONS) return null;
             var frame = AuditBlockLocations.capture(serverLevel, pos).orElse(null);
             if (frame == null || !frame.isCurrent()) return null;
@@ -216,8 +217,9 @@ public final class BlazierActions {
         try {
             Packet packet = interaction.packet;
             ServerPlayer player = packet.player;
-            if (!consumed || !interaction.valid || interaction.moves.isEmpty() || !packet.valid
-                    || PACKET.get() != packet || !enabled(player) || player.serverLevel() != interaction.level
+            if (PACKET.get() != packet || !packet.valid || !packet.modeUnchanged()
+                    || !consumed || !interaction.valid || interaction.moves.isEmpty()
+                    || !enabled(player) || player.serverLevel() != interaction.level
                     || !ContainerTransactionRecordingPolicy.enabled(interaction.direction)) return;
             var location = interaction.frame.currentLocation().orElse(null);
             if (location == null) return;
@@ -254,7 +256,7 @@ public final class BlazierActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -280,13 +282,22 @@ public final class BlazierActions {
 
     public static final class Packet {
         private final ServerPlayer player;
+        private final GameType mode;
         private final BlockPos pos;
         private boolean valid = true;
         private int interactions;
 
         private Packet(ServerPlayer player, BlockPos pos) {
             this.player = player;
+            this.mode = player.gameMode.getGameModeForPlayer();
             this.pos = pos;
+        }
+
+        private boolean modeUnchanged() {
+            if (player.gameMode.getGameModeForPlayer() == mode) return true;
+            // A later switch back must not make this packet's evidence publishable.
+            valid = false;
+            return false;
         }
     }
 

@@ -27,6 +27,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.apache.logging.log4j.LogManager;
 
@@ -101,6 +102,7 @@ public final class ElectroenergeticsDirectActions {
                 targets.add(ContainerTarget.block(dimension, pos, move.label, BackingContextKind.WORLD_BLOCK, context));
             }
 
+            if (!packet.modeUnchanged()) return;
             EventTrailManager manager = EventTrailManager.getInstance();
             // All locations and policies passed before the writer sees any row.
             boolean stored = ActionRecordBatch.collect(manager::tryLogAll, batch -> {
@@ -173,7 +175,7 @@ public final class ElectroenergeticsDirectActions {
                                                 Level level, BlockPos pos, Player player, InteractionHand hand) {
         if (!supported(blockClassName) || (kind == Kind.WRENCH && !PANEL_BLOCK.equals(blockClassName))
                 || level != packet.level || player != packet.player || !packet.pos.equals(pos)
-                || hand != packet.hand || !eligible(packet.player)) return null;
+                || hand != packet.hand || !packet.modeUnchanged() || !eligible(packet.player)) return null;
         if (kind == Kind.USE && (stack == null || stack != player.getItemInHand(hand))) return null;
 
         var state = level.getBlockState(pos);
@@ -326,7 +328,8 @@ public final class ElectroenergeticsDirectActions {
         if (INTERACTION.get() != interaction) return;
         Packet packet = interaction.packet;
         try {
-            if (interaction.moves.isEmpty() || !interaction.valid || PACKET.get() != packet || !packet.valid) return;
+            if (PACKET.get() != packet || !packet.valid || !packet.modeUnchanged()
+                    || !interaction.valid || interaction.moves.isEmpty()) return;
             TransactionDirection direction = interaction.moves.getFirst().direction;
             if (!consumed || packet.moves.size() + interaction.moves.size() > MAX_MOVES
                     || otherDirection(packet.moves, direction) || !enabled(packet.player)
@@ -365,7 +368,7 @@ public final class ElectroenergeticsDirectActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -387,6 +390,7 @@ public final class ElectroenergeticsDirectActions {
 
     public static final class Packet {
         private final ServerPlayer player;
+        private final GameType mode;
         private final ServerLevel level;
         private final BlockPos pos;
         private final InteractionHand hand;
@@ -397,11 +401,19 @@ public final class ElectroenergeticsDirectActions {
 
         private Packet(ServerPlayer player, ServerLevel level, BlockPos pos, InteractionHand hand, long when, long id) {
             this.player = player;
+            this.mode = player.gameMode.getGameModeForPlayer();
             this.level = level;
             this.pos = pos;
             this.hand = hand;
             this.when = when;
             this.id = id;
+        }
+
+        private boolean modeUnchanged() {
+            if (player.gameMode.getGameModeForPlayer() == mode) return true;
+            // A later switch back must not make this packet's evidence publishable.
+            valid = false;
+            return false;
         }
     }
 
