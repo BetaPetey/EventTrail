@@ -6,6 +6,8 @@ import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -18,26 +20,34 @@ import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.NonNullList;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.apache.logging.log4j.LogManager;
 
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
-/** Records a single survival deposit made through the Ecologics Pot's player interaction. */
+/** Records a single proved deposit through the Ecologics Pot's player interaction. */
 public final class EcologicsPotActions {
     private static final String POT_BLOCK = "samebutdifferent.ecologics.block.PotBlock";
+    private static final String POT_ENTITY = "samebutdifferent.ecologics.block.entity.PotBlockEntity";
+    private static final int POT_SLOTS = 9;
     /** The classes whose block positions this adapter records itself; GF-DIRECTSTORE, when it lands, refuses these positions. */
     public static final Set<String> OWNED_CLASS_NAMES = Set.of(
-            POT_BLOCK, "samebutdifferent.ecologics.block.entity.PotBlockEntity");
+            POT_BLOCK, POT_ENTITY);
 
     private static final ThreadLocal<Packet> PACKET = new ThreadLocal<>();
     private static final ThreadLocal<Interaction> INTERACTION = new ThreadLocal<>();
@@ -59,7 +69,12 @@ public final class EcologicsPotActions {
             if (!level.hasChunkAt(pos) || !player.canInteractWithBlock(pos, 1.0)
                     || !POT_BLOCK.equals(level.getBlockState(pos).getBlock().getClass().getName())
                     || !EventTrailManager.getInstance().admitCapture()) return null;
-            Packet packet = new Packet(player, level, pos.immutable(), hand);
+            GameType mode = player.gameMode.getGameModeForPlayer();
+            if (mode == null) return null;
+            BlockEntity pot = mode == GameType.CREATIVE ? level.getBlockEntity(pos) : null;
+            if (mode == GameType.CREATIVE && (pot == null || !POT_ENTITY.equals(pot.getClass().getName())
+                    || pot.isRemoved() || pot.getLevel() != level || !pos.equals(pot.getBlockPos()))) return null;
+            Packet packet = new Packet(player, level, pos.immutable(), hand, mode, pot);
             PACKET.set(packet);
             return packet;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -72,7 +87,8 @@ public final class EcologicsPotActions {
         if (packet == null) return;
         try {
             if (PACKET.get() != packet || !completed || !packet.valid || INTERACTION.get() != null
-                    || packet.deposit == null || !enabled(packet.player) || packet.player.serverLevel() != packet.level
+                    || packet.deposit == null || !packet.sameMode() || !enabled(packet.player)
+                    || packet.player.serverLevel() != packet.level || !packet.hasOriginalPot()
                     || !ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT)) return;
 
             Deposit deposit = packet.deposit;
@@ -91,7 +107,7 @@ public final class EcologicsPotActions {
                         deposit.item().getCount(), target, PROVIDER, EvidenceKind.AUTHORITATIVE_MOD_OPERATION,
                         InventorySlotRole.STORAGE);
                 var records = InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite());
-                if (packet.valid) batch.addAll(records);
+                if (packet.valid && packet.sameMode()) batch.addAll(records);
             });
             if (!recorded) {
                 actionNotRecorded("adapter:EcologicsPotActions.finishPacket",
@@ -118,7 +134,10 @@ public final class EcologicsPotActions {
             success = result == ItemInteractionResult.SUCCESS;
             if (success) {
                 try {
-                    interaction.moved = stack.getCount() == interaction.countBefore - 1;
+                    interaction.moved = interaction.packet.sameMode()
+                            && (interaction.creative == null
+                                ? stack.getCount() == interaction.countBefore - 1
+                                : creativePutProved(interaction));
                 } catch (RuntimeException | LinkageError | StackOverflowError failure) {
                     interaction.valid = false;
                     actionNotRecorded("adapter:EcologicsPotActions.potUse", failure);
@@ -147,7 +166,7 @@ public final class EcologicsPotActions {
                 packet.valid = false;
                 return null;
             }
-            if (!eligible(packet.player) || packet.player.serverLevel() != level
+            if (!packet.sameMode() || !eligible(packet.player) || packet.player.serverLevel() != level
                     || stack == null || stack.isEmpty() || stack != player.getItemInHand(hand)) return null;
             var frame = AuditBlockLocations.capture(level, pos).orElse(null);
             if (frame == null || !frame.isCurrent()) return null;
@@ -159,7 +178,11 @@ public final class EcologicsPotActions {
             long id = NEXT_INTERACTION.incrementAndGet();
             if (id <= 0L) return null;
 
-            Interaction interaction = new Interaction(packet, new Deposit(frame, heldCopy, id, label), countBefore);
+            CreativePut creative = packet.mode == GameType.CREATIVE ? capturePut(packet, stack) : null;
+            if (!packet.valid || (packet.mode == GameType.CREATIVE
+                    && (creative == null || !ItemStack.isSameItemSameComponents(heldCopy, creative.hand())))) return null;
+            Interaction interaction = new Interaction(packet, new Deposit(frame, heldCopy, id, label), countBefore,
+                    creative);
             INTERACTION.set(interaction);
             return interaction;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -168,14 +191,56 @@ public final class EcologicsPotActions {
         }
     }
 
+    private static CreativePut capturePut(Packet packet, ItemStack stack) {
+        if (CommandPresence.inCommand()) return null;
+        long commandCount = CommandEntryCount.count();
+        if (!packet.hasOriginalPot() || packet.player.getItemInHand(packet.hand) != stack || stack.isEmpty()) return null;
+        ItemStack handBefore = stack.copy();
+        NonNullList<?> items = potItems(packet.pot);
+        if (items == null || items.size() != POT_SLOTS) return null;
+        List<ItemStack> before = new ArrayList<>(POT_SLOTS);
+        int emptySlot = -1;
+        for (Object value : items) {
+            if (!(value instanceof ItemStack item)) return null;
+            if (emptySlot == -1 && item.isEmpty()) emptySlot = before.size();
+            before.add(item.copy());
+        }
+        return emptySlot < 0 ? null : new CreativePut(items, before, emptySlot, handBefore, commandCount);
+    }
+
+    private static boolean creativePutProved(Interaction interaction) {
+        Packet packet = interaction.packet;
+        CreativePut creative = interaction.creative;
+        if (!packet.hasOriginalPot()) return false;
+        NonNullList<?> after = potItems(packet.pot);
+        if (after != creative.items() || after.size() != creative.before().size()) return false;
+        for (int slot = 0; slot < after.size(); slot++) {
+            ItemStack expected = slot == creative.emptySlot() ? interaction.deposit.item() : creative.before().get(slot);
+            if (!(after.get(slot) instanceof ItemStack actual) || !ItemStack.matches(expected, actual)) return false;
+        }
+        return ItemStack.matches(creative.hand(), packet.player.getItemInHand(packet.hand))
+                && !CommandPresence.inCommand() && CommandEntryCount.count() == creative.commandCount();
+    }
+
+    private static NonNullList<?> potItems(BlockEntity pot) {
+        try {
+            var accessor = pot.getClass().getMethod("getItems");
+            if (accessor.getReturnType() != NonNullList.class || Modifier.isStatic(accessor.getModifiers())) return null;
+            return (NonNullList<?>) accessor.invoke(pot);
+        } catch (ReflectiveOperationException failure) {
+            return null;
+        }
+    }
+
     private static void finishInteraction(Interaction interaction, boolean success) {
         Packet packet = interaction.packet;
         try {
             if (INTERACTION.get() != interaction || !success || !interaction.valid || !interaction.moved
-                    || PACKET.get() != packet || !packet.valid || !enabled(packet.player)
+                    || PACKET.get() != packet || !packet.valid || !packet.sameMode() || !enabled(packet.player)
                     || packet.player.serverLevel() != packet.level
                     || !ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT)
-                    || interaction.deposit.frame().currentLocation().isEmpty()) return;
+                    || interaction.deposit.frame().currentLocation().isEmpty()
+                    || !interaction.valid || !packet.valid) return;
             // Publish at packet return so a second Pot move or a failed packet discards the deposit.
             packet.deposit = interaction.deposit;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -201,7 +266,7 @@ public final class EcologicsPotActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -225,31 +290,55 @@ public final class EcologicsPotActions {
         private final ServerLevel level;
         private final BlockPos pos;
         private final InteractionHand hand;
+        private final GameType mode;
+        private final BlockEntity pot;
         private final long when = System.currentTimeMillis();
         private boolean valid = true;
         private Deposit deposit;
 
-        private Packet(ServerPlayer player, ServerLevel level, BlockPos pos, InteractionHand hand) {
+        private Packet(ServerPlayer player, ServerLevel level, BlockPos pos, InteractionHand hand,
+                       GameType mode, BlockEntity pot) {
             this.player = player;
             this.level = level;
             this.pos = pos;
             this.hand = hand;
+            this.mode = mode;
+            this.pot = pot;
+        }
+
+        private boolean sameMode() {
+            boolean matches = false;
+            try {
+                matches = player.gameMode.getGameModeForPlayer() == mode;
+                return matches;
+            } finally {
+                if (!matches) valid = false;
+            }
+        }
+
+        private boolean hasOriginalPot() {
+            return mode != GameType.CREATIVE || level.getBlockEntity(pos) == pot && !pot.isRemoved();
         }
     }
 
     private record Deposit(AuditBlockLocations.Frame frame, ItemStack item, long id, String label) {}
 
+    private record CreativePut(NonNullList<?> items, List<ItemStack> before, int emptySlot, ItemStack hand,
+                               long commandCount) {}
+
     private static final class Interaction {
         private final Packet packet;
         private final Deposit deposit;
         private final int countBefore;
+        private final CreativePut creative;
         private boolean valid = true;
         private boolean moved;
 
-        private Interaction(Packet packet, Deposit deposit, int countBefore) {
+        private Interaction(Packet packet, Deposit deposit, int countBefore, CreativePut creative) {
             this.packet = packet;
             this.deposit = deposit;
             this.countBefore = countBefore;
+            this.creative = creative;
         }
     }
 }

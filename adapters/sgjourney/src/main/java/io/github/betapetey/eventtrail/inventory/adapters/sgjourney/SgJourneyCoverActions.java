@@ -8,6 +8,8 @@ import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -28,6 +30,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -44,6 +47,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -115,7 +119,8 @@ public final class SgJourneyCoverActions {
             if (!isStargate(state.getBlock())) return null;
             Action action = capture(actor, actor.serverLevel(), pos, state, TransactionDirection.DEPOSIT);
             if (action == null) return null;
-            var placement = new Placement(action, item, stack.getCount(), stack.copyWithCount(1));
+            ItemStack handBefore = action.creative() ? stack.copy() : null;
+            var placement = new Placement(action, item, stack.getCount(), stack.copyWithCount(1), hand, handBefore);
             OPEN.set(action);
             return placement;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -138,7 +143,8 @@ public final class SgJourneyCoverActions {
             for (ItemEntity entity : action.level.getEntitiesOfClass(ItemEntity.class, new AABB(action.pos))) {
                 beforeDrops.add(entity.getUUID());
             }
-            var mining = new Mining(action, beforeDrops);
+            ItemStack handBefore = action.creative() ? actor.getMainHandItem().copy() : null;
+            var mining = new Mining(action, beforeDrops, handBefore);
             OPEN.set(action);
             return mining;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -150,6 +156,13 @@ public final class SgJourneyCoverActions {
     private static Action capture(ServerPlayer player, ServerLevel level, BlockPos pos, BlockState state,
                                   TransactionDirection direction) {
         if (pos == null) return null;
+        GameType mode = player.gameMode.getGameModeForPlayer();
+        if (mode == null) return null;
+        long commandCount = 0L;
+        if (mode == GameType.CREATIVE) {
+            if (CommandPresence.inCommand()) return null;
+            commandCount = CommandEntryCount.count();
+        }
         BlockPos point = pos.immutable();
         if (!level.hasChunkAt(point) || !player.canInteractWithBlock(point, 1.0)) return null;
         AuditBlockLocations.Frame frame = AuditBlockLocations.capture(level, point).orElse(null);
@@ -162,15 +175,21 @@ public final class SgJourneyCoverActions {
         if (id <= 0) return null;
         String label = level.getBlockState(point).getBlock().getName().getString();
         if (label.isBlank()) label = AdapterKey.SGJOURNEY.displayName();
-        return new Action(player, level, point, block, frame, before, System.currentTimeMillis(), id, label);
+        if (mode == GameType.CREATIVE && direction == TransactionDirection.DEPOSIT
+                && before.states().containsKey(before.part())) return null;
+        return new Action(player, level, point, block, frame, before, System.currentTimeMillis(), id, label, mode,
+                commandCount);
     }
 
     private static void finishPlacement(Placement placement, ItemStack stack) {
         Action action = placement.action();
         try {
-            if (!current(action, TransactionDirection.DEPOSIT) || stack.getCount() != placement.count() - 1) return;
+            if (!current(action, TransactionDirection.DEPOSIT)) return;
+            if (!action.creative() && stack.getCount() != placement.count() - 1) return;
             Cover after = coverAfter(action);
             if (after == null || after.state() == null || after.state().getBlock() != placement.item().getBlock()) return;
+            if (action.creative() && (!action.onlyObservedPartChanged(after, 1)
+                    || !ItemStack.matches(placement.handBefore(), action.player.getItemInHand(placement.hand())))) return;
             publish(action, TransactionDirection.DEPOSIT, List.of(placement.oneItem()));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             actionNotRecorded(PLACE_SITE, failure);
@@ -183,6 +202,10 @@ public final class SgJourneyCoverActions {
             if (!current(action, TransactionDirection.WITHDRAWAL)) return;
             Cover after = coverAfter(action);
             if (after == null || after.state() != null) return;
+            if (action.creative()) {
+                finishCreativeMining(mining, after);
+                return;
+            }
             List<ItemStack> drops = action.level.getEntitiesOfClass(ItemEntity.class, new AABB(action.pos)).stream()
                     .filter(entity -> !entity.isRemoved() && !mining.beforeDrops().contains(entity.getUUID()))
                     .sorted(Comparator.comparingInt(ItemEntity::getId))
@@ -201,6 +224,19 @@ public final class SgJourneyCoverActions {
         }
     }
 
+    private static void finishCreativeMining(Mining mining, Cover after) {
+        Action action = mining.action();
+        if (after.states().containsKey(after.part()) || !action.onlyObservedPartChanged(after, -1)
+                || !ItemStack.matches(mining.handBefore(), action.player.getMainHandItem())) return;
+        for (ItemEntity entity : action.level.getEntitiesOfClass(ItemEntity.class, new AABB(action.pos))) {
+            if (!entity.isRemoved() && !mining.beforeDrops().contains(entity.getUUID())) return;
+        }
+        Block coveredBlock = action.before.state().getBlock();
+        if (!(coveredBlock.asItem() instanceof BlockItem item) || item.getBlock() != coveredBlock) return;
+        ItemStack withdrawn = new ItemStack(item);
+        if (!withdrawn.isEmpty()) publish(action, TransactionDirection.WITHDRAWAL, List.of(withdrawn));
+    }
+
     private static Cover coverAfter(Action action) {
         BlockState state = action.level.getBlockState(action.pos);
         if (state.getBlock() != action.block) return null;
@@ -212,7 +248,8 @@ public final class SgJourneyCoverActions {
 
     private static boolean current(Action action, TransactionDirection direction) {
         return isOpen(action) && action.player.serverLevel() == action.level && action.level.hasChunkAt(action.pos)
-                && ContainerTransactionRecordingPolicy.enabled(direction) && enabled(action.player);
+                && ContainerTransactionRecordingPolicy.enabled(direction) && enabled(action.player)
+                && action.player.gameMode.getGameModeForPlayer() == action.mode && action.commandWindowClear();
     }
 
     private static void publish(Action action, TransactionDirection direction, List<ItemStack> stacks) {
@@ -220,13 +257,15 @@ public final class SgJourneyCoverActions {
         if (!isOpen(action) || action.player.serverLevel() != action.level
                 || !ContainerTransactionRecordingPolicy.enabled(direction)) return;
         var location = action.frame.currentLocation().orElse(null);
-        if (location == null || !isOpen(action)) return;
+        if (location == null || !isOpen(action) || action.player.gameMode.getGameModeForPlayer() != action.mode
+                || !action.commandWindowClear()) return;
         BlockPos position = location.position();
         String dimension = location.dimensionId().toString();
         ContainerTarget target = ContainerTarget.block(dimension, position, action.label, BackingContextKind.WORLD_BLOCK,
                 dimension + "|" + position.getX() + "," + position.getY() + "," + position.getZ() + "|sgjourney:cover");
         EventTrailManager manager = EventTrailManager.getInstance();
-        ActionRecordBatch.collect(manager::tryLogAll, batch -> {
+        ActionRecordBatch.collect(rows -> isOpen(action) && action.player.gameMode.getGameModeForPlayer() == action.mode
+                && action.commandWindowClear() && manager.tryLogAll(rows), batch -> {
             for (ItemStack stack : stacks) {
                 var evidence = new InventoryTransactionEvidence(action.when, action.player.getUUID(),
                         action.player.getGameProfile().getName(), false, action.id, 1L,
@@ -303,7 +342,7 @@ public final class SgJourneyCoverActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -346,10 +385,11 @@ public final class SgJourneyCoverActions {
     private record Cover(HashMap<?, ?> states, Object part, BlockState state) {
     }
 
-    private record Placement(Action action, BlockItem item, int count, ItemStack oneItem) {
+    private record Placement(Action action, BlockItem item, int count, ItemStack oneItem, InteractionHand hand,
+                             ItemStack handBefore) {
     }
 
-    private record Mining(Action action, Set<UUID> beforeDrops) {
+    private record Mining(Action action, Set<UUID> beforeDrops, ItemStack handBefore) {
     }
 
     private static final class Action {
@@ -362,10 +402,13 @@ public final class SgJourneyCoverActions {
         private final long when;
         private final long id;
         private final String label;
+        private final GameType mode;
+        private final long commandCount;
+        private final Map<?, ?> beforeStates;
         private boolean valid = true;
 
         private Action(ServerPlayer player, ServerLevel level, BlockPos pos, Block block, AuditBlockLocations.Frame frame,
-                       Cover before, long when, long id, String label) {
+                       Cover before, long when, long id, String label, GameType mode, long commandCount) {
             this.player = player;
             this.level = level;
             this.pos = pos;
@@ -375,6 +418,27 @@ public final class SgJourneyCoverActions {
             this.when = when;
             this.id = id;
             this.label = label;
+            this.mode = mode;
+            this.commandCount = commandCount;
+            this.beforeStates = creative() ? new HashMap<>(before.states()) : null;
+        }
+
+        private boolean creative() {
+            return mode == GameType.CREATIVE;
+        }
+
+        private boolean commandWindowClear() {
+            return !creative() || !CommandPresence.inCommand() && CommandEntryCount.count() == commandCount;
+        }
+
+        private boolean onlyObservedPartChanged(Cover after, int sizeChange) {
+            if (after.states().size() != beforeStates.size() + sizeChange) return false;
+            for (var entry : beforeStates.entrySet()) {
+                Object part = entry.getKey();
+                if (!before.part().equals(part)
+                        && (!after.states().containsKey(part) || after.states().get(part) != entry.getValue())) return false;
+            }
+            return true;
         }
     }
 }

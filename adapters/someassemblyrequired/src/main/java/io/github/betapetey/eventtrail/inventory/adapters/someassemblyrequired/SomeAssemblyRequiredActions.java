@@ -6,6 +6,8 @@ import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -19,21 +21,31 @@ import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.neoforge.registries.DeferredHolder;
 import org.apache.logging.log4j.LogManager;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -42,6 +54,9 @@ import java.util.function.Supplier;
 /** Records the item that crosses between a player and a placed sandwich during the player's use packet. */
 public final class SomeAssemblyRequiredActions {
     private static final String SANDWICH_ENTITY = "someassemblyrequired.block.SandwichBlockEntity";
+    private static final String SANDWICH_CONTENTS = "someassemblyrequired.item.sandwich.SandwichContents";
+    private static final String MOD_ITEMS = "someassemblyrequired.registry.ModItems";
+    private static final String INGREDIENTS = "someassemblyrequired.ingredient.Ingredients";
     private static final String PROVIDER = "someassemblyrequired-direct-5.2.8";
     private static final ThreadLocal<Packet> PACKET = new ThreadLocal<>();
     private static final ThreadLocal<Interaction> INTERACTION = new ThreadLocal<>();
@@ -100,7 +115,9 @@ public final class SomeAssemblyRequiredActions {
             if (!level.hasChunkAt(pos) || !player.canInteractWithBlock(pos, 1.0)
                     || (!isSandwich(level.getBlockEntity(pos)) && !isSandwich(level.getBlockEntity(pos.above())))
                     || !EventTrailManager.getInstance().admitCapture()) return null;
-            Packet packet = new Packet(player, level, pos.immutable(), hand);
+            GameType mode = player.gameMode.getGameModeForPlayer();
+            if (mode == null) return null;
+            Packet packet = new Packet(player, level, pos.immutable(), hand, mode);
             PACKET.set(packet);
             return packet;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -114,7 +131,8 @@ public final class SomeAssemblyRequiredActions {
         try {
             Move move = packet.pending;
             if (PACKET.get() != packet || !completed || !packet.valid || INTERACTION.get() != null
-                    || move == null || !enabled(packet.player) || packet.player.serverLevel() != packet.level
+                    || move == null || !packet.sameMode() || !enabled(packet.player)
+                    || packet.player.serverLevel() != packet.level
                     || !ContainerTransactionRecordingPolicy.enabled(move.direction())) return;
             var location = move.frame().currentLocation().orElse(null);
             if (location == null || !packet.valid) return;
@@ -131,7 +149,8 @@ public final class SomeAssemblyRequiredActions {
                         packet.player.getGameProfile().getName(), false, move.id(), 1L, move.direction(),
                         InventoryItemIdentity.of(move.stack()), move.stack().getCount(), target, PROVIDER,
                         EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
-                batch.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite()));
+                var records = InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite());
+                if (packet.valid && packet.sameMode()) batch.addAll(records);
             });
             if (!stored) actionNotRecorded("finishPacket", new IllegalStateException("Audit batch was not stored"));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -157,8 +176,10 @@ public final class SomeAssemblyRequiredActions {
             ItemInteractionResult result = call.get();
             returned = true;
             try {
-                if (interaction.valid && result == ItemInteractionResult.SUCCESS
-                        && stack.getCount() == interaction.countBefore - 1 && !interaction.entity.isRemoved()) {
+                if (interaction.valid && result == ItemInteractionResult.SUCCESS && interaction.packet.sameMode()
+                        && !interaction.entity.isRemoved()
+                        && (interaction.creative == null ? stack.getCount() == interaction.countBefore - 1
+                            : creativeMoveProved(interaction, true))) {
                     interaction.move = interaction.moveOf(interaction.heldCopy);
                     consumed = true;
                 }
@@ -183,12 +204,20 @@ public final class SomeAssemblyRequiredActions {
             returned = true;
             try {
                 // Removing the final piece also removes the block. That action belongs to the break audit.
-                if (interaction.valid && result != null && result.consumesAction() && interaction.spilled != null
+                if (interaction.valid && result != null && result.consumesAction() && interaction.packet.sameMode()
+                        && (interaction.creative != null || interaction.spilled != null)
                         && !interaction.entity.isRemoved()
                         && interaction.packet.level.getBlockState(interaction.entity.getBlockPos()).getBlock()
                                 == interaction.block) {
-                    interaction.move = interaction.moveOf(interaction.spilled);
-                    consumed = true;
+                    ItemStack withdrawn = interaction.spilled;
+                    if (interaction.creative != null) {
+                        withdrawn = !interaction.spillSeen && creativeMoveProved(interaction, false)
+                                ? interaction.creative.before().getLast() : null;
+                    }
+                    if (withdrawn != null) {
+                        interaction.move = interaction.moveOf(withdrawn);
+                        consumed = true;
+                    }
                 }
             } catch (RuntimeException | LinkageError | StackOverflowError failure) {
                 interaction.invalidate();
@@ -243,7 +272,7 @@ public final class SomeAssemblyRequiredActions {
         if (packet == null || !packet.valid) return null;
         try {
             if (!(self instanceof BlockEntity entity) || !isSandwich(entity) || entity.getLevel() != packet.level
-                    || player != packet.player || !eligible(packet.player)) return null;
+                    || player != packet.player || !packet.sameMode() || !eligible(packet.player)) return null;
             BlockPos pos = entity.getBlockPos();
             if ((!pos.equals(packet.pos) && !pos.equals(packet.pos.above()))
                     || packet.level.getBlockEntity(pos) != entity) return null;
@@ -262,8 +291,11 @@ public final class SomeAssemblyRequiredActions {
             long id = NEXT_INTERACTION.incrementAndGet();
             if (id <= 0) return null;
 
+            CreativeMove creative = packet.mode == GameType.CREATIVE ? captureCreativeMove(entity, packet, adding)
+                    : null;
+            if ((packet.mode == GameType.CREATIVE && creative == null) || !packet.valid) return null;
             Interaction interaction = new Interaction(packet, entity, state.getBlock(), frame, label, id, direction,
-                    countBefore, heldCopy);
+                    countBefore, heldCopy, creative);
             INTERACTION.set(interaction);
             return interaction;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -273,12 +305,96 @@ public final class SomeAssemblyRequiredActions {
         }
     }
 
+    private static CreativeMove captureCreativeMove(BlockEntity entity, Packet packet, boolean adding) {
+        if (CommandPresence.inCommand()) return null;
+        long commandCount = CommandEntryCount.count();
+        ItemStack hand = packet.player.getItemInHand(packet.hand).copy();
+        ClassLoader loader = entity.getClass().getClassLoader();
+        try {
+            Class<?> contentsType = Class.forName(SANDWICH_CONTENTS, false, loader);
+            Method getContents = entity.getClass().getMethod("getContents");
+            if (getContents.getReturnType() != contentsType || Modifier.isStatic(getContents.getModifiers())
+                    || !(getContents.invoke(entity) instanceof List<?> contents)) return null;
+            List<ItemStack> before = copyIngredients(contents, false);
+            if (before == null) return null;
+            List<ItemStack> tail = List.of();
+            if (adding) {
+                tail = creativeAddTail(loader, contentsType, hand);
+                if (tail == null || tail.isEmpty()) return null;
+            } else if (before.size() < 2 || before.getLast().getCount() != 1
+                    || !hasNoConversion(loader, packet.player, before.getLast())) {
+                return null;
+            }
+            return new CreativeMove(getContents, contents, before, tail, hand, commandCount);
+        } catch (ReflectiveOperationException failure) {
+            return null;
+        }
+    }
+
+    private static List<ItemStack> copyIngredients(List<?> contents, boolean normalizeCount) {
+        List<ItemStack> copy = new ArrayList<>(contents.size());
+        for (Object value : contents) {
+            if (!(value instanceof ItemStack stack) || stack.isEmpty()) return null;
+            copy.add(normalizeCount ? stack.copyWithCount(1) : stack.copy());
+        }
+        return copy;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<ItemStack> creativeAddTail(ClassLoader loader, Class<?> contentsType, ItemStack hand)
+            throws ReflectiveOperationException {
+        if (hand.isEmpty()) return null;
+        var field = Class.forName(MOD_ITEMS, false, loader).getField("SANDWICH");
+        if (field.getType() != DeferredHolder.class || !Modifier.isStatic(field.getModifiers())
+                || !(field.get(null) instanceof DeferredHolder<?, ?> holder)) return null;
+        if (!hand.is((Holder<Item>) holder)) return List.of(hand.copyWithCount(1));
+        Method get = contentsType.getMethod("get", ItemStack.class);
+        if (get.getReturnType() != contentsType || !Modifier.isStatic(get.getModifiers())
+                || !(get.invoke(null, hand) instanceof List<?> ingredients)) return null;
+        return copyIngredients(ingredients, true);
+    }
+
+    private static boolean hasNoConversion(ClassLoader loader, ServerPlayer player, ItemStack ingredient)
+            throws ReflectiveOperationException {
+        var getFood = Class.forName(INGREDIENTS, false, loader).getMethod("getFood", ItemStack.class,
+                LivingEntity.class);
+        return getFood.getReturnType() == FoodProperties.class && Modifier.isStatic(getFood.getModifiers())
+                && getFood.invoke(null, ingredient.copy(), player) instanceof FoodProperties food
+                && food.usingConvertsTo().isEmpty();
+    }
+
+    private static boolean creativeMoveProved(Interaction interaction, boolean adding) {
+        Packet packet = interaction.packet;
+        BlockPos pos = interaction.entity.getBlockPos();
+        if (packet.level.getBlockEntity(pos) != interaction.entity || interaction.entity.getLevel() != packet.level
+                || packet.level.getBlockState(pos).getBlock() != interaction.block) return false;
+        CreativeMove creative = interaction.creative;
+        try {
+            if (!(creative.getContents().invoke(interaction.entity) instanceof List<?> after)
+                    || after == creative.contents()) return false;
+            int prefixSize = creative.before().size() - (adding ? 0 : 1);
+            if (after.size() != prefixSize + creative.tail().size()) return false;
+            for (int index = 0; index < after.size(); index++) {
+                ItemStack expected = index < prefixSize ? creative.before().get(index)
+                        : creative.tail().get(index - prefixSize);
+                if (!(after.get(index) instanceof ItemStack actual) || !ItemStack.matches(expected, actual)) {
+                    return false;
+                }
+            }
+            return ItemStack.matches(creative.hand(), packet.player.getItemInHand(packet.hand))
+                    && !CommandPresence.inCommand() && CommandEntryCount.count() == creative.commandCount();
+        } catch (ReflectiveOperationException failure) {
+            return false;
+        }
+    }
+
     private static void finishInteraction(Interaction interaction, boolean consumed) {
         if (INTERACTION.get() != interaction) return;
         Packet packet = interaction.packet;
         try {
             if (!consumed || !interaction.valid || interaction.move == null || PACKET.get() != packet
-                    || !packet.valid || !enabled(packet.player) || packet.player.serverLevel() != packet.level
+                    || !packet.valid || !packet.sameMode() || !enabled(packet.player)
+                    || packet.player.serverLevel() != packet.level
                     || !ContainerTransactionRecordingPolicy.enabled(interaction.direction)
                     || interaction.frame.currentLocation().isEmpty() || !interaction.valid || !packet.valid) return;
             if (packet.pending == null) {
@@ -302,7 +418,7 @@ public final class SomeAssemblyRequiredActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -335,15 +451,27 @@ public final class SomeAssemblyRequiredActions {
         private final ServerLevel level;
         private final BlockPos pos;
         private final InteractionHand hand;
+        private final GameType mode;
         private final long when = System.currentTimeMillis();
         private boolean valid = true;
         private Move pending;
 
-        private Packet(ServerPlayer player, ServerLevel level, BlockPos pos, InteractionHand hand) {
+        private Packet(ServerPlayer player, ServerLevel level, BlockPos pos, InteractionHand hand, GameType mode) {
             this.player = player;
             this.level = level;
             this.pos = pos;
             this.hand = hand;
+            this.mode = mode;
+        }
+
+        private boolean sameMode() {
+            boolean matches = false;
+            try {
+                matches = player.gameMode.getGameModeForPlayer() == mode;
+                return matches;
+            } finally {
+                if (!matches) valid = false;
+            }
         }
     }
 
@@ -357,13 +485,15 @@ public final class SomeAssemblyRequiredActions {
         private final TransactionDirection direction;
         private final int countBefore;
         private final ItemStack heldCopy;
+        private final CreativeMove creative;
         private boolean valid = true;
         private boolean spillSeen;
         private ItemStack spilled;
         private Move move;
 
         private Interaction(Packet packet, BlockEntity entity, Block block, AuditBlockLocations.Frame frame,
-                            String label, long id, TransactionDirection direction, int countBefore, ItemStack heldCopy) {
+                            String label, long id, TransactionDirection direction, int countBefore, ItemStack heldCopy,
+                            CreativeMove creative) {
             this.packet = packet;
             this.entity = entity;
             this.block = block;
@@ -373,6 +503,7 @@ public final class SomeAssemblyRequiredActions {
             this.direction = direction;
             this.countBefore = countBefore;
             this.heldCopy = heldCopy;
+            this.creative = creative;
         }
 
         private void invalidate() {
@@ -384,6 +515,9 @@ public final class SomeAssemblyRequiredActions {
             return new Move(id, direction, stack, frame, label);
         }
     }
+
+    private record CreativeMove(Method getContents, List<?> contents, List<ItemStack> before, List<ItemStack> tail,
+                                ItemStack hand, long commandCount) {}
 
     private record Move(long id, TransactionDirection direction, ItemStack stack, AuditBlockLocations.Frame frame,
                         String label) {}

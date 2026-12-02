@@ -20,15 +20,17 @@ import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.apache.logging.log4j.LogManager;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
-/** Records the wreath consumed by a player's successful Snowy Spirit door interaction. */
+/** Records a wreath placed by a player's successful Snowy Spirit door interaction. */
 public final class SnowySpiritWreathActions {
     private static final ThreadLocal<Interaction> INTERACTION = new ThreadLocal<>();
     private static final AtomicLong NEXT_INTERACTION = new AtomicLong();
@@ -48,6 +50,16 @@ public final class SnowySpiritWreathActions {
                     || !(level instanceof ServerLevel serverLevel) || actor.serverLevel() != serverLevel
                     || stack == null || stack.isEmpty() || pos == null) return null;
 
+            GameType mode = actor.gameMode.getGameModeForPlayer();
+            if (mode == null) return null;
+            InteractionHand hand = null;
+            if (mode == GameType.CREATIVE) {
+                boolean main = stack == actor.getItemInHand(InteractionHand.MAIN_HAND);
+                boolean off = stack == actor.getItemInHand(InteractionHand.OFF_HAND);
+                if (main == off) return null;
+                hand = main ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND;
+            }
+
             BlockPos door = pos.immutable();
             var frame = AuditBlockLocations.capture(serverLevel, door);
             if (frame.isEmpty() || !frame.get().isCurrent()
@@ -56,7 +68,8 @@ public final class SnowySpiritWreathActions {
             long id = NEXT_INTERACTION.incrementAndGet();
             if (id <= 0) return null;
             Interaction interaction = new Interaction(actor, serverLevel, door, stack.copyWithCount(1),
-                    stack.getCount(), stack, frame.get(), System.currentTimeMillis(), id);
+                    stack.getCount(), stack, frame.get(), System.currentTimeMillis(), id, mode, hand,
+                    hand == null ? null : stack.copy());
             INTERACTION.set(interaction);
             return interaction;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -87,12 +100,14 @@ public final class SnowySpiritWreathActions {
         if (interaction == null) return;
         try {
             if (INTERACTION.get() != interaction || !consumed || !interaction.placed || !interaction.valid
-                    || interaction.stack.getCount() != interaction.countBefore - 1
+                    || interaction.player.gameMode.getGameModeForPlayer() != interaction.mode
+                    || !interaction.handProvesPlacement()
                     || !enabled(interaction.player) || interaction.player.serverLevel() != interaction.level
                     || !ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT)) return;
 
             var currentLocation = interaction.frame.currentLocation();
-            if (currentLocation.isEmpty()) return;
+            if (currentLocation.isEmpty() || !interaction.valid
+                    || interaction.player.gameMode.getGameModeForPlayer() != interaction.mode) return;
             var location = currentLocation.get();
             BlockPos position = location.position();
             String dimension = location.dimensionId().toString();
@@ -132,7 +147,7 @@ public final class SnowySpiritWreathActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -162,11 +177,15 @@ public final class SnowySpiritWreathActions {
         private final AuditBlockLocations.Frame frame;
         private final long when;
         private final long id;
+        private final GameType mode;
+        private final InteractionHand hand;
+        private final ItemStack handBefore;
         private boolean placed;
         private boolean valid = true;
 
         private Interaction(ServerPlayer player, ServerLevel level, BlockPos pos, ItemStack held, int countBefore,
-                            ItemStack stack, AuditBlockLocations.Frame frame, long when, long id) {
+                            ItemStack stack, AuditBlockLocations.Frame frame, long when, long id, GameType mode,
+                            InteractionHand hand, ItemStack handBefore) {
             this.player = player;
             this.level = level;
             this.pos = pos;
@@ -176,6 +195,14 @@ public final class SnowySpiritWreathActions {
             this.frame = frame;
             this.when = when;
             this.id = id;
+            this.mode = mode;
+            this.hand = hand;
+            this.handBefore = handBefore;
+        }
+
+        private boolean handProvesPlacement() {
+            if (mode != GameType.CREATIVE) return stack.getCount() == countBefore - 1;
+            return ItemStack.matches(handBefore, player.getItemInHand(hand));
         }
     }
 }
