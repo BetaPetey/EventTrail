@@ -311,7 +311,18 @@ public final class OptionalMenuAdapterLoader {
                     Set.of("com.telepathicgrunt.the_bumblezone.menus.CrystallineFlowerMenu"),
                     false,
                     "the_bumblezone-",
-                    "io.github.betapetey.eventtrail.inventory.adapters.bumblezone.BumblezoneMenuAdapter"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.bumblezone.BumblezoneMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.IRREGULAR_IMPLEMENTS,
+                    "irregular_implements",
+                    "Irregular Implements",
+                    "1.12.2",
+                    Map.of(),
+                    "Irregular Implements 1.12.2 Ender Mailbox: the opener's own letter store through any mailbox, proven at every action",
+                    Set.of("dev.aaronhowser.mods.irregular_implements.menu.ender_mailbox.EnderMailboxMenu"),
+                    false,
+                    "irregular_implements-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.irregularimplements.IrregularImplementsMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();

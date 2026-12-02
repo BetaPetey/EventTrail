@@ -79,6 +79,7 @@ io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTabAccess
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTerminalsBinding	integrated	integratedterminals	support
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTerminalsMenuAdapter	integrated	integratedterminals	adapter
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedTerminalsOperations	integrated	integratedterminals	support
+io.github.betapetey.eventtrail.inventory.adapters.irregularimplements.IrregularImplementsMenuAdapter	irregularimplements	irregular_implements	adapter
 io.github.betapetey.eventtrail.inventory.adapters.legendarymonuments.LegendaryMonumentsMenuAdapter	legendarymonuments	legendarymonuments	adapter
 io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrMenuAdapter	lootr	lootr	adapter
 io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrPersonalMode	lootr	lootr	support

@@ -158,7 +158,9 @@ public enum AdapterKey {
     /** Create: Aeroworks console module deposit and wrench withdrawal bridge key (two hook classes, no menu). */
     AEROWORKS(Kind.BRIDGE, "aeroworks", "Create: Aeroworks"),
     /** Reliquified Twilight Forest: the bundle-like relics' right-click insert and pop, which Relics' click event cancels before vanilla's item-click step (the click proof). A bridge key on the mod's id; no menu specification belongs to it. */
-    RELIQUIFIED_TWILIGHT_FOREST(Kind.BRIDGE, "reliquified_twilight_forest", "Reliquified Twilight Forest");
+    RELIQUIFIED_TWILIGHT_FOREST(Kind.BRIDGE, "reliquified_twilight_forest", "Reliquified Twilight Forest"),
+    /** Menu key added with the Irregular Implements Ender Mailbox adapter. */
+    IRREGULAR_IMPLEMENTS(Kind.MENU, "irregular_implements", "Irregular Implements");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {
