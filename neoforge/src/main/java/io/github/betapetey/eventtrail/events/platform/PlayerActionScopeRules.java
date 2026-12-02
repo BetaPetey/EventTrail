@@ -168,6 +168,19 @@ final class PlayerActionScopeRules {
         return Outcome.SWAP;
     }
 
+    /**
+     * FC-2, the Owner's answer (b): the pulled-cart branch of the harvest rule, asked by a pulled frame only, and only
+     * for a position {@link #classify} refused as a harvest. A pulled cart (farm_and_charm's plow) resets a ripe crop
+     * to a lower age of the same Block and drops the produce in the cell directly above it; that is a harvest by the
+     * pulling player. Picked berries with no lower age, and produce only in the crop's own cell, stay refused.
+     * {@link #classify} itself, and so harvest rule A for every other scope, is unchanged.
+     *
+     * @param produceAbove whether produce was dropped in the cell directly above the position during the call
+     */
+    static boolean pulledHarvest(BlockState before, BlockState after, boolean produceAbove) {
+        return produceAbove && lowerAge(before, after);
+    }
+
     /** Review-02 MAJOR-1: {@code after} is exactly the fluid {@code before} held, as its own block. */
     static boolean fluidLeftBehind(BlockState before, BlockState after) {
         return !before.getFluidState().isEmpty() && after == before.getFluidState().createLegacyBlock();

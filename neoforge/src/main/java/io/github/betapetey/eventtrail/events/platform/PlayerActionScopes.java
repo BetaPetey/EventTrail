@@ -37,6 +37,7 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -185,6 +186,11 @@ public final class PlayerActionScopes {
         DirectStoreActions.Watch directStore;
         /** GF-VANILLA-ENTITY: the entity-store watch of the clicked entity, or null. */
         EntityStoreActions.Watch entityStore;
+        /**
+         * FC-1 (FU-220): the cart a pulled scope ({@link #openPulled}) was opened for, set once right after the open;
+         * null for every other scope. A sow permit names it ({@link #pulledActor}).
+         */
+        Entity pulledVehicle;
         boolean closed;
 
         Open(PlayerActionScopeFrame frame, ServerPlayer player, String detail, List<ItemStack> inventoryBefore) {
@@ -727,6 +733,124 @@ public final class PlayerActionScopes {
         return PAYLOAD_SENDERS_REFUSED.sum();
     }
 
+    // ----- farmcharm-design-01: the pulled-cart scope (openPulled) -------------------------------------------------
+
+    /**
+     * farmcharm-design-01 (section 2, GF-SCOPE): the work of a non-living vehicle (a cart) that a real player pulls on
+     * foot, run by the mod in a level-tick event outside the player's packets. It is a STEERED scope whose controller
+     * the adapter names (the puller, not a passenger), with the detail {@code "pulled <entity type id>"}, and its frame
+     * is a pulled frame (FC-2: only such a frame takes the pulled-cart harvest branch). Guards 1 to 6 are
+     * {@link #pulls}; guard 7 is {@link #open}'s, unchanged (server thread, nesting, FakePlayer, gadget, admitted and
+     * listed).
+     *
+     * <p>Guard 6 reads {@code x - xOld}: in 1.21.1 an accepted move packet ends in {@code absMoveTo}, which sets
+     * {@code xo} to the new position, so {@code x - xo} is zero after every accepted move. {@code xOld} is set only by
+     * {@code setOldPosAndRot}: the level's {@code tickNonPassenger}, {@code Entity#moveTo} and loading. So at the
+     * level-tick PRE event it holds the player's position at the last level tick. The level's own tick of the player
+     * sets it again, so at POST it equals the player's position unless something moved the player later in that same
+     * level tick (another entity's push, a piston): a POST call normally refuses as STILL, and when it does open,
+     * guards 6a and 6b apply to it as at PRE. A same-level teleport ({@code ServerGamePacketListenerImpl#teleport}, so
+     * {@code /tp}) goes through {@code absMoveTo} and does NOT reset {@code xOld}; guard 6b refuses such a jump.</p>
+     *
+     * <p>Guard 6 measures movement, not input. Guard 6a refuses a player hurt in the last 10 ticks (knockback moves
+     * the player) and guard 6b a move too large to be walking. Any other push of the player (water, a piston, a wind
+     * charge with no damage) is not refused.</p>
+     */
+    public static Scope openPulled(Entity vehicle, Entity puller) {
+        try {
+            ServerPlayer player = puller instanceof ServerPlayer serverPlayer ? serverPlayer : null;
+            boolean known = player != null && vehicle != null;
+            Pull pull = pulls(vehicle == null ? null : vehicle.getClass(), puller == null ? null : puller.getClass(),
+                    known && player.isPassenger(), known && player.isSpectator(),
+                    known && player.level() == vehicle.level(), known && !player.isRemoved() && player.isAlive(),
+                    known && player.hurtTime > 0,
+                    known ? player.getX() - player.xOld : 0.0D, known ? player.getZ() - player.zOld : 0.0D);
+            if (pull != Pull.PULLS) return NOOP;
+            Scope scope = open(PlayerActionScopeRules.Kind.STEERED, player, null, null,
+                    pulledDetail(vehicle.getType()), true);
+            // FC-1: only the pulled scope's own new Open records its cart, once, for the very player the pull named (a
+            // join or a foreign handle records nothing).
+            if (scope instanceof Open opened && opened.frame.pulled && opened.player == player
+                    && opened.pulledVehicle == null) opened.pulledVehicle = vehicle;
+            return scope;
+        } catch (Throwable failure) {
+            try {
+                report("open", failure);
+            } catch (Throwable ignored) {
+                // Even an Error in EventTrail's own report never reaches the mod's pull.
+            }
+            return NOOP;
+        }
+    }
+
+    /** The detail of a pulled scope's rows: {@code "pulled <entity type id>"}. */
+    static String pulledDetail(EntityType<?> type) {
+        return "pulled " + BuiltInRegistries.ENTITY_TYPE.getKey(type);
+    }
+
+    /** How {@link #pulls} answers, in its guard order (the first guard that fails names the refusal). */
+    enum Pull {
+        PULLS,
+        /** Guard 1: no vehicle. */
+        NO_VEHICLE,
+        /** Guard 1: a living vehicle (a mount, pet, summon or dragon) never opens a scope (P2-K2, P2-K4). */
+        LIVING_VEHICLE,
+        /** Guard 2: the puller is no ServerPlayer (a horse, a mob, another cart, or none). */
+        NOT_A_PLAYER,
+        /** Guard 3: the player rides something, so is not pulling on foot. */
+        PASSENGER,
+        /** Guard 4: a spectator. */
+        SPECTATOR,
+        /** Guard 5: the player is in another level than the vehicle. */
+        OTHER_LEVEL,
+        /** Guard 5: the player is removed or dead. */
+        GONE,
+        /** Guard 6a: the player was hurt in the last 10 ticks ({@code hurtTime > 0}): knockback moves the player. */
+        HURT,
+        /**
+         * Guard 6b: a move of more than {@link #PULL_MOVED_MAX} on x or z since the last level tick is no walk (a
+         * same-level teleport, which leaves {@code xOld}).
+         */
+        TOO_FAR,
+        /**
+         * Guard 6: the player did not move horizontally since the last level tick (cart drift or a push of the cart by
+         * someone else). It measures the player's movement, not input: a push of the player itself is refused only as
+         * far as guards 6a and 6b reach.
+         */
+        STILL
+    }
+
+    /** Guard 6's bound, in blocks, on either horizontal axis (the bound the cart mod uses for the cart's own move). */
+    static final double PULL_MOVED = 1.0E-4;
+    /**
+     * Guard 6b's bound, in blocks, on either horizontal axis. On foot a player sprints about 0.28 blocks a tick
+     * (movement speed 0.1, sprinting +30%) and a sprint jump with Speed II peaks near 0.6, so walking and sprinting
+     * stay under it; several client ticks folded into one server tick on a lagging server may not.
+     */
+    static final double PULL_MOVED_MAX = 1.0D;
+
+    /**
+     * Guards 1 to 6 of a pulled scope on plain values, in order: a vehicle that is not a {@link LivingEntity}; a
+     * {@link ServerPlayer} puller (a FakePlayer is one here and is refused by {@link #open}'s guards); not a
+     * passenger; not a spectator; the vehicle's level; not removed and alive; not hurt in the last 10 ticks; moved no
+     * more than {@link #PULL_MOVED_MAX} on x and z; moved more than {@link #PULL_MOVED} on x or z since the last level
+     * tick (a NaN is no move).
+     */
+    static Pull pulls(Class<?> vehicleClass, Class<?> pullerClass, boolean passenger, boolean spectator,
+                      boolean sameLevel, boolean present, boolean hurt, double movedX, double movedZ) {
+        if (vehicleClass == null) return Pull.NO_VEHICLE;
+        if (LivingEntity.class.isAssignableFrom(vehicleClass)) return Pull.LIVING_VEHICLE;
+        if (pullerClass == null || !ServerPlayer.class.isAssignableFrom(pullerClass)) return Pull.NOT_A_PLAYER;
+        if (passenger) return Pull.PASSENGER;
+        if (spectator) return Pull.SPECTATOR;
+        if (!sameLevel) return Pull.OTHER_LEVEL;
+        if (!present) return Pull.GONE;
+        if (hurt) return Pull.HURT;
+        if (Math.abs(movedX) > PULL_MOVED_MAX || Math.abs(movedZ) > PULL_MOVED_MAX) return Pull.TOO_FAR;
+        if (!(Math.abs(movedX) > PULL_MOVED || Math.abs(movedZ) > PULL_MOVED)) return Pull.STILL;
+        return Pull.PULLS;
+    }
+
     /** How {@link #open} answers, in its guard order. */
     enum Admission {
         OPEN,
@@ -752,6 +876,12 @@ public final class PlayerActionScopes {
 
     private static Scope open(PlayerActionScopeRules.Kind kind, ServerPlayer player, BlockPos clicked,
                               InteractionHand hand, String fallbackDetail) {
+        return open(kind, player, clicked, hand, fallbackDetail, false);
+    }
+
+    /** {@code pulled}: {@link #openPulled}'s frame only (FC-2); every other opener goes through the form above. */
+    private static Scope open(PlayerActionScopeRules.Kind kind, ServerPlayer player, BlockPos clicked,
+                              InteractionHand hand, String fallbackDetail, boolean pulled) {
         if (player == null) return NOOP;
         MinecraftServer server = player.server;
         if (server == null) return NOOP;
@@ -770,8 +900,8 @@ public final class PlayerActionScopes {
         ServerLevel level = player.serverLevel();
         String detail = detail(player, level, clicked, hand, fallbackDetail);
         List<ItemStack> inventoryBefore = kind.isUse() ? inventory(player) : null;
-        Open open = new Open(new PlayerActionScopeFrame(kind, level, clicked, Thread.currentThread()), player, detail,
-                inventoryBefore);
+        Open open = new Open(new PlayerActionScopeFrame(kind, level, clicked, Thread.currentThread(), pulled), player,
+                detail, inventoryBefore);
         ACTIVE.set(open);
         OPEN.incrementAndGet();
         return open;
@@ -1377,6 +1507,34 @@ public final class PlayerActionScopes {
             report("launch", failure);
             return null;
         }
+    }
+
+    /**
+     * FC-1 (Owner FC-1 (a), FU-220): the player of this thread's open pulled scope ({@link #openPulled}) when that
+     * scope was opened for exactly {@code vehicle}, is its own frame (never a Foreign handle, no ticket work) and is not
+     * suspended. Null otherwise: no scope, any other scope (an openSteered one included), another cart. Read only;
+     * never throws.
+     */
+    static ServerPlayer pulledActor(Entity vehicle) {
+        try {
+            Open open = active();
+            if (open == null || vehicle == null || !pulledFor(open.frame.kind, open.frame.pulled, open.pulledVehicle,
+                    vehicle)) return null;
+            if (open.frame.suspended() || open.frame.foreign()) return null;
+            return open.player;
+        } catch (Throwable failure) {
+            try {
+                report("permit", failure);
+            } catch (Throwable ignored) {
+                // Even an Error in EventTrail's own report never reaches the mod's sow.
+            }
+            return null;
+        }
+    }
+
+    /** FC-1: a STEERED frame that is a pulled frame, opened for this very vehicle (identity). */
+    static boolean pulledFor(PlayerActionScopeRules.Kind kind, boolean pulled, Object openedFor, Object vehicle) {
+        return kind == PlayerActionScopeRules.Kind.STEERED && pulled && vehicle != null && openedFor == vehicle;
     }
 
     /**

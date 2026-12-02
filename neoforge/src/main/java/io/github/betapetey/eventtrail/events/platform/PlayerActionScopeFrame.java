@@ -109,6 +109,12 @@ final class PlayerActionScopeFrame {
     final Thread thread;
     /** D3: a fixed sequence's spots (a TICKET frame only), or null. */
     final Set<BlockPos> spots;
+    /**
+     * FC-2 (Owner (b)): a STEERED frame opened by {@code PlayerActionScopes#openPulled} for a cart pulled on foot. Only
+     * such a frame takes the pulled-cart harvest branch of {@link #plan}; every other frame (an {@code openSteered}
+     * frame included) is false and plans exactly as before.
+     */
+    final boolean pulled;
     private final Map<Key, Touch> touches = new LinkedHashMap<>();
     private final Set<Key> owned = new HashSet<>();
     private final Set<Key> dropCells = new HashSet<>();
@@ -136,7 +142,7 @@ final class PlayerActionScopeFrame {
     private boolean ticketWorkSeen;
 
     PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked, Thread thread) {
-        this(kind, clickedLevel, clicked, thread, null);
+        this(kind, clickedLevel, clicked, thread, null, false);
     }
 
     /**
@@ -145,7 +151,20 @@ final class PlayerActionScopeFrame {
      */
     PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked, Thread thread,
                            Set<BlockPos> spots) {
+        this(kind, clickedLevel, clicked, thread, spots, false);
+    }
+
+    /** {@code pulled} counts only for a STEERED frame (any other kind is never a pulled frame). */
+    PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked, Thread thread,
+                           boolean pulled) {
+        this(kind, clickedLevel, clicked, thread, null, pulled);
+    }
+
+    /** The one full constructor behind the D3 {@code spots} and the FC-2 {@code pulled} constructors. */
+    private PlayerActionScopeFrame(PlayerActionScopeRules.Kind kind, Object clickedLevel, BlockPos clicked,
+                                   Thread thread, Set<BlockPos> spots, boolean pulled) {
         this.kind = Objects.requireNonNull(kind, "kind");
+        this.pulled = pulled && kind == PlayerActionScopeRules.Kind.STEERED;
         this.clickedLevel = clickedLevel;
         this.clicked = clicked == null ? null : clicked.immutable();
         this.thread = thread;
@@ -439,6 +458,13 @@ final class PlayerActionScopeFrame {
             boolean produce = droppedAt(touch.key) || (handedOver && isClicked(touch.key));
             PlayerActionScopeRules.Outcome outcome =
                     PlayerActionScopeRules.classify(touch.before, after, kind, produce, touch.destroyTarget);
+            // FC-2 (Owner (b)): only a pulled frame may turn its refused crop reset into a harvest, when the produce
+            // was dropped in the cell directly above; every other frame never reaches this test.
+            if (pulled && outcome == PlayerActionScopeRules.Outcome.HARVEST_REFUSED
+                    && PlayerActionScopeRules.pulledHarvest(touch.before, after,
+                    droppedAt(new Key(touch.key.level(), touch.key.position().above())))) {
+                outcome = PlayerActionScopeRules.Outcome.HARVEST;
+            }
             if (outcome == PlayerActionScopeRules.Outcome.NONE) continue;
             if (outcome == PlayerActionScopeRules.Outcome.HARVEST_REFUSED) {
                 refused++;

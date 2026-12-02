@@ -254,6 +254,8 @@ final class ScopeTickets {
     static void onServerStopped(ServerStoppedEvent event) {
         try {
             REGISTRY.clearAll();
+            // FC-1: the pulled-cart sow permits end with the server too.
+            LaterTickPlacements.clearPermits();
         } catch (Throwable failure) {
             failed("server stop", failure);
         }

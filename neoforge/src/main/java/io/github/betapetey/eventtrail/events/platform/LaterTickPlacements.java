@@ -27,7 +27,9 @@ import org.apache.logging.log4j.Logger;
 
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -80,6 +82,14 @@ import java.util.function.Supplier;
  * scheduled block ticks (kept per position and block type, a pending one runs on whatever block of that type is there
  * when it fires). The replacement is unseen through any place the placement boundary did not publish: unrecorded, or
  * recorded by a player action, a ticket scope or {@link #place}.</p>
+ *
+ * <p>FC-1 (Owner FC-1 (a), FU-220): a cart a real player pulls on foot may queue one later block set inside their pulled
+ * scope ({@link PlayerActionScopes#openPulled}); the adapter takes a {@link PulledPermit} there
+ * ({@link #permitPulled}), tied to the queued object, and runs the mod's own set through {@link #setPermitted}, which
+ * writes one place row for that player only if the permit is unused, within {@link #PERMIT_TICKS} game ticks, the same
+ * cart is alive, the same player object is online and listed, the level, position and block state are the permit's,
+ * and the spot is air just before the set. No permit, or any doubt: no row. A permit is not a ticket: it opens no
+ * scope, writes place rows only, and never touches the harvest rule.</p>
  */
 public final class LaterTickPlacements {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
@@ -467,6 +477,406 @@ public final class LaterTickPlacements {
                            long now) {
         return ScopeBlockEvidenceNormalizer.committed(now, AuditAction.BLOCK_PLACE, stamp.actor, location, placed,
                 metadata);
+    }
+
+    // ----- FC-1: the pulled-cart sow permit (Owner FC-1 (a), FU-220) ---------------------------------------------------
+
+    /** FC-1: a permit ends this many game ticks after it was issued ("about 20 ticks"; the seeder sows 16 later). */
+    static final long PERMIT_TICKS = 20L;
+    /** FC-1: at most this many live permits; more are refused and counted. */
+    static final int MAX_PERMITS = 256;
+    /** The server's one permit registry. */
+    private static final PermitRegistry PERMITS = new PermitRegistry(MAX_PERMITS);
+    /** FC-1: at most one warning a minute when the registry is full. */
+    private static final RateLimitedDiagnosticGate PERMITS_FULL = new RateLimitedDiagnosticGate(60_000);
+
+    /**
+     * FC-1 (Owner FC-1 (a), 10:08 PM 11-28: "the short permit tied to that one queued seed, with your conditions
+     * (within about 20 ticks, same cart, same player still online, spot still empty, same crop)"). Proof, taken inside
+     * a real player's own pulled-cart scope ({@link PlayerActionScopes#openPulled}) when the cart queued one later
+     * block set (farm_and_charm's seeder queues a {@code PendingSow}), that this one set is that player's pull. It is
+     * tied to the queued object (identity, held weakly), never to the position; it allows one place row, of exactly
+     * its block state at exactly its position in exactly its level, and is used up at the first set that asks for it,
+     * whatever that set's answer. It holds immutable identity and weak references only (the player, the cart, the
+     * queued object, the level): it keeps nothing alive.
+     */
+    public static final class PulledPermit {
+        private final ActorProvenance actor;
+        private final Reference<ServerPlayer> player;
+        private final Reference<Entity> cart;
+        private final Reference<Object> queued;
+        private final Reference<Object> level;
+        private final BlockPos position;
+        private final BlockState state;
+        private final long gameTime;
+        private final UUID serverRunId;
+        private final long generation;
+
+        PulledPermit(ActorProvenance actor, Reference<ServerPlayer> player, Reference<Entity> cart,
+                     Reference<Object> queued, Reference<Object> level, BlockPos position, BlockState state,
+                     long gameTime, UUID serverRunId, long generation) {
+            this.actor = Objects.requireNonNull(actor, "actor");
+            if (actor.actorKind() != ActorProvenance.ActorKind.PLAYER
+                    || actor.causality() != ActorProvenance.Causality.IMMEDIATE_SECONDARY) {
+                throw new IllegalArgumentException("a permit credits a human as an immediate-secondary actor");
+            }
+            this.player = Objects.requireNonNull(player, "player");
+            this.cart = Objects.requireNonNull(cart, "cart");
+            this.queued = Objects.requireNonNull(queued, "queued");
+            this.level = Objects.requireNonNull(level, "level");
+            this.position = Objects.requireNonNull(position, "position").immutable();
+            this.state = Objects.requireNonNull(state, "state");
+            if (state.isAir()) throw new IllegalArgumentException("a permit never places air");
+            this.gameTime = gameTime;
+            this.serverRunId = Objects.requireNonNull(serverRunId, "serverRunId");
+            this.generation = generation;
+        }
+
+        ActorProvenance actor() {
+            return actor;
+        }
+
+        Reference<ServerPlayer> player() {
+            return player;
+        }
+
+        Reference<Entity> cart() {
+            return cart;
+        }
+
+        BlockPos position() {
+            return position;
+        }
+
+        BlockState state() {
+            return state;
+        }
+
+        long gameTime() {
+            return gameTime;
+        }
+
+        /** Whether this permit is tied to this very queued object (identity; a cleared reference ties to nothing). */
+        boolean tiedTo(Object candidate) {
+            Object tied = queued.get();
+            return tied != null && tied == candidate;
+        }
+
+        /** Whether the permit's level is this very level object. */
+        boolean inLevel(Object candidate) {
+            Object issued = level.get();
+            return issued != null && issued == candidate;
+        }
+
+        boolean sameRecording(UUID runId, long currentGeneration) {
+            return serverRunId.equals(runId) && generation == currentGeneration;
+        }
+    }
+
+    /**
+     * FC-1: the live permits, by the identity of their queued objects (an instance, so tests use their own). Single
+     * use: {@link #take} removes the permit it returns. Bounded: at most {@code capacity} permits; each issue first
+     * drops the permits that can never be used again (expired at its game time, or their queued object gone) and the
+     * older permit of the same queued object (replacement). Server thread only; synchronized all the same.
+     */
+    static final class PermitRegistry {
+        private final int capacity;
+        private final List<PulledPermit> permits = new ArrayList<>();
+        private long refused;
+
+        PermitRegistry(int capacity) {
+            this.capacity = capacity;
+        }
+
+        synchronized boolean issue(PulledPermit permit, Object queued, long now) {
+            if (permit == null || queued == null || !permit.tiedTo(queued)) {
+                refused++;
+                return false;
+            }
+            permits.removeIf(held -> held.queued.get() == null || held.tiedTo(queued)
+                    || !permitUnexpired(held.gameTime, now));
+            if (permits.size() >= capacity) {
+                refused++;
+                warnPermitsFull(capacity);
+                return false;
+            }
+            permits.add(permit);
+            return true;
+        }
+
+        /** Removes and returns the permit tied to {@code queued}, or null (never issued, replaced, or used). */
+        synchronized PulledPermit take(Object queued) {
+            if (queued == null) return null;
+            Iterator<PulledPermit> held = permits.iterator();
+            while (held.hasNext()) {
+                PulledPermit permit = held.next();
+                if (permit.tiedTo(queued)) {
+                    held.remove();
+                    return permit;
+                }
+            }
+            return null;
+        }
+
+        synchronized int size() {
+            return permits.size();
+        }
+
+        synchronized long refused() {
+            return refused;
+        }
+
+        synchronized void clearAll() {
+            permits.clear();
+        }
+    }
+
+    /** Why {@link #permitPulled} issued no permit, in guard order. */
+    enum PermitRefusal {
+        NONE, NOT_SERVER_THREAD, NO_PULLED_SCOPE, CART_GONE, OTHER_LEVEL, AIR, MASKED, NOT_ADMITTED
+    }
+
+    /** Why {@link #setPermitted} writes no row, in guard order. */
+    enum PermitUseRefusal {
+        NONE, NO_PERMIT, NOT_SERVER_THREAD, OTHER_RECORDING, EXPIRED, OTHER_LEVEL, OTHER_POSITION, OTHER_STATE,
+        CART_GONE, CART_OTHER_LEVEL, OFFLINE, PLAYER_OTHER_LEVEL, NOT_AIR, OWNED_BY_CALL, MASKED, NOT_ADMITTED,
+        NOT_READY
+    }
+
+    /** FC-1: whether a permit issued at game time {@code issuedAt} is still live at {@code now} (never before it). */
+    static boolean permitUnexpired(long issuedAt, long now) {
+        return now >= issuedAt && now - issuedAt <= PERMIT_TICKS;
+    }
+
+    /**
+     * FC-1: issues the permit for one later block set that {@code cart} queued as {@code queued}: {@code state} at
+     * {@code position} in {@code level}. Called by an adapter inside the cart's own pulled scope, where the mod queues
+     * the set. Issued only on the server thread, inside this thread's open pulled scope opened for exactly this cart
+     * (its own frame, not suspended; {@link PlayerActionScopes#pulledActor}), the cart alive and not removed, the cart
+     * and the scope's player in {@code level}, a non-air state, no command or explosion mask, the scope's player still
+     * admitted (listed, not a FakePlayer). Creative is credited, as the scope is. A newer permit for the same queued
+     * object replaces the older one. Never throws; false on any doubt.
+     */
+    public static boolean permitPulled(Object queued, Entity cart, Level level, BlockPos position, BlockState state) {
+        try {
+            if (queued == null || cart == null || !(level instanceof ServerLevel serverLevel)
+                    || serverLevel.getServer() == null || position == null || state == null) return refuse(false);
+            ServerPlayer player = PlayerActionScopes.pulledActor(cart);
+            PermitRefusal refusal = permitDecision(
+                    () -> serverLevel.getServer().isSameThread(),
+                    () -> player != null,
+                    () -> cart.isAlive() && !cart.isRemoved(),
+                    () -> cart.level() == serverLevel && player.level() == serverLevel,
+                    () -> !state.isAir(),
+                    () -> !CommandCreditGuard.active() && !ExplosionRemovalAudit.removingBlocksNow(serverLevel),
+                    () -> NeoForgePlayerProvenance.isAdmittedPlayer(player));
+            if (refusal != PermitRefusal.NONE) return refuse(false);
+            String detail = DETAIL_PREFIX + PlayerActionScopes.pulledDetail(cart.getType());
+            Optional<ActorProvenance> actor = NeoForgePlayerProvenance.capture(player,
+                    ActorProvenance.Causality.IMMEDIATE_SECONDARY, detail);
+            if (actor.isEmpty()) return refuse(false);
+            RecordingSnapshot recording = EventTrailManager.getInstance().recordingSnapshot();
+            PulledPermit permit = new PulledPermit(actor.get(), new WeakReference<>(player), new WeakReference<>(cart),
+                    new WeakReference<>(queued), new WeakReference<>(serverLevel), position, state,
+                    serverLevel.getGameTime(), recording.serverRunId(), recording.generation());
+            return PERMITS.issue(permit, queued, serverLevel.getGameTime()) || refuse(false);
+        } catch (Throwable failure) {
+            try {
+                report("permit", failure);
+            } catch (Throwable ignored) {
+                // Even an Error in EventTrail's own report never reaches the mod's sow.
+            }
+            return false;
+        }
+    }
+
+    /**
+     * The permit guards, in order, each asked only when the ones before it passed (the admission check counts its
+     * refusals, so it is asked last).
+     */
+    static PermitRefusal permitDecision(BooleanSupplier sameThread, BooleanSupplier pulledScope,
+                                        BooleanSupplier cartPresent, BooleanSupplier sameLevel,
+                                        BooleanSupplier notAir, BooleanSupplier notMasked, BooleanSupplier admitted) {
+        if (!sameThread.getAsBoolean()) return PermitRefusal.NOT_SERVER_THREAD;
+        if (!pulledScope.getAsBoolean()) return PermitRefusal.NO_PULLED_SCOPE;
+        if (!cartPresent.getAsBoolean()) return PermitRefusal.CART_GONE;
+        if (!sameLevel.getAsBoolean()) return PermitRefusal.OTHER_LEVEL;
+        if (!notAir.getAsBoolean()) return PermitRefusal.AIR;
+        if (!notMasked.getAsBoolean()) return PermitRefusal.MASKED;
+        if (!admitted.getAsBoolean()) return PermitRefusal.NOT_ADMITTED;
+        return PermitRefusal.NONE;
+    }
+
+    /**
+     * FC-1: runs the mod's own later block set {@code set} exactly once, unchanged, and returns its answer (its
+     * exception, if any, is the mod's and passes through). Before it, the permit tied to {@code queued} is taken (used
+     * up, whatever follows) and checked; after it, when every check passed, the set answered true and the world holds
+     * exactly the permit's state at the position, one place row is written for the permit's player as an
+     * immediate-secondary actor. No permit, or any doubt: no row. EventTrail's own failures, an Error included, never
+     * reach the game and never skip or break the mod's set. {@code setter} is the entity running the set (the adapter
+     * passes the cart itself, {@code this}); the row needs it to be the permit's very cart. {@code set} is the
+     * adapter's call of the mod's own set and is never null.
+     */
+    public static boolean setPermitted(Object queued, Entity setter, Level level, BlockPos position, BlockState state,
+                                       BooleanSupplier set) {
+        PulledPermit armed = null;
+        try {
+            armed = arm(queued, setter, level, position, state);
+        } catch (Throwable failure) {
+            try {
+                report("permit", failure);
+            } catch (Throwable ignored) {
+                // Even an Error in EventTrail's own report never skips the mod's set.
+            }
+        }
+        boolean result = set.getAsBoolean();
+        if (armed != null) {
+            try {
+                writePermitted(armed, (ServerLevel) level, position, result);
+            } catch (Throwable failure) {
+                try {
+                    report("permit", failure);
+                } catch (Throwable ignored) {
+                    // Even an Error in EventTrail's own report never changes the mod's answer.
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Takes the permit of {@code queued} (single use) and checks it before the set; the permit, or null. No permit at
+     * all (a sow nobody permitted: a FakePlayer's pull, a cart nobody pulls) is not a refusal and is not counted.
+     */
+    private static PulledPermit arm(Object queued, Entity setter, Level level, BlockPos position, BlockState state) {
+        PulledPermit permit = PERMITS.take(queued);
+        if (!(level instanceof ServerLevel serverLevel) || serverLevel.getServer() == null || position == null) {
+            return permit == null ? null : refuse(null);
+        }
+        PermitUseRefusal refusal = permitUseDecision(
+                () -> permit != null,
+                () -> serverLevel.getServer().isSameThread(),
+                () -> {
+                    RecordingSnapshot recording = EventTrailManager.getInstance().recordingSnapshot();
+                    return permit.sameRecording(recording.serverRunId(), recording.generation());
+                },
+                () -> permitUnexpired(permit.gameTime, serverLevel.getGameTime()),
+                () -> permit.inLevel(serverLevel),
+                () -> permit.position.equals(position),
+                () -> permit.state == state,
+                () -> present(permit.cart, setter, Entity::isRemoved, Entity::isAlive),
+                () -> {
+                    Entity cart = permit.cart.get();
+                    return cart != null && cart.level() == serverLevel;
+                },
+                () -> {
+                    PlayerList players = serverLevel.getServer().getPlayerList();
+                    return players != null && stillOnline(permit.player, ServerPlayer::isRemoved,
+                            () -> players.getPlayer(permit.actor.playerId()));
+                },
+                () -> {
+                    ServerPlayer player = permit.player.get();
+                    return player != null && player.level() == serverLevel;
+                },
+                () -> serverLevel.isLoaded(position) && serverLevel.getBlockState(position).isAir(),
+                () -> !NeoForgePlacementAuditBridge.capturing() && !PlayerActionScopes.scopeOpenOnThread(),
+                () -> !CommandCreditGuard.active() && !ExplosionRemovalAudit.removingBlocksNow(serverLevel),
+                () -> NeoForgePlayerProvenance.isAdmittedPlayer(permit.player.get()),
+                () -> EventTrailManager.getInstance().admitCapture());
+        if (refusal == PermitUseRefusal.NO_PERMIT) return null;
+        if (refusal != PermitUseRefusal.NONE) return refuse(null);
+        return permit;
+    }
+
+    /**
+     * The permit-use guards, in order, each asked only when the ones before it passed: a permit tied to the queued
+     * object (taken, so used up, before any other guard), the server thread, the permit's own server run and recording
+     * generation, unexpired ({@link #PERMIT_TICKS}), the very level, position and block state of the permit, the very
+     * cart object, the one running the set, still alive and not removed and still in that level, the very player
+     * object still online (the server's current player for its UUID) and in that level, the spot air just before the
+     * set (read only where loaded), no placement boundary or player-action scope owning the call, no command or
+     * explosion mask, the player still admitted (listed, not a FakePlayer; it counts its refusals, so it is asked
+     * late), EventTrail ready.
+     */
+    static PermitUseRefusal permitUseDecision(BooleanSupplier permit, BooleanSupplier sameThread,
+                                              BooleanSupplier sameRecording, BooleanSupplier unexpired,
+                                              BooleanSupplier sameLevel, BooleanSupplier samePosition,
+                                              BooleanSupplier sameState, BooleanSupplier cartPresent,
+                                              BooleanSupplier cartInLevel, BooleanSupplier online,
+                                              BooleanSupplier playerInLevel, BooleanSupplier air,
+                                              BooleanSupplier notOwned, BooleanSupplier notMasked,
+                                              BooleanSupplier admitted, BooleanSupplier ready) {
+        if (!permit.getAsBoolean()) return PermitUseRefusal.NO_PERMIT;
+        if (!sameThread.getAsBoolean()) return PermitUseRefusal.NOT_SERVER_THREAD;
+        if (!sameRecording.getAsBoolean()) return PermitUseRefusal.OTHER_RECORDING;
+        if (!unexpired.getAsBoolean()) return PermitUseRefusal.EXPIRED;
+        if (!sameLevel.getAsBoolean()) return PermitUseRefusal.OTHER_LEVEL;
+        if (!samePosition.getAsBoolean()) return PermitUseRefusal.OTHER_POSITION;
+        if (!sameState.getAsBoolean()) return PermitUseRefusal.OTHER_STATE;
+        if (!cartPresent.getAsBoolean()) return PermitUseRefusal.CART_GONE;
+        if (!cartInLevel.getAsBoolean()) return PermitUseRefusal.CART_OTHER_LEVEL;
+        if (!online.getAsBoolean()) return PermitUseRefusal.OFFLINE;
+        if (!playerInLevel.getAsBoolean()) return PermitUseRefusal.PLAYER_OTHER_LEVEL;
+        if (!air.getAsBoolean()) return PermitUseRefusal.NOT_AIR;
+        if (!notOwned.getAsBoolean()) return PermitUseRefusal.OWNED_BY_CALL;
+        if (!notMasked.getAsBoolean()) return PermitUseRefusal.MASKED;
+        if (!admitted.getAsBoolean()) return PermitUseRefusal.NOT_ADMITTED;
+        if (!ready.getAsBoolean()) return PermitUseRefusal.NOT_READY;
+        return PermitUseRefusal.NONE;
+    }
+
+    /**
+     * The CART_GONE guard: the very cart object is still referenced, is the entity running the set ({@code setter}),
+     * and is not removed and alive.
+     */
+    static <E> boolean present(Reference<E> held, Object setter, Predicate<E> removed, Predicate<E> alive) {
+        E entity = held == null ? null : held.get();
+        return entity != null && entity == setter && !removed.test(entity) && alive.test(entity);
+    }
+
+    /** After the set: a row only when the set answered true and the world now holds exactly the permit's state. */
+    static boolean permittedPlaced(boolean set, BlockState now, BlockState permitted) {
+        return set && permitted != null && !permitted.isAir() && now == permitted;
+    }
+
+    private static boolean writePermitted(PulledPermit permit, ServerLevel level, BlockPos position, boolean set) {
+        if (!permittedPlaced(set, level.getBlockState(position), permit.state)) return refuse(false);
+        Optional<AuditLocation> location = AuditBlockLocations.capture(level, position)
+                .flatMap(AuditBlockLocations.Frame::currentLocation);
+        if (location.isEmpty()) return refuse(false);
+        long now = System.currentTimeMillis();
+        BlockEntityEvidence metadata = BlockAuditPreimage.capture(now, level, position, permit.state,
+                EventTrailManager.getInstance().canAcceptAuditWrite()).blockEntityEvidence();
+        AuditRecord row = permitRow(permit, location.get(), metadata, now);
+        return EventTrailManager.getInstance().tryLogAll(List.of(row)) || refuse(false);
+    }
+
+    /** The permit's one place row: the existing scope writer's canonical block payload, the permit's actor. */
+    static AuditRecord permitRow(PulledPermit permit, AuditLocation location, BlockEntityEvidence metadata, long now) {
+        return ScopeBlockEvidenceNormalizer.committed(now, AuditAction.BLOCK_PLACE, permit.actor, location,
+                permit.state, metadata);
+    }
+
+    /** FC-1: permits refused at issue (no room, no queued object), since this process started. */
+    static long permitsRefused() {
+        return PERMITS.refused();
+    }
+
+    /** FC-1: every live permit ends with the server ({@link ScopeTickets}' server-stop cleanup calls this). */
+    static void clearPermits() {
+        PERMITS.clearAll();
+    }
+
+    /** FC-1: a full registry refused a permit; warns at most once a minute, with the count held back since. */
+    private static void warnPermitsFull(int capacity) {
+        try {
+            PERMITS_FULL.acquire().ifPresent(emission -> LOGGER.warn(
+                    "[EVENTTRAIL_LATER_TICK] Pulled-cart permits are full ({} live); a new permit was refused, so that"
+                            + " later sow is counted, not recorded; suppressed {} such refusal(s) since the last"
+                            + " warning", capacity, emission.suppressedSinceLastEmission()));
+        } catch (Throwable ignored) {
+            // A logging failure must not reach the game; the refusal is already counted.
+        }
     }
 
     /** Later places and stamps refused (no row, no stamp), since this process started. */
