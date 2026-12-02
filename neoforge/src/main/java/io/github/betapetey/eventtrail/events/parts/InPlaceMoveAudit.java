@@ -41,9 +41,11 @@ public final class InPlaceMoveAudit {
     public static final String NOT_A_PLAYER = "in-place-not-a-player";
     /** The target's block position could not be found. */
     public static final String TARGET_UNKNOWN = "in-place-target-unknown";
-    /** A creative paste with a change, or a crafting change whose mirror fails in creative. */
-    public static final String CREATIVE = "in-place-creative";
-    /** The observed player change is not what the machine change requires. */
+    /**
+     * The observed player change is not what the machine change requires. FU-301 (Owner D5, 2:17 PM 11-29): a
+     * creative player's move is decided exactly as a survival player's, so a creative move whose hand did not change
+     * (the mod consumed nothing) is this line too; there is no creative refusal and no creative line.
+     */
     public static final String MISMATCH = "in-place-mismatch";
     /** A family window started inside another window of the same frame. */
     public static final String NESTED = "in-place-nested";
@@ -177,14 +179,14 @@ public final class InPlaceMoveAudit {
 
     /**
      * The scope verdict of a hook whose machine side changed (design-03 5.1), in order: not a live player, the
-     * target position unknown, no frame (or the hand fails the paste hooks' memory-card test), creative (paste
-     * hooks only; pass false otherwise). Null when every rule holds.
+     * target position unknown, no frame (or the hand fails the paste hooks' memory-card test). Null when every rule
+     * holds. FU-301 (Owner D5): creative players are not refused; fake players, spectators and removed players are
+     * not live players, and an off-thread call never reaches this verdict.
      */
-    public static String refusal(boolean live, boolean positionKnown, boolean frame, boolean handOk, boolean creative) {
+    public static String refusal(boolean live, boolean positionKnown, boolean frame, boolean handOk) {
         if (!live) return NOT_A_PLAYER;
         if (!positionKnown) return TARGET_UNKNOWN;
         if (!frame || !handOk) return NO_FRAME;
-        if (creative) return CREATIVE;
         return null;
     }
 
@@ -218,13 +220,13 @@ public final class InPlaceMoveAudit {
      * The decision of a hook body once the mod's call returned (design-03 5.1; review-02 MINOR-4: on plain values,
      * so that each outcome is tested). In order: no machine change, nothing; a change through a handling hook
      * marks the frame handled (a REPLACED ending then adds no block-replaced count); a scope refusal is counted; a
-     * frame a counted line already covers writes nothing; a failed mirror is counted (creative for a handling hook
-     * of a creative player, else mismatch); otherwise the frame takes the rows of the observed player change.
-     * {@code observed} and {@code mirrors} are asked only when every rule before them holds.
+     * frame a counted line already covers writes nothing; a failed mirror is counted as a mismatch; otherwise the
+     * frame takes the rows of the observed player change. {@code observed} and {@code mirrors} are asked only when
+     * every rule before them holds. FU-301 (Owner D5): a creative player's move takes exactly this path, as a survival
+     * player's does.
      *
-     * @param paste    a memory-card paste hook: the hand must hold a memory card and creative is refused
+     * @param paste    a memory-card paste hook: the hand must hold a memory card
      * @param handles  a hook that changes the block itself (5.4)
-     * @param creative the live player is in creative mode (false when not a live player)
      * @return the reason of the line this call asked for (counted unless a line already covers the frame), or null
      */
     static String afterCall(
@@ -234,7 +236,6 @@ public final class InPlaceMoveAudit {
             boolean paste,
             boolean handles,
             boolean live,
-            boolean creative,
             boolean positionKnown,
             PartRemovalAuditBridge.InPlaceFrame frame,
             Predicate<Item> memoryCard,
@@ -245,7 +246,7 @@ public final class InPlaceMoveAudit {
         if (!changed) return null;
         if (handles && frame != null) frame.markHandled();
         boolean handOk = !paste || frame != null && memoryCard.test(frame.hand());
-        String refusal = refusal(live, positionKnown, frame != null, handOk, paste && creative);
+        String refusal = refusal(live, positionKnown, frame != null, handOk);
         if (refusal != null) {
             count(key, site, refusal, frame);
             return refusal;
@@ -253,9 +254,8 @@ public final class InPlaceMoveAudit {
         if (frame.dropped()) return null;
         Map<InventoryItemIdentity, Long> change = observed.get();
         if (!mirrors.test(change)) {
-            String failed = handles && creative ? CREATIVE : MISMATCH;
-            count(key, site, failed, frame);
-            return failed;
+            count(key, site, MISMATCH, frame);
+            return MISMATCH;
         }
         frame.report(rows(change, role, label));
         return null;

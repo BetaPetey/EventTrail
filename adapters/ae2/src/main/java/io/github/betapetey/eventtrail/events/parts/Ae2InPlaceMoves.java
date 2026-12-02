@@ -153,8 +153,8 @@ public final class Ae2InPlaceMoves implements PartRemovalAuditBridge.InPlaceSide
 
     /**
      * Design-03 5.4: a crafting-unit upgrade added, taken out or swapped, at
-     * {@code AbstractCraftingUnitBlock.upgrade} and {@code useWithoutItem}. No creative rule of its own: the
-     * mirror decides (a creative add consumes nothing, so it is counted as {@code in-place-creative}).
+     * {@code AbstractCraftingUnitBlock.upgrade} and {@code useWithoutItem}. No creative rule: the mirror decides for
+     * every live player (FU-301, Owner D5; a creative add that consumes nothing is counted as a mismatch).
      */
     public static void craftingChange(AdapterKey key, String site, HookGuard.Original<?> once, Level level,
                                       BlockPos position, Player player) {
@@ -242,7 +242,7 @@ public final class Ae2InPlaceMoves implements PartRemovalAuditBridge.InPlaceSide
                 return;
             }
             InPlaceMoveAudit.afterCall(key, site, side.changed(before, after), paste, handles, live != null,
-                    live != null && live.getAbilities().instabuild, target.position() != null, frame,
+                    target.position() != null, frame,
                     hand -> hand instanceof IMemoryCard,
                     () -> {
                         List<ItemStack> now = playerStacks(live);

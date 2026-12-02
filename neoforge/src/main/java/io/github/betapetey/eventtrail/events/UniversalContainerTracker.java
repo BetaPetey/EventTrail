@@ -2254,6 +2254,19 @@ public final class UniversalContainerTracker {
                     }
                 }
                 if (!result.accepted()) {
+                    if (overrideProof.isEmpty() && !adapterFailedSince(adapterFailures)
+                            && isCreativeClone(player, session, token, after, result)) {
+                        // FU-301 (Owner D5, 2:17 PM 11-29: "Where they got the item doesn't matter"): a creative
+                        // middle-click clone only put a copy on the empty cursor; nothing left or entered the device
+                        // or the player's inventory. It writes no row and is not a recording gap. The cursor now holds
+                        // the player's own copy, not device items, so its provenance stays proven: the session is not
+                        // marked, no escrow is held, and the later deposit of the copy is recorded like any other.
+                        session.clearUnresolvedActionEvidence();
+                        session.lastPlayerTotals = after.custody().player();
+                        LOGGER.debug("A creative clone by {} put a copy on the cursor; nothing was moved",
+                                EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
+                        return;
+                    }
                     // GF-NESTED (apotheosis#8): read before the escrow is cleared below.
                     Optional<PhysicalInventoryRoleResolver.RoleTransfer> escrowWithdrawal =
                             NestedClickCustody.escrowLeftTheCursor(
@@ -2817,6 +2830,49 @@ public final class UniversalContainerTracker {
             return null;
         }
         return List.copyOf(observed);
+    }
+
+    /**
+     * FU-301 (Owner D5, 2:17 PM 11-29): this rejected click was a creative player's middle-click clone and nothing
+     * else. Vanilla's clone ({@link ClickType#CLONE} by a player with infinite materials, on a slot, with an empty
+     * cursor) puts a full-size copy of the slot's stack on the cursor and changes nothing else. Every part is checked:
+     * the click type; a live creative player (not a spectator, not a fake player); no cursor escrow held; the cursor
+     * empty before the click; the device and the player's inventory exactly the same before and after (whole
+     * captures, components included); after the click, the cursor holds one identity that was already in the device
+     * or the player's inventory; and the correlator refused the click only because the items were not conserved (the
+     * caller also requires no item-click override and no adapter failure during the click). Any
+     * other rejection, by any player, keeps every existing refusal and mark.
+     */
+    private static boolean isCreativeClone(
+            ServerPlayer player,
+            Session session,
+            ActionToken token,
+            CapturedActionState after,
+            PhysicalInventoryActionCorrelator.Result result) {
+        return token.clickType == ClickType.CLONE
+                && token.clickedSlotIndex >= 0
+                && player.hasInfiniteMaterials()
+                && !player.isSpectator()
+                && !EventTrailEventHandler.isFakePlayer(player)
+                && session.cursorEscrow.isEmpty()
+                && session.cursorRoleEscrow.isEmpty()
+                && result.failureReason() == PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION
+                && cloneOnlyChange(token.before.custody(), after.custody());
+    }
+
+    /**
+     * FU-301: the custody shape of a clone and nothing else: the cursor was empty, the device and the player's
+     * inventory are unchanged, and the cursor now holds one identity, a copy of one already held by the device or
+     * the player's inventory.
+     */
+    static boolean cloneOnlyChange(
+            PhysicalInventoryActionCorrelator.Snapshot before,
+            PhysicalInventoryActionCorrelator.Snapshot after) {
+        if (!before.cursor().isEmpty() || after.cursor().size() != 1) return false;
+        if (!before.device().equals(after.device()) || !before.player().equals(after.player())) return false;
+        Map.Entry<InventoryItemIdentity, Long> copy = after.cursor().entrySet().iterator().next();
+        return copy.getValue() != null && copy.getValue() > 0L
+                && (before.device().containsKey(copy.getKey()) || before.player().containsKey(copy.getKey()));
     }
 
     /**
