@@ -83,9 +83,10 @@ public final class NeoForgeItemDropAuditBridge {
      * the End exit included), a mod's or a command's close, or the player's own close. Vanilla tosses through
      * Player.drop whatever of the menu's leftovers (the carried stack and what the menu's removed() hands back) goes to
      * the ground: all of them when the player is not alive or has disconnected, and on a live close only what the
-     * inventory cannot take. Each admitted toss is then one plain ITEM_DROP by that player, through the same toss
-     * observation as an explicit discard (no cause, no new field, marker or wording). A close that puts everything back
-     * into the inventory tosses nothing, so it writes nothing (and never asks the capture gate).
+     * inventory cannot take. Each admitted toss the close itself makes is then one plain ITEM_DROP by that player,
+     * through the same toss observation as an explicit discard (no cause, no new field, marker or wording); a toss
+     * begun inside another toss is not the close's own. A close that puts everything back into the inventory tosses
+     * nothing, so it writes nothing (and never asks the capture gate).
      *
      * <p>The actor is captured here, when the window opens: PlayerList.respawn and PlayerList.remove still hold this
      * object under its UUID when they remove it from its world, while a later check might not. A nested close of the
@@ -248,6 +249,23 @@ public final class NeoForgeItemDropAuditBridge {
         } catch (RuntimeException | LinkageError failure) {
             operation.abortSession();
             logFailure("observe admitted item discard", failure);
+        }
+    }
+
+    /**
+     * fu324-dropwin-01: CommonHooks threw for this toss, so there is no result to observe. A drop window closes the
+     * toss's open candidate (refused and counted) so its later tosses are not taken for tosses nested inside it. An
+     * explicit discard is left to its own rules, as before (its one candidate never gets an observation).
+     */
+    public static void observeTossFailure(net.minecraft.world.entity.player.Player player) {
+        ActiveOperation operation = ACTIVE.get();
+        if (operation == null || !operation.forcedClose()) return;
+
+        try {
+            operation.closeSession.tossFailed();
+        } catch (RuntimeException | LinkageError failure) {
+            operation.abortSession();
+            logFailure("close a failed item toss", failure);
         }
     }
 

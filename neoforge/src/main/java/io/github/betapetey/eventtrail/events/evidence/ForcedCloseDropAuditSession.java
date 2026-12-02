@@ -16,7 +16,7 @@ import java.util.UUID;
  * drops through {@code Player.drop} while it closes the player's open screen, whatever closes it (a death, a
  * disconnect, a dimension change, a mod's or command's close, or a live close whose inventory cannot take everything):
  * the carried stack and whatever the menu's {@code removed()} hands back ({@code clearContainer}) that goes to the
- * ground. Each admitted toss is a plain drop by that player,
+ * ground. Each admitted toss the close itself makes is a plain drop by that player,
  * like any other drop: the same evidence object an explicit discard commits, so the same ITEM_DROP row (no cause
  * marker, no source field, no row-format or display-text change), with no list of causes.
  *
@@ -27,6 +27,12 @@ import java.util.UUID;
  * their observations as a stack, because CommonHooks' wrapper is call-structured: a listener that tosses again inside a
  * toss is observed before the outer toss ends. An explicit discard that begins inside the window (the nesting rule)
  * invalidates the whole window. Nothing is committed until the enclosing close returns normally.</p>
+ *
+ * <p>fu324-dropwin-01: the window's rows are only the tosses the closing code itself makes, the ones that begin while
+ * no other toss of the window is open. Player.drop goes straight to CommonHooks, and CommonHooks never tosses again
+ * itself, so a toss that begins inside another toss was started by something reacting to that toss (an ItemTossEvent
+ * listener tossing another stack, a spill a listener causes), not by the close. It is refused and counted whatever its
+ * stack, and the outer toss is decided on its own as before.</p>
  */
 public final class ForcedCloseDropAuditSession {
     private final long timestamp;
@@ -65,14 +71,16 @@ public final class ForcedCloseDropAuditSession {
 
     /**
      * The exact stack entering CommonHooks for one toss, before any listener can change it. Returns whether the toss
-     * can still become a row.
+     * can still become a row. A toss that begins while another toss of this window is open is nested: it can never
+     * become a row.
      */
     public boolean acceptCandidate(ActorProvenance candidateActor, ItemStack candidateStack) {
         if (closed || invalid) return false;
         boolean empty = candidateStack == null || candidateStack.isEmpty();
         boolean ours = actor.equals(candidateActor);
-        openCandidates.push(new Candidate(empty, ours));
-        return !empty && ours;
+        boolean nested = !openCandidates.isEmpty();
+        openCandidates.push(new Candidate(empty, ours, nested));
+        return !empty && ours && !nested;
     }
 
     /**
@@ -98,6 +106,7 @@ public final class ForcedCloseDropAuditSession {
         }
         if (candidate.empty()
                 || !candidate.ours()
+                || candidate.nested()
                 || !actor.equals(observedActor)
                 || !admitted
                 || itemEntityId == null
@@ -118,6 +127,16 @@ public final class ForcedCloseDropAuditSession {
                 admittedPosition.immutable(),
                 admittedStack.copy()));
         return true;
+    }
+
+    /**
+     * fu324-dropwin-01: the innermost open toss threw inside CommonHooks and will never be observed. It is closed now,
+     * refused and counted, so a toss that comes after it is not taken for one nested inside it.
+     */
+    public void tossFailed() {
+        if (closed || invalid) return;
+        openCandidates.poll();
+        refusedTosses++;
     }
 
     /** Whether the open window holds at least one admitted toss (the only case that needs the capture gate). */
@@ -164,7 +183,7 @@ public final class ForcedCloseDropAuditSession {
         return terminalCompletion;
     }
 
-    private record Candidate(boolean empty, boolean ours) {
+    private record Candidate(boolean empty, boolean ours, boolean nested) {
     }
 
     /**

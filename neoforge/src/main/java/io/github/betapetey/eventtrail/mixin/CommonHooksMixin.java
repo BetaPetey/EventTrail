@@ -30,9 +30,19 @@ abstract class CommonHooksMixin {
             boolean includeThrowerName,
             Operation<ItemEntity> original) {
         NeoForgeItemDropAuditBridge.observeTossCandidate(player, stack);
-        ItemEntity entity = original.call(player, stack, includeThrowerName);
-        NeoForgeItemDropAuditBridge.observeTossResult(player, entity);
-        return entity;
+        // fu324-dropwin-01: a toss that throws still closes its candidate (the throw passes on unchanged), so code
+        // that catches it inside a drop window does not leave the window's later tosses looking nested in it.
+        boolean returned = false;
+        try {
+            ItemEntity entity = original.call(player, stack, includeThrowerName);
+            returned = true;
+            NeoForgeItemDropAuditBridge.observeTossResult(player, entity);
+            return entity;
+        } finally {
+            if (!returned) {
+                NeoForgeItemDropAuditBridge.observeTossFailure(player);
+            }
+        }
     }
 
     @WrapMethod(
