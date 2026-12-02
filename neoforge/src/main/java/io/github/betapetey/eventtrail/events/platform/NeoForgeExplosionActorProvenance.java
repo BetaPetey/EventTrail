@@ -32,6 +32,12 @@ public final class NeoForgeExplosionActorProvenance {
             return Optional.of(neutralSource(direct));
         }
         if (direct instanceof Player player) {
+            // FU-288, kill credit B: a player as the explosion's own source is theirs only inside their own click, key
+            // press, attack, action scope or marked ability hit; otherwise a neutral row. The command mask comes first:
+            // inside a command the command rules decide, as before.
+            if (!CommandCreditGuard.active() && !ActedProof.provesExplosion(player)) {
+                return Optional.of(neutralSource(direct));
+            }
             return playerActor(
                     player,
                     ActorProvenance.Causality.DIRECT,

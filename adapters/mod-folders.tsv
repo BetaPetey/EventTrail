@@ -1,6 +1,7 @@
 # EventTrail mod-folder table (restructure item 21g). One row per Java source file that M2 moves into adapters/<folder>.
 # Columns are tab-separated: class, folder, mods, kinds. See the folder-check test for the rules.
 class	folder	mods	kinds
+io.github.betapetey.eventtrail.events.bossesrise.BossesRiseLethalHits	bossesrise	block_factorys_bosses	support
 io.github.betapetey.eventtrail.events.createconnected.CreateConnectedBridgeTickets	createconnected	create_connected	support
 io.github.betapetey.eventtrail.events.gadgets.BuildingGadgetsAuditBridge	gadgets	buildinggadgets2	support
 io.github.betapetey.eventtrail.events.gadgets.GadgetAuditRuntime	gadgets	buildinggadgets2,mininggadgets	support
@@ -218,6 +219,8 @@ io.github.betapetey.eventtrail.mixin.arsitem.ArsItemSelfMixin	ars	ars_nouveau	mi
 io.github.betapetey.eventtrail.mixin.arsitem.ArsItemTossMixin	ars	ars_nouveau	mixin
 io.github.betapetey.eventtrail.mixin.arsitem.ArsItemTouchMixin	ars	ars_nouveau	mixin
 io.github.betapetey.eventtrail.mixin.berrypouch.BerryPouchHarvestMixin	berrypouch	berrypouch	mixin
+io.github.betapetey.eventtrail.mixin.bossesrise.BossesRiseBossDeathMixin	bossesrise	block_factorys_bosses	mixin
+io.github.betapetey.eventtrail.mixin.bossesrise.BossesRiseStateBossDeathMixin	bossesrise	block_factorys_bosses	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCarriageMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateControlledMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateEntityBindingMixin	create	create	mixin

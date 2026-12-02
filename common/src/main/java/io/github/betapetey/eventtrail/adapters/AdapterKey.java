@@ -160,7 +160,12 @@ public enum AdapterKey {
     /** Reliquified Twilight Forest: the bundle-like relics' right-click insert and pop, which Relics' click event cancels before vanilla's item-click step (the click proof). A bridge key on the mod's id; no menu specification belongs to it. */
     RELIQUIFIED_TWILIGHT_FOREST(Kind.BRIDGE, "reliquified_twilight_forest", "Reliquified Twilight Forest"),
     /** Menu key added with the Irregular Implements Ender Mailbox adapter. */
-    IRREGULAR_IMPLEMENTS(Kind.MENU, "irregular_implements", "Irregular Implements");
+    IRREGULAR_IMPLEMENTS(Kind.MENU, "irregular_implements", "Irregular Implements"),
+    /**
+     * Bosses'Rise (FU-288 F1, kill credit B): the two cancel-death hooks that keep each boss's lethal hit for its
+     * later finishing hit. A bridge key on the mod's id; no menu specification belongs to it.
+     */
+    BOSSES_RISE(Kind.BRIDGE, "block_factorys_bosses", "Bosses'Rise");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

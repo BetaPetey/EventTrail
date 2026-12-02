@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.events.platform;
 import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.audit.AuditRecord;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.bossesrise.BossesRiseLethalHits;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.CommittedEntityDeathEvidence;
 import io.github.betapetey.eventtrail.events.evidence.EntityDamageEvidence;
@@ -143,9 +144,6 @@ public final class NeoForgeEntityDeathAuditBridge {
                     causingUnavailable,
                     source,
                     damageTypeId);
-            // Item 2 F4 A (Q427 A): the status counter of direct-player credits given outside that player's own click
-            // or key press.
-            PlayerInputFrames.noteCredit(attribution);
             // Kill-weapon fix: a held item only for a direct player hitter whose weapon read threw (resolveWeapon).
             weapon = resolveWeapon(
                     weapon,
@@ -156,6 +154,16 @@ public final class NeoForgeEntityDeathAuditBridge {
                     causingExtraction.unavailable(),
                     deviceNamedPlayer,
                     CommandCreditGuard.active());
+            // FU-288 F1 (Bosses'Rise): the death is the recorded lethal hit's. The boss's own finishing hit names
+            // whoever the mod kept (the Kraken's target, say), so that hit's entities and weapon are not stored. CP3
+            // option B: a player's own finishing blow (attribution() returned it) keeps its entities and weapon.
+            Optional<EntityKillAttribution> keptAnswer = BossesRiseLethalHits.carried(victim);
+            if (keptAnswer.isPresent() && !ownFinishingBlow(attribution, keptAnswer.get())) {
+                directIdentity = null;
+                causingIdentity = null;
+                mechanismId = null;
+                weapon = new WeaponCapture(ItemStack.EMPTY, false);
+            }
             // Kill credit A: the wearer drop and the owner attach, after the command screen (lead ruling 4a).
             DeathRowParts row = deathRowParts(
                     attribution,
@@ -265,6 +273,8 @@ public final class NeoForgeEntityDeathAuditBridge {
         }
         boolean refusedFrame = RetaliationScope.withheldUnderRefusedFrame(attribution)
                 || FramedSources.withheld(attribution);
+        // FU-288 (kill credit B): a direct-player credit withheld outside that player's own action names no player.
+        refusedFrame = refusedFrame || ActedProof.withheld(attribution);
         if (refusedFrame) {
             // Fold 02 ruling 1, item 2 F2 for a check that threw, and item 2 F4 A for a re-delivered framed source: the
             // player (the causing player, and the direct entity when it is a player) and the weapon are dropped, as on
@@ -286,6 +296,17 @@ public final class NeoForgeEntityDeathAuditBridge {
             row = attribution;
         }
         return new DeathRowParts(row, directIdentity, causingIdentity, weapon, weaponUnavailable);
+    }
+
+    /**
+     * CP3 option B: {@code attribution} is a player's own finishing blow, not the kept answer {@code kept}: a direct
+     * player credit with an accountable player that the gate let stand (inside that player's own action).
+     */
+    private static boolean ownFinishingBlow(EntityKillAttribution attribution, EntityKillAttribution kept) {
+        return attribution != null
+                && attribution != kept
+                && attribution.provenance() == EntityKillAttribution.ProvenanceKind.DIRECT_PLAYER
+                && attribution.accountablePlayer() != null;
     }
 
     /** A stored player identity of any kind: a player, a synthetic player, or its redacted form. */
@@ -364,8 +385,22 @@ public final class NeoForgeEntityDeathAuditBridge {
         if (spell.isPresent()) return spell.get();
         Optional<EntityKillAttribution> ars = ArsSpellAuditRuntime.resolveDamage(victim, source);
         if (ars.isPresent()) return ars.get();
-        return classifiedSource(victim, directExtraction, causingExtraction, directUnavailable, causingUnavailable,
-                source);
+        // FU-288 F1 (Bosses'Rise): a boss whose death the mod cancelled earlier dies of its own finishing hit, which
+        // names the mod's kept entity. The death takes what these rules read at the lethal hit instead, or nobody.
+        Optional<EntityKillAttribution> lethalHit = BossesRiseLethalHits.carried(victim);
+        if (lethalHit.isPresent()) {
+            // CP3 option B (pass-3 FINAL; the Owner rules A or B; undo to A: return lethalHit.get() alone): a
+            // player's own blow that finishes the boss before its death animation ends names that player; any other
+            // finishing hit (the boss's own self-hit naming its kept target, say) takes the kept answer.
+            EntityKillAttribution own = ActedProof.screen(classifiedSource(victim, directExtraction, causingExtraction,
+                    directUnavailable, causingUnavailable, source), causingUnavailable ? null : causing);
+            if (ownFinishingBlow(own, lethalHit.get())) return own;
+            return lethalHit.get();
+        }
+        // FU-288, kill credit B (GF-ACTEDPROOF without rule K): a direct-player credit stands only inside that player's
+        // own click, key press, attack, action scope or marked ability hit. Last, so every rule above keeps its answer.
+        return ActedProof.screen(classifiedSource(victim, directExtraction, causingExtraction, directUnavailable,
+                causingUnavailable, source), causingUnavailable ? null : causing);
     }
 
     /**
@@ -561,7 +596,9 @@ public final class NeoForgeEntityDeathAuditBridge {
         EntityKillAttribution own = classifiedSource(null,
                 new EntityExtraction(direct, false), new EntityExtraction(causing, false), false, false, source);
         EntityKillAttribution.ProvenanceKind kind = own.provenance();
-        return (kind == EntityKillAttribution.ProvenanceKind.DIRECT_PLAYER
+        // FU-288 (kill credit B): a direct hit is theirs only inside their own action, as on the death row.
+        return ((kind == EntityKillAttribution.ProvenanceKind.DIRECT_PLAYER
+                && ActedProof.proves(causing, player.getUUID()))
                 || kind == EntityKillAttribution.ProvenanceKind.PLAYER_PROJECTILE
                 || kind == EntityKillAttribution.ProvenanceKind.TNT_IGNITER)
                 && own.accountablePlayer() != null
@@ -583,6 +620,26 @@ public final class NeoForgeEntityDeathAuditBridge {
                 null,
                 null,
                 EntityIdentity.EntityKind.SYNTHETIC_PLAYER).redactSyntheticPlayer();
+    }
+
+    /**
+     * FU-288 F1 (Bosses'Rise): what the death rules, the command screen included, give {@code source} now, read inside
+     * the lethal hit just after the mod cancelled the death of {@code victim}. Counts as a death would. Never throws.
+     */
+    public static EntityKillAttribution lethalHitAttribution(LivingEntity victim, DamageSource source) {
+        try {
+            EntityExtraction directExtraction = captureDirectEntity(source);
+            EntityExtraction causingExtraction = captureCausingEntity(source);
+            boolean directUnavailable = directExtraction.unavailable()
+                    || captureIdentity(directExtraction).unavailable();
+            boolean causingUnavailable = causingExtraction.unavailable()
+                    || captureIdentity(causingExtraction).unavailable();
+            return safeAttribution(victim, directExtraction, causingExtraction, directUnavailable, causingUnavailable,
+                    source, damageTypeId(source));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            logFailure("resolve a lethal hit's kill attribution", failure);
+            return EntityKillAttribution.unattributed(EntityKillAttribution.ProvenanceKind.UNSUPPORTED_SECONDARY);
+        }
     }
 
     private static EntityKillAttribution safeAttribution(

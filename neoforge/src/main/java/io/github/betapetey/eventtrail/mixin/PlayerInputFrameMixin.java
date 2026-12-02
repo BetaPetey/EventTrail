@@ -17,10 +17,10 @@ import org.spongepowered.asm.mixin.Shadow;
 
 /**
  * Item 2 F4 option A, the Owner's Q427 A: marks "this real player's own click or key press is being handled" for the
- * synchronous extent of each input handler below, so the direct-player counter counts only credits outside it. A
- * separate class, so the pinned shapes of ServerGamePacketListenerImplMixin and PlayerActionScopeInteractMixin are
- * unchanged. It only counts: no credit, row or scope changes. The frame holds the player only during the call;
- * nothing is stored on any entity.
+ * synchronous extent of each input handler below. FU-288 (kill credit B): that frame is one of ActedProof's proofs of
+ * the player's own act (Q427's counter of credits outside it was retired with B). A separate class, so the pinned
+ * shapes of ServerGamePacketListenerImplMixin and PlayerActionScopeInteractMixin are unchanged. By itself it changes no
+ * credit, row or scope. The frame holds the player only during the call; nothing is stored on any entity.
  */
 @Mixin(ServerGamePacketListenerImpl.class)
 abstract class PlayerInputFrameMixin {

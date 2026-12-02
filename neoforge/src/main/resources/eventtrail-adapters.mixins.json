@@ -173,7 +173,9 @@
     "aeroworks.AeroworksConsoleEntityMixin",
     "aeroworks.AeroworksConsoleBlockMixin",
     "reliquifiedtwilightforest.ReliquifiedClickEventMixin",
-    "reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin"
+    "reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin",
+    "bossesrise.BossesRiseStateBossDeathMixin",
+    "bossesrise.BossesRiseBossDeathMixin"
   ],
   "injectors": {
     "defaultRequire": 0

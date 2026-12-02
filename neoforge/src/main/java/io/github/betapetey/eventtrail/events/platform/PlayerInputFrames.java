@@ -1,7 +1,5 @@
 package io.github.betapetey.eventtrail.events.platform;
 
-import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
-import io.github.betapetey.eventtrail.events.evidence.EntityKillAttribution;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 
@@ -12,15 +10,14 @@ import net.minecraft.server.level.ServerPlayer;
  * entity click or attack, a block or item use, a block hit, release, drop or hand swap, a menu click, a player command
  * key, an arm swing).
  *
- * <p>{@link #noteCredit} is the status counter of DIRECT_PLAYER kill credits given outside that player's own click or
- * key press, the figure the Owner asked for before the B decision. It only counts; the credit is kept. A spell cast or
- * right-click ability inside the player's own use packet is inside the click; a credit in a later tick, in another
- * player's packet, or from a mod key sent as a custom payload is outside it.</p>
+ * <p>FU-288 (kill credit B): the frame is one of ActedProof's proofs that a DIRECT_PLAYER credit is the player's own
+ * act. Q427's status counter of credits outside this frame was retired with B (its figure was the input to that
+ * decision, and after B it would count kept credits proven by an attack, held use, mod key or marker as "outside").</p>
  *
  * <p>The frame holds the player only while the handler runs, and only on the server thread (a handler first called on
  * the network thread re-queues itself there); {@link Frame#close} always restores the frame it replaced, even after a
- * failed {@code set} (the KL-60 rule). It only counts: it never grants or withholds credit and changes no row. Nothing
- * is thrown into the game short of a {@link VirtualMachineError}.</p>
+ * failed {@code set} (the KL-60 rule). By itself it grants nothing and changes no row. Nothing is thrown into the game
+ * short of a {@link VirtualMachineError}.</p>
  */
 public final class PlayerInputFrames {
     /** The innermost real player's own input handled on this thread; {@code null} outside every one. */
@@ -94,27 +91,5 @@ public final class PlayerInputFrames {
     /** The innermost real player's own input on this thread, or {@code null}. Package-private for the tests. */
     static ServerPlayer innermost() {
         return INNERMOST.get();
-    }
-
-    /**
-     * For capture(), once the death's attribution is final: a DIRECT_PLAYER credit to a real player made outside that
-     * player's own click or key press is counted (option B would drop it). The credit is not changed. Never throws.
-     */
-    static void noteCredit(EntityKillAttribution attribution) {
-        try {
-            if (attribution == null
-                    || attribution.provenance() != EntityKillAttribution.ProvenanceKind.DIRECT_PLAYER) {
-                return;
-            }
-            ActorProvenance player = attribution.accountablePlayer();
-            if (player == null || player.actorKind() != ActorProvenance.ActorKind.PLAYER) return;
-            ServerPlayer input = INNERMOST.get();
-            if (input != null && player.playerId() != null && player.playerId().equals(input.getUUID())) return;
-            OwnActionCreditGuard.countDirectPlayerOutsideOwnInput();
-        } catch (VirtualMachineError fatal) {
-            throw fatal;
-        } catch (Throwable ignored) {
-            // Measuring never changes the death row.
-        }
     }
 }

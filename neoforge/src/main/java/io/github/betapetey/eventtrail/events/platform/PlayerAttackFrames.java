@@ -20,8 +20,8 @@ import java.util.Optional;
  *       the framed-source mark ({@link FramedSources}).</li>
  * </ul>
  *
- * <p>The status counter of DIRECT_PLAYER credits is not measured against this frame: the Owner's Q427 A measures
- * outside the player's own click or key press ({@link PlayerInputFrames#noteCredit}).</p>
+ * <p>FU-288 (kill credit B): the frame is also one of {@link ActedProof}'s proofs that a DIRECT_PLAYER credit is the
+ * attacker's own act (Q427's status counter, measured against the click frame, was retired with B).</p>
  *
  * <p>The frame holds the attacker only while its call runs; {@link Frame#close} always restores the frame it replaced,
  * even after a failed {@code set} (the KL-60 rule). It only withholds and counts: it never grants credit. Nothing is

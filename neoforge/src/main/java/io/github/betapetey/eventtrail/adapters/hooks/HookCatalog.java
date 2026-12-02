@@ -16,6 +16,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.APOTHIC_ENCHANT
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_CAST;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_ITEM;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BERRY_POUCH;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.BOSSES_RISE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BUILDING_GADGETS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_CONNECTED;
@@ -416,6 +417,8 @@ public final class HookCatalog {
         one(rows, RELIQUIFIED_TWILIGHT_FOREST,
                 "reliquifiedtwilightforest.ReliquifiedClickEventMixin",
                 "reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin");
+        // Bosses'Rise (FU-288 F1): the two cancel-death steps that keep a boss's lethal hit for its finishing hit.
+        one(rows, BOSSES_RISE, "bossesrise.BossesRiseStateBossDeathMixin", "bossesrise.BossesRiseBossDeathMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
