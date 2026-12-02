@@ -6,6 +6,9 @@ import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.CreativeStoreMoves;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -29,8 +32,10 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import org.apache.logging.log4j.LogManager;
 
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -46,6 +51,14 @@ public final class ElectroenergeticsDirectActions {
     private static final String PROVIDER = "electroenergetics-1.1.4";
     private static final RateLimitedDiagnosticGate NOT_RECORDED = new RateLimitedDiagnosticGate(60_000);
     private static final String PANEL_BLOCK = "com.george_vi.electroenergetics.content.electrical_panel.ElectricalPanelBlock";
+    private static final String PANEL_ENTITY =
+            "com.george_vi.electroenergetics.content.electrical_panel.ElectricalPanelBlockEntity";
+    private static final String ATTACHMENT_PACKAGE =
+            "com.george_vi.electroenergetics.content.electrical_panel.attachments.";
+    private static final Set<String> PANEL_DROP_OWNERS = Set.of(
+            ATTACHMENT_PACKAGE + "PanelAttachment",
+            ATTACHMENT_PACKAGE + "BaseEnergyMeterAttachment",
+            ATTACHMENT_PACKAGE + "MCBPanelAttachment");
     private static final String FUSE_HOLDER_BLOCK = "com.george_vi.electroenergetics.content.fuse.FuseHolderBlock";
     private static final int MAX_MOVES = 4;
 
@@ -142,7 +155,7 @@ public final class ElectroenergeticsDirectActions {
             if (packet != null) packet.valid = false;
             failed("adapter:ElectroenergeticsDirectActions.use", failure);
         }
-        return runInteraction(interaction, ItemInteractionResult.SUCCESS, call);
+        return runInteraction(interaction, snapshotCreativePanel(interaction), ItemInteractionResult.SUCCESS, call);
     }
 
     public static InteractionResult wrench(String blockClassName, UseOnContext context, Supplier<InteractionResult> call) {
@@ -158,7 +171,7 @@ public final class ElectroenergeticsDirectActions {
             if (packet != null) packet.valid = false;
             failed("adapter:ElectroenergeticsDirectActions.wrench", failure);
         }
-        return runInteraction(interaction, InteractionResult.SUCCESS, call);
+        return runInteraction(interaction, snapshotCreativePanel(interaction), InteractionResult.SUCCESS, call);
     }
 
     private static Packet packetForInteraction() {
@@ -191,7 +204,7 @@ public final class ElectroenergeticsDirectActions {
         return interaction;
     }
 
-    private static <T> T runInteraction(Interaction interaction, T success, Supplier<T> call) {
+    private static <T> T runInteraction(Interaction interaction, PanelSnapshot snapshot, T success, Supplier<T> call) {
         if (interaction == null) return call.get();
         boolean returned = false;
         boolean consumed = false;
@@ -199,11 +212,104 @@ public final class ElectroenergeticsDirectActions {
             T result = call.get();
             returned = true;
             consumed = result == success;
+            if (consumed && isCreativePanel(interaction)) stageCreativePanelMove(interaction, snapshot);
             return result;
         } finally {
             if (!returned) invalidate(interaction);
             finishInteraction(interaction, consumed);
         }
+    }
+
+    private static boolean isCreativePanel(Interaction interaction) {
+        return interaction != null && interaction.packet.mode == GameType.CREATIVE
+                && PANEL_BLOCK.equals(interaction.blockClassName);
+    }
+
+    private static PanelSnapshot snapshotCreativePanel(Interaction interaction) {
+        if (!isCreativePanel(interaction)) return null;
+        Packet packet = interaction.packet;
+        try {
+            if (CommandPresence.inCommand()) return null;
+            long commandCount = CommandEntryCount.count();
+            BlockEntity panel = packet.level.getBlockEntity(packet.pos);
+            if (panel == null || panel.isRemoved() || !PANEL_ENTITY.equals(panel.getClass().getName())) return null;
+            Object[] attachments = readPanelAttachments(panel);
+            if (attachments == null) return null;
+            ItemStack hand = interaction.kind == Kind.USE ? interaction.held : packet.player.getItemInHand(packet.hand);
+            return new PanelSnapshot(panel, attachments, attachments.clone(), hand, hand.getCount(), hand.copy(),
+                    commandCount);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
+            invalidate(interaction);
+            actionNotRecorded("adapter:ElectroenergeticsDirectActions.snapshotCreativePanel", failure);
+            return null;
+        }
+    }
+
+    private static void stageCreativePanelMove(Interaction interaction, PanelSnapshot snapshot) {
+        Packet packet = interaction.packet;
+        try {
+            if (!interaction.valid || !packet.valid || !packet.modeUnchanged()) return;
+            // A creative panel move must be proven from the array alone. A native hook firing is contradictory.
+            if (!interaction.moves.isEmpty()) {
+                invalidate(interaction);
+                return;
+            }
+            if (snapshot == null || CommandPresence.inCommand()
+                    || packet.level.getBlockEntity(packet.pos) != snapshot.panel || snapshot.panel.isRemoved()) return;
+            Object[] after = readPanelAttachments(snapshot.panel);
+            if (after != snapshot.attachments || after.length != snapshot.before.length) return;
+
+            boolean put = interaction.kind == Kind.USE;
+            Object changedAttachment = null;
+            for (int slot = 0; slot < after.length; slot++) {
+                Object previous = snapshot.before[slot];
+                Object current = after[slot];
+                if (previous == current) continue;
+                if (changedAttachment != null || (put ? previous != null || current == null
+                        : previous == null || current != null)) return;
+                changedAttachment = put ? current : previous;
+            }
+            if (changedAttachment == null) return;
+
+            ItemStack handAfter = packet.player.getItemInHand(packet.hand);
+            if (handAfter != snapshot.hand || handAfter.getCount() != snapshot.handCount
+                    || !ItemStack.isSameItemSameComponents(handAfter, snapshot.handBefore)) return;
+            ItemStack drop = readPanelDrop(changedAttachment);
+            if (drop == null || (put && (snapshot.handBefore.isEmpty()
+                    || drop.getItem() != snapshot.handBefore.getItem()))) return;
+
+            boolean otherActionOpen = CommandPresence.inCommand() || CommandEntryCount.count() != snapshot.commandCount;
+            var actor = CreativeStoreMoves.actor(packet.player, otherActionOpen);
+            ItemStack moved = put ? snapshot.handBefore.copyWithCount(1) : drop.copy();
+            TransactionDirection direction = put ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL;
+            var proof = CreativeStoreMoves.proveSlot(actor, snapshot.handBefore, handAfter.copy(),
+                    put ? ItemStack.EMPTY : moved, put ? moved : ItemStack.EMPTY, item -> !put);
+            if (proof.proven() && proof.transfer().direction() == direction && proof.transfer().quantity() == 1
+                    && proof.transfer().item().equals(InventoryItemIdentity.of(moved))) {
+                appendMove(interaction, direction, moved);
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
+            invalidate(interaction);
+            actionNotRecorded("adapter:ElectroenergeticsDirectActions.stageCreativePanelMove", failure);
+        }
+    }
+
+    private static Object[] readPanelAttachments(BlockEntity panel) throws ReflectiveOperationException {
+        var method = panel.getClass().getMethod("getAttachments");
+        if (Modifier.isStatic(method.getModifiers())) return null;
+        return method.invoke(panel) instanceof Object[] attachments ? attachments : null;
+    }
+
+    private static ItemStack readPanelDrop(Object attachment) throws ReflectiveOperationException {
+        var method = attachment.getClass().getMethod("getDrops");
+        if (Modifier.isStatic(method.getModifiers()) || !PANEL_DROP_OWNERS.contains(method.getDeclaringClass().getName())) {
+            return null;
+        }
+        if (method.invoke(attachment) instanceof List<?> drops && drops.size() == 1
+                && drops.getFirst() instanceof ItemStack stack && !stack.isEmpty() && stack.getCount() == 1) {
+            return stack;
+        }
+        return null;
     }
 
     public static void shrink(ItemStack stack, int count, Runnable call) {
@@ -443,4 +549,7 @@ public final class ElectroenergeticsDirectActions {
 
     private record Move(TransactionDirection direction, ItemStack stack, int quantity, AuditBlockLocations.Frame frame,
                         String label) {}
+
+    private record PanelSnapshot(BlockEntity panel, Object[] attachments, Object[] before, ItemStack hand, int handCount,
+                                 ItemStack handBefore, long commandCount) {}
 }
