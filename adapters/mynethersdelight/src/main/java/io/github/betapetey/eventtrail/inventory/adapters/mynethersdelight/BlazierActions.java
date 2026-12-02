@@ -6,6 +6,9 @@ import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.CreativeStoreMoves;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -27,8 +30,11 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import org.apache.logging.log4j.LogManager;
 
+import java.lang.reflect.InaccessibleObjectException;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -37,10 +43,12 @@ import java.util.function.BooleanSupplier;
 
 /** Records food transfers observed in a player's Blazier use packet. */
 public final class BlazierActions {
+    private static final String BLAZIER_ENTITY = "com.soytutta.mynethersdelight.common.block.entity.BlazierBlockEntity";
+
     /** The classes whose block positions this adapter records itself; GF-DIRECTSTORE, when it lands, refuses these positions. */
     public static final Set<String> OWNED_CLASS_NAMES = Set.of(
             "com.soytutta.mynethersdelight.common.block.BlazierBlock",
-            "com.soytutta.mynethersdelight.common.block.entity.BlazierBlockEntity");
+            BLAZIER_ENTITY);
 
     private static final ThreadLocal<Packet> PACKET = new ThreadLocal<>();
     private static final ThreadLocal<Interaction> INTERACTION = new ThreadLocal<>();
@@ -131,6 +139,8 @@ public final class BlazierActions {
                 return call.getAsBoolean();
             }
 
+            CreativePlaceSnapshot creative = interaction.packet.mode == GameType.CREATIVE
+                    ? snapshotCreativePlace(interaction, stack) : null;
             boolean result = call.getAsBoolean();
             if (result) {
                 try {
@@ -141,6 +151,10 @@ public final class BlazierActions {
                             interaction.direction = TransactionDirection.DEPOSIT;
                             interaction.moves = List.of(copy);
                         }
+                    } else if (creative != null && stack.getCount() == countBefore
+                            && provesCreativePlace(interaction, creative, stack, copy, countBefore)) {
+                        interaction.direction = TransactionDirection.DEPOSIT;
+                        interaction.moves = List.of(copy);
                     }
                 } catch (RuntimeException | LinkageError | StackOverflowError failure) {
                     interaction.valid = false;
@@ -151,6 +165,83 @@ public final class BlazierActions {
             return result;
         } finally {
             finishInteraction(interaction, completed);
+        }
+    }
+
+    private record CreativePlaceSnapshot(BlockEntity entity, List<?> items, List<ItemStack> before,
+                                         InteractionHand hand, long commandCount) {}
+
+    private static CreativePlaceSnapshot snapshotCreativePlace(Interaction interaction, ItemStack stack) {
+        try {
+            if (CommandPresence.inCommand()) return null;
+            long commandCount = CommandEntryCount.count();
+            ServerPlayer player = interaction.packet.player;
+            InteractionHand hand = stack == player.getItemInHand(InteractionHand.MAIN_HAND)
+                    ? InteractionHand.MAIN_HAND : InteractionHand.OFF_HAND;
+            if (player.getItemInHand(hand) != stack) return null;
+            BlockEntity entity = interaction.level.getBlockEntity(interaction.pos);
+            if (entity == null || !BLAZIER_ENTITY.equals(entity.getClass().getName())) return null;
+            List<?> items = readItems(entity);
+            int size = items.size();
+            List<ItemStack> before = new ArrayList<>(size);
+            for (int i = 0; i < size; i++) {
+                before.add(((ItemStack) items.get(i)).copy());
+            }
+            return new CreativePlaceSnapshot(entity, items, before, hand, commandCount);
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            actionNotRecorded("adapter:BlazierActions.place", failure);
+            return null;
+        }
+    }
+
+    private static boolean provesCreativePlace(Interaction interaction, CreativePlaceSnapshot snapshot,
+                                               ItemStack stack, ItemStack copy, int countBefore) {
+        Packet packet = interaction.packet;
+        if (!interaction.valid || !packet.valid || !packet.modeUnchanged() || interaction.dumpStarted
+                || !interaction.moves.isEmpty() || CommandPresence.inCommand()) return false;
+        if (packet.player.getItemInHand(snapshot.hand()) != stack || stack.getCount() != countBefore
+                || !ItemStack.isSameItemSameComponents(stack, copy)) return false;
+
+        BlockEntity entity = interaction.level.getBlockEntity(interaction.pos);
+        if (entity != snapshot.entity()) return false;
+        List<?> items = readItems(entity);
+        if (items != snapshot.items() || items.size() != snapshot.before().size()) return false;
+
+        boolean placed = false;
+        for (int i = 0; i < snapshot.before().size(); i++) {
+            ItemStack before = snapshot.before().get(i);
+            ItemStack after = (ItemStack) items.get(i);
+            if (before.isEmpty() && !after.isEmpty()) {
+                if (placed || after.getCount() != 1 || !ItemStack.isSameItemSameComponents(after, copy)) return false;
+                placed = true;
+            } else if (!ItemStack.matches(before, after)) {
+                return false;
+            }
+        }
+        if (!placed) return false;
+
+        boolean otherActionOpen = CommandPresence.inCommand() || CommandEntryCount.count() != snapshot.commandCount();
+        var actor = CreativeStoreMoves.actor(packet.player, otherActionOpen);
+        // The real hand was checked above. Compare count-one observations of it in the shared slot proof.
+        ItemStack handAfterCopy = stack.copyWithCount(1);
+        var proof = CreativeStoreMoves.proveSlot(actor, copy, handAfterCopy, ItemStack.EMPTY, copy, item -> false);
+        if (!proof.proven()) return false;
+        var transfer = proof.transfer();
+        return transfer.direction() == TransactionDirection.DEPOSIT && transfer.quantity() == 1
+                && transfer.item().equals(InventoryItemIdentity.of(copy));
+    }
+
+    private static List<?> readItems(BlockEntity entity) {
+        Class<?> owner = entity.getClass();
+        try {
+            var method = owner.getMethod("getItems");
+            if (!Modifier.isStatic(method.getModifiers()) && method.invoke(entity) instanceof List<?> items) {
+                return items;
+            }
+            throw new IllegalStateException("Blazier getItems() is not an instance list reader");
+        } catch (ReflectiveOperationException | InaccessibleObjectException | LinkageError failure) {
+            // The item list is optional evidence. Its read failure must leave the adapter's other actions available.
+            throw new IllegalStateException("Could not read Blazier getItems()", failure);
         }
     }
 

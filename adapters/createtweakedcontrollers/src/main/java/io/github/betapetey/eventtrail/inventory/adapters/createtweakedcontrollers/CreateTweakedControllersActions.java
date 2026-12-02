@@ -2,12 +2,15 @@ package io.github.betapetey.eventtrail.inventory.adapters.createtweakedcontrolle
 
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.MissingAdapterMemberException;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.CreativeStoreMoves;
 import io.github.betapetey.eventtrail.events.platform.ExplosionRemovalAudit;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -38,6 +41,9 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.apache.logging.log4j.LogManager;
 
+import java.lang.reflect.InaccessibleObjectException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Modifier;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -50,6 +56,9 @@ public final class CreateTweakedControllersActions {
     private static final String PROVIDER = "create-tweaked-controllers-1.2.7";
     private static final String LECTERN_BLOCK =
             "com.getitemfromblock.create_tweaked_controllers.block.TweakedLecternControllerBlock";
+    private static final String LECTERN_ENTITY =
+            "com.getitemfromblock.create_tweaked_controllers.block.TweakedLecternControllerBlockEntity";
+    private static final String CONTROLLER_DESCRIPTOR = "()Lnet/minecraft/world/item/ItemStack;";
     private static final RateLimitedDiagnosticGate NOT_RECORDED = new RateLimitedDiagnosticGate(60_000);
 
     private CreateTweakedControllersActions() {}
@@ -342,7 +351,12 @@ public final class CreateTweakedControllersActions {
         if (!EventTrailManager.getInstance().admitCapture()) return null;
         long id = NEXT_INTERACTION.incrementAndGet();
         if (id <= 0) return null;
-        Interaction interaction = new Interaction(packet, kind, id, frame, label, held, takeSource);
+        CreativeDockSnapshot creativeDock = null;
+        if (kind == Kind.DOCK && packet.mode == GameType.CREATIVE) {
+            if (!packet.modeUnchanged()) return null;
+            creativeDock = new CreativeDockSnapshot(CommandEntryCount.count(), packet.level.getBlockEntity(packet.pos));
+        }
+        Interaction interaction = new Interaction(packet, kind, id, frame, label, held, takeSource, creativeDock);
         // Location or item capture may have called back into the use path.
         if (!packet.valid || PACKET.get() != packet || !canOpenInteraction()) return null;
         INTERACTION.set(interaction);
@@ -385,8 +399,10 @@ public final class CreateTweakedControllersActions {
             switch (interaction.kind) {
                 case DOCK -> {
                     if (interaction.withdrawal == null && interaction.depositMatchesHeld()
-                            && interaction.held.getCount() == interaction.countBefore - 1
-                            && tweakedLectern(state.getBlock())) {
+                            && (packet.mode == GameType.CREATIVE
+                                ? tweakedLectern(state.getBlock()) && creativeDockProved(interaction)
+                                : interaction.held.getCount() == interaction.countBefore - 1
+                                    && tweakedLectern(state.getBlock()))) {
                         publish(interaction, interaction.deposit, null);
                     }
                 }
@@ -413,6 +429,57 @@ public final class CreateTweakedControllersActions {
         } finally {
             interaction.valid = false;
             if (INTERACTION.get() == interaction) INTERACTION.remove();
+        }
+    }
+
+    private static boolean creativeDockProved(Interaction interaction) {
+        Packet packet = interaction.packet;
+        CreativeDockSnapshot before = interaction.creativeDock;
+        if (before == null || !packet.modeUnchanged() || CommandPresence.inCommand()
+                || interaction.held.getCount() != interaction.countBefore
+                || packet.player.getItemInHand(packet.hand) != interaction.held
+                || !ItemStack.isSameItemSameComponents(interaction.held, interaction.heldCopy)) return false;
+
+        ItemStack controller;
+        try {
+            BlockEntity lectern = packet.level.getBlockEntity(packet.pos);
+            if (lectern == null || lectern == before.lectern()
+                    || !LECTERN_ENTITY.equals(lectern.getClass().getName())) return false;
+            controller = readController(lectern);
+        } catch (InvocationTargetException failure) {
+            observationFailed("readDockController", failure.getTargetException());
+            return false;
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            observationFailed("readDockController", failure);
+            return false;
+        }
+        if (controller == null || controller.isEmpty() || controller.getItem() != interaction.deposit.getItem()) {
+            return false;
+        }
+
+        // The mod reconstructs the stored stack. The hook supplies the deposited item's full identity.
+        boolean otherActionOpen = CommandPresence.inCommand() || CommandEntryCount.count() != before.commandCount();
+        CreativeStoreMoves.Proof proof = CreativeStoreMoves.proveSlot(
+                CreativeStoreMoves.actor(packet.player, otherActionOpen), interaction.heldCopy, interaction.held.copy(),
+                ItemStack.EMPTY, interaction.heldCopy.copyWithCount(1), item -> false);
+        return proof.proven() && proof.transfer().direction() == TransactionDirection.DEPOSIT
+                && proof.transfer().quantity() == 1
+                && proof.transfer().item().equals(InventoryItemIdentity.of(interaction.heldCopy));
+    }
+
+    private static ItemStack readController(BlockEntity lectern) throws InvocationTargetException {
+        Class<?> owner = lectern.getClass();
+        try {
+            var method = owner.getMethod("getController");
+            if (method.getReturnType() != ItemStack.class || Modifier.isStatic(method.getModifiers())) {
+                throw MissingAdapterMemberException.missing(owner.getName(), "getController", CONTROLLER_DESCRIPTOR, null);
+            }
+            return (ItemStack) method.invoke(lectern);
+        } catch (NoSuchMethodException failure) {
+            throw MissingAdapterMemberException.missing(owner.getName(), "getController", CONTROLLER_DESCRIPTOR, failure);
+        } catch (IllegalAccessException | InaccessibleObjectException failure) {
+            throw MissingAdapterMemberException.inaccessible(owner.getName(), "getController", CONTROLLER_DESCRIPTOR,
+                    failure);
         }
     }
 
@@ -526,6 +593,8 @@ public final class CreateTweakedControllersActions {
 
     private record Move(long id, AuditBlockLocations.Frame frame, String label, ItemStack stack) {}
 
+    private record CreativeDockSnapshot(long commandCount, BlockEntity lectern) {}
+
     public static final class Packet {
         private final ServerPlayer player;
         private final GameType mode;
@@ -568,6 +637,7 @@ public final class CreateTweakedControllersActions {
         private final ItemStack heldCopy;
         private final int countBefore;
         private final BlockEntity takeSource;
+        private final CreativeDockSnapshot creativeDock;
         private boolean valid = true;
         private ItemStack deposit;
         private ItemStack withdrawal;
@@ -577,7 +647,7 @@ public final class CreateTweakedControllersActions {
         private boolean replaceDone;
 
         private Interaction(Packet packet, Kind kind, long id, AuditBlockLocations.Frame frame, String label,
-                            ItemStack held, BlockEntity takeSource) {
+                            ItemStack held, BlockEntity takeSource, CreativeDockSnapshot creativeDock) {
             this.packet = packet;
             this.kind = kind;
             this.id = id;
@@ -587,6 +657,7 @@ public final class CreateTweakedControllersActions {
             this.heldCopy = held == null ? null : held.copyWithCount(1);
             this.countBefore = held == null ? 0 : held.getCount();
             this.takeSource = takeSource;
+            this.creativeDock = creativeDock;
         }
 
         private boolean active() {
