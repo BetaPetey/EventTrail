@@ -26,6 +26,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -205,6 +206,7 @@ public final class FoundationStorageActions {
     private static void record(Action action, TransactionDirection direction, ItemStack item) {
         try {
             if (!action.valid || action.recorded || !enabled(action.player)
+                    || action.mode != action.player.gameMode.getGameModeForPlayer()
                     || action.player.serverLevel() != action.level
                     || action.level.getBlockEntity(action.pos) != action.blockEntity || action.blockEntity.isRemoved()
                     || !ContainerTransactionRecordingPolicy.enabled(direction)) return;
@@ -234,7 +236,7 @@ public final class FoundationStorageActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -267,6 +269,7 @@ public final class FoundationStorageActions {
         private final InteractionHand hand;
         private final ItemStack held;
         private final BlockEntity blockEntity;
+        private final GameType mode;
         private final long id;
         private final long when = System.currentTimeMillis();
         private final PhysicalContainerLocationBinding binding;
@@ -283,6 +286,7 @@ public final class FoundationStorageActions {
             this.hand = hand;
             this.held = held;
             this.blockEntity = blockEntity;
+            this.mode = player.gameMode.getGameModeForPlayer();
             this.id = id;
             this.binding = binding;
         }

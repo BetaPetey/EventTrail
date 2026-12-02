@@ -23,6 +23,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.apache.logging.log4j.LogManager;
 
@@ -85,7 +86,8 @@ public final class CreateMobSpawnersActions {
             Packet packet = PACKET.get();
             if (packet == null || !packet.valid || !(level instanceof ServerLevel serverLevel)
                     || player != packet.player || serverLevel != packet.player.serverLevel()
-                    || !packet.pos.equals(pos) || !eligible(packet.player) || packet.interactions >= 2) return null;
+                    || !packet.pos.equals(pos) || !eligible(packet.player) || packet.interactions >= 2
+                    || packet.mode != packet.player.gameMode.getGameModeForPlayer()) return null;
 
             AuditBlockLocations.Frame frame = AuditBlockLocations.capture(level, pos).orElse(null);
             if (frame == null || !frame.isCurrent() || !EventTrailManager.getInstance().admitCapture()) return null;
@@ -203,6 +205,7 @@ public final class CreateMobSpawnersActions {
             ServerPlayer player = interaction.packet.player;
             Move move = interaction.move;
             if (!enabled(player) || player.serverLevel() != interaction.level
+                    || interaction.packet.mode != player.gameMode.getGameModeForPlayer()
                     || !ContainerTransactionRecordingPolicy.enabled(move.direction())) return;
             var location = interaction.frame.currentLocation().orElse(null);
             if (location == null) return;
@@ -245,7 +248,7 @@ public final class CreateMobSpawnersActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -278,12 +281,14 @@ public final class CreateMobSpawnersActions {
     public static final class Packet {
         private final ServerPlayer player;
         private final BlockPos pos;
+        private final GameType mode;
         private boolean valid = true;
         private int interactions;
 
         private Packet(ServerPlayer player, BlockPos pos) {
             this.player = player;
             this.pos = pos;
+            this.mode = player.gameMode.getGameModeForPlayer();
         }
     }
 

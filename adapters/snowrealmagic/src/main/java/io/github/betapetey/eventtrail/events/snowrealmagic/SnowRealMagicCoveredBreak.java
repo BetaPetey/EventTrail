@@ -19,6 +19,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SnowLayerBlock;
@@ -111,7 +112,8 @@ public final class SnowRealMagicCoveredBreak {
                 return;
             }
             var physical = action.frame.currentLocation().orElse(null);
-            if (physical == null || !enabled(action.player)) return;
+            if (physical == null || !enabled(action.player)
+                    || action.mode != action.player.gameMode.getGameModeForPlayer()) return;
             var actor = NeoForgePlayerProvenance.capture(
                     action.player, ActorProvenance.Causality.DIRECT, AdapterKey.SNOW_REAL_MAGIC.modId()).orElse(null);
             if (actor == null) return;
@@ -131,7 +133,7 @@ public final class SnowRealMagicCoveredBreak {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -160,6 +162,7 @@ public final class SnowRealMagicCoveredBreak {
         final ServerLevel level;
         final BlockPos pos;
         final AuditBlockLocations.Frame frame;
+        final GameType mode;
         final long when;
         boolean valid = true;
         BlockState covered;
@@ -170,6 +173,7 @@ public final class SnowRealMagicCoveredBreak {
             this.level = level;
             this.pos = pos;
             this.frame = frame;
+            this.mode = player.gameMode.getGameModeForPlayer();
             this.when = when;
         }
     }

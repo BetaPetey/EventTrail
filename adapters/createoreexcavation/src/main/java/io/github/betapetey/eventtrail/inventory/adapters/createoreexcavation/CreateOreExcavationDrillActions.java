@@ -26,6 +26,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.apache.logging.log4j.LogManager;
 
@@ -75,6 +76,7 @@ public final class CreateOreExcavationDrillActions {
             Interaction action = packet.finished;
             if (PACKET.get() != packet || !completed || !packet.valid || INTERACTION.get() != null
                     || action == null || !enabled(packet.player) || packet.player.serverLevel() != packet.level
+                    || packet.mode != packet.player.gameMode.getGameModeForPlayer()
                     || !ContainerTransactionRecordingPolicy.enabled(action.move.direction())) return;
             AuditLocation location = action.frame.currentLocation().orElse(null);
             if (location == null || !packet.valid) return;
@@ -114,7 +116,8 @@ public final class CreateOreExcavationDrillActions {
         if (packet == null || !packet.valid) return null;
         try {
             if (!(level instanceof ServerLevel serverLevel) || packet.player != player || packet.level != serverLevel
-                    || packet.player.serverLevel() != serverLevel || !eligible(packet.player)) return null;
+                    || packet.player.serverLevel() != serverLevel || !eligible(packet.player)
+                    || packet.mode != packet.player.gameMode.getGameModeForPlayer()) return null;
             if (packet.finished != null) {
                 packet.valid = false;
                 return null;
@@ -239,7 +242,7 @@ public final class CreateOreExcavationDrillActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -263,6 +266,7 @@ public final class CreateOreExcavationDrillActions {
         private final ServerPlayer player;
         private final ServerLevel level;
         private final InteractionHand hand;
+        private final GameType mode;
         private boolean valid = true;
         private Interaction finished;
 
@@ -270,6 +274,7 @@ public final class CreateOreExcavationDrillActions {
             this.player = player;
             this.level = level;
             this.hand = hand;
+            this.mode = player.gameMode.getGameModeForPlayer();
         }
     }
 

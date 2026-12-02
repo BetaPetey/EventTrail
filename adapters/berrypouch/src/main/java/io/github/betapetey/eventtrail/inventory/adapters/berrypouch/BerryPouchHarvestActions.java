@@ -10,7 +10,9 @@ import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.CommittedItemPickupEvidence;
 import io.github.betapetey.eventtrail.events.evidence.ItemPickupEvidenceNormalizer;
+import io.github.betapetey.eventtrail.events.platform.CreativeStoreMoves;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
@@ -21,6 +23,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayList;
@@ -131,22 +134,58 @@ public final class BerryPouchHarvestActions {
         Click click = CLICK.get();
         Position position = berryPosition(click);
         ItemStack before = null;
+        boolean creative = false;
+        long inventoryBefore = -1;
         try {
             if (position != null && inventory != null && inventory.player == click.player
                     && stack != null && !stack.isEmpty()) {
+                creative = click.player.gameMode.getGameModeForPlayer() == GameType.CREATIVE;
                 before = stack.copy();
+                if (creative && CreativeStoreMoves.hasRoomFor(inventory, InventoryItemIdentity.of(before))) {
+                    inventoryBefore = matchingInventoryCount(inventory, before);
+                }
             }
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
-            click.valid = false;
+            if (!creative) click.valid = false;
             failed("adapter:BerryPouchHarvestActions.inventory", failure);
         }
 
         boolean result = call.getAsBoolean();
-        if (before != null) {
+        if (inventoryBefore >= 0) {
+            measureCreativeInventoryGain(click, position, inventory, before, inventoryBefore, stack);
+        } else if (!creative && before != null) {
             measureBerryGain(click, position, before, stack, Destination.INVENTORY,
                     "adapter:BerryPouchHarvestActions.inventory");
         }
         return result;
+    }
+
+    private static void measureCreativeInventoryGain(Click click, Position position, Inventory inventory,
+                                                     ItemStack before, long inventoryBefore, ItemStack remainder) {
+        try {
+            // The creative add may empty the offer even after only part of it fitted.
+            long gain = matchingInventoryCount(inventory, before) - inventoryBefore;
+            if (gain <= 0) return;
+            click.inventoryChanged = true;
+            long removed = (long) before.getCount() - remainder.getCount();
+            if (gain <= removed && removed <= before.getCount()
+                    && (remainder.isEmpty() || ItemStack.isSameItemSameComponents(before, remainder))) {
+                addEntry(click, position, Destination.INVENTORY, before.copyWithCount((int) gain));
+            }
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            failed("adapter:BerryPouchHarvestActions.inventory", failure);
+        }
+    }
+
+    private static long matchingInventoryCount(Inventory inventory, ItemStack offered) {
+        long count = 0;
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            ItemStack stack = inventory.getItem(slot);
+            if (!stack.isEmpty() && ItemStack.isSameItemSameComponents(stack, offered)) {
+                count += stack.getCount();
+            }
+        }
+        return count;
     }
 
     private static Position berryPosition(Click click) {
@@ -216,7 +255,7 @@ public final class BerryPouchHarvestActions {
             if (!click.valid || click.current != null || click.entries.isEmpty()
                     || !EventTrailConfig.TRACK_ITEM_PICKUPS.get() || click.player.serverLevel() != click.level
                     || click.player.isRemoved() || !NeoForgePlayerProvenance.isAdmittedPlayer(click.player)
-                    || !enabled(click.player)) return;
+                    || !enabled(click.player) || click.mode != click.player.gameMode.getGameModeForPlayer()) return;
 
             ActionRecordBatch.collect(EventTrailManager.getInstance()::tryLogAll, batch -> {
                 for (Entry entry : click.entries) {
@@ -260,7 +299,7 @@ public final class BerryPouchHarvestActions {
     private static boolean eligible(ServerPlayer player) {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
-                && !player.isSpectator() && !player.isCreative()
+                && !player.isSpectator()
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
@@ -284,6 +323,7 @@ public final class BerryPouchHarvestActions {
         final ServerPlayer player;
         final ServerLevel level;
         final ItemStack held;
+        final GameType mode;
         final long when;
         final List<Entry> entries = new ArrayList<>();
         boolean valid = true;
@@ -294,6 +334,7 @@ public final class BerryPouchHarvestActions {
             this.player = player;
             this.level = level;
             this.held = held;
+            this.mode = player.gameMode.getGameModeForPlayer();
             this.when = when;
         }
     }
