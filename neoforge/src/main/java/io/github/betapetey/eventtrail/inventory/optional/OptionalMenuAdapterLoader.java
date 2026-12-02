@@ -136,7 +136,7 @@ public final class OptionalMenuAdapterLoader {
                     AdapterKey.RFTOOLS_STORAGE,
                     "rftoolsstorage", "RFTools Storage scanner", "1.21-6.0.5",
                     Map.of("rftoolsbase", "1.21-6.0.11", "mcjtylib", "1.21-9.0.21"),
-                    "Exact RFTools Storage 6.0.5 placed scanner existing-item delivery",
+                    "Exact RFTools Storage 6.0.5 placed and tablet-opened scanner existing-item delivery and grid-crafting ingredient withdrawal",
                     Set.of("mcjty.rftoolsstorage.modules.scanner.blocks.StorageScannerContainer"), false,
                     "rftoolsstorage-", "io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsStorageMenuAdapter"),
             new AdapterSpec(

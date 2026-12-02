@@ -110,6 +110,7 @@ io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageM
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageMobileMenuAccess	refinedstorage	refinedstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStoragePhysicalMenuAccess	refinedstorage	refinedstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageTransactionBridge	refinedstorage	refinedstorage	support
+io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsCraftOperations	rftools	rftoolsstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsMenuCarrier	rftools	rftoolsstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsScannerBinding	rftools	rftoolsstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.rftools.RftoolsScannerCarrier	rftools	rftoolsstorage	support
@@ -295,6 +296,8 @@ io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageMenuMixin	pocket
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStoragePacketMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedClickEventMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin
 io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin
+io.github.betapetey.eventtrail.mixin.rftools.RftoolsCraftGridMixin	rftools	rftoolsstorage	mixin
+io.github.betapetey.eventtrail.mixin.rftools.RftoolsCraftSourceMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsRequestPacketMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMenuMixin	rftools	rftoolsstorage	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsScannerMixin	rftools	rftoolsstorage	mixin

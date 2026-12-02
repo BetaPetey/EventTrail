@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import mcjty.lib.container.GenericItemHandler;
 import mcjty.rftoolsstorage.modules.scanner.StorageScannerModule;
+import mcjty.rftoolsstorage.modules.scanner.blocks.RemoteStorageScannerContainer;
 import mcjty.rftoolsstorage.modules.scanner.blocks.StorageScannerContainer;
 import mcjty.rftoolsstorage.modules.scanner.blocks.StorageScannerTileEntity;
 import net.minecraft.core.BlockPos;
@@ -20,7 +21,7 @@ import net.neoforged.neoforge.items.wrapper.InvWrapper;
 import java.util.Optional;
 import java.util.UUID;
 
-/** The current placed scanner is a proxy endpoint; underlying inventories are never snapshotted. */
+/** The current scanner is a proxy endpoint for both placed and tablet-opened menus. */
 public final class RftoolsScannerBinding {
     final ServerPlayer player;
     final StorageScannerContainer menu;
@@ -28,6 +29,7 @@ public final class RftoolsScannerBinding {
     final GenericItemHandler items;
     final Inventory inventory;
     final ServerLevel level;
+    final boolean remote;
     final BlockPos nativePosition;
     private final long generation;
     private final long loadEpoch;
@@ -35,24 +37,32 @@ public final class RftoolsScannerBinding {
     private final AuditBlockLocations.Frame frame;
     private boolean valid = true;
     private RftoolsScannerBinding(ServerPlayer player, StorageScannerContainer menu, StorageScannerTileEntity scanner,
-            AuditBlockLocations.Frame frame) {
+            ServerLevel level, boolean remote, AuditBlockLocations.Frame frame) {
         this.player = player; this.menu = menu; this.scanner = scanner; this.items = scanner.getItems(); this.inventory = player.getInventory();
-        this.level = player.serverLevel(); this.nativePosition = scanner.getBlockPos().immutable(); this.frame = frame;
+        this.level = level; this.remote = remote; this.nativePosition = scanner.getBlockPos().immutable(); this.frame = frame;
         this.generation = UniversalContainerTracker.runtimeGeneration(); var carrier = (RftoolsScannerCarrier)scanner;
         this.loadEpoch = carrier.eventtrail$rftoolsLoadEpoch(); this.runtimeIdentity = carrier.eventtrail$rftoolsRuntimeIdentity();
     }
+    static boolean exactMenu(Object menu) {
+        return menu != null && (menu.getClass() == StorageScannerContainer.class
+                || menu.getClass() == RemoteStorageScannerContainer.class);
+    }
     static Optional<RftoolsScannerBinding> capture(ServerPlayer player, StorageScannerContainer menu, BlockPos pos, StorageScannerTileEntity scanner) {
-        if (!RftoolsScannerOperations.human(player) || menu == null || menu.getClass() != StorageScannerContainer.class
+        if (!RftoolsScannerOperations.human(player) || !exactMenu(menu)
                 || scanner == null) return Optional.empty();
         if (scanner.getClass() != StorageScannerTileEntity.class || !(scanner instanceof RftoolsScannerCarrier)) {
             // GF-WARNINGS (B48): the exact scanner menu (match answers SUPPORTED) on a scanner of another shape.
             RecordingGaps.bindingShapeFailed(AdapterKey.RFTOOLS_STORAGE, "adapter:RftoolsScannerBinding.capture");
             return Optional.empty();
         }
-        if (scanner.getLevel() != player.serverLevel() || !scanner.getBlockPos().equals(pos)
+        boolean remote = menu.getClass() == RemoteStorageScannerContainer.class;
+        if (!(scanner.getLevel() instanceof ServerLevel scannerLevel)
+                || (remote ? scanner.isDummy() : scannerLevel != player.serverLevel())
+                || !scanner.getBlockPos().equals(pos)
                 || menu.getBe() != scanner || menu.getPlayer() != player || !menu.getPos().equals(pos)) return Optional.empty();
-        return AuditBlockLocations.capture(player.serverLevel(), pos).filter(RftoolsScannerBinding::stationaryFrame)
-                .map(frame -> new RftoolsScannerBinding(player, menu, scanner, frame)).filter(RftoolsScannerBinding::currentOwner);
+        return AuditBlockLocations.capture(scannerLevel, pos).filter(RftoolsScannerBinding::stationaryFrame)
+                .map(frame -> new RftoolsScannerBinding(player, menu, scanner, scannerLevel, remote, frame))
+                .filter(RftoolsScannerBinding::currentOwner);
     }
     /**
      * The RFTools Storage hooks (reload epoch, menu binding, request and delivery) run only while the RFTOOLS_STORAGE
@@ -71,15 +81,17 @@ public final class RftoolsScannerBinding {
         if (!valid) return false;
         var carrier = (RftoolsScannerCarrier)scanner;
         valid = scannerHooksRunning() && !RftoolsScannerOperations.disabled() && RftoolsScannerOperations.human(player)
-                && player.level() == level && player.getInventory() == inventory && generation == UniversalContainerTracker.runtimeGeneration()
+                && (remote || player.level() == level) && player.getInventory() == inventory
+                && generation == UniversalContainerTracker.runtimeGeneration()
                 && loadEpoch != Long.MAX_VALUE && loadEpoch == carrier.eventtrail$rftoolsLoadEpoch()
                 && runtimeIdentity != null && runtimeIdentity.equals(carrier.eventtrail$rftoolsRuntimeIdentity())
                 && !scanner.isRemoved() && scanner.getLevel() == level && scanner.getBlockPos().equals(nativePosition)
                 && level.hasChunkAt(nativePosition) && level.getBlockEntity(nativePosition) == scanner && scanner.getItems() == items
                 && scanner.getBlockState().getBlock() == StorageScannerModule.STORAGE_SCANNER.block().get()
                 && menu.getBe() == scanner && menu.getPlayer() == player && menu.getPos().equals(nativePosition)
-                && menu.getType() == StorageScannerModule.CONTAINER_STORAGE_SCANNER.get()
-                && scanner.canPlayerAccess(player) && stationaryFrame(frame);
+                && (remote ? !scanner.isDummy() && menu.getType() == StorageScannerModule.CONTAINER_STORAGE_SCANNER_REMOTE.get()
+                           : menu.getType() == StorageScannerModule.CONTAINER_STORAGE_SCANNER.get() && scanner.canPlayerAccess(player))
+                && stationaryFrame(frame);
         return valid;
     }
     public boolean current() {
@@ -97,7 +109,7 @@ public final class RftoolsScannerBinding {
     }
     /** Exact native owner layout; visible ghost/player slots grant no storage custody. */
     static boolean nativeMenu(StorageScannerContainer menu, ServerPlayer player, GenericItemHandler items) {
-        if (menu == null || menu.getClass() != StorageScannerContainer.class || player == null || items == null
+        if (!exactMenu(menu) || player == null || items == null
                 || menu.getPlayer() != player || menu.getInventory("container") != items || items.getSlots() != 3 || menu.slots.size() != 48
                 || !(menu.getInventory("player") instanceof InvWrapper inventory) || inventory.getClass() != InvWrapper.class
                 || inventory.getInv() != player.getInventory()) return false;
@@ -108,14 +120,14 @@ public final class RftoolsScannerBinding {
         if (!current()) return Optional.empty();
         return frame.currentLocation().map(location -> new ContainerTarget(location.dimensionId().toString(),
                 location.position().getX(), location.position().getY(), location.position().getZ(), "Storage Scanner",
-                AccessKind.WIRED_NETWORK, BackingContextKind.PROXY,
+                remote ? AccessKind.WIRELESS_NETWORK : AccessKind.WIRED_NETWORK, BackingContextKind.PROXY,
                 backingKey(level.dimension().location().toString(), nativePosition, runtimeIdentity, generation, loadEpoch)));
     }
     static String backingKey(String dimension, BlockPos pos, UUID identity, long generation, long epoch) {
         return "rftoolsstorage:1.21-6.0.5:scanner|" + dimension + '|' + pos.getX() + ',' + pos.getY() + ',' + pos.getZ()
                 + '|' + identity + '|' + generation + '|' + epoch;
     }
-    /** This exact scanner contract admits ordinary placed access only, never moving-plot composition. */
+    /** Both menu types bind only to a stationary scanner. */
     static boolean stationaryFrame(AuditBlockLocations.Frame frame) {
         return frame != null && !frame.moving() && frame.isCurrent();
     }

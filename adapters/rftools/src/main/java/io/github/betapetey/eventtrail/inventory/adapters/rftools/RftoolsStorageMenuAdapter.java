@@ -6,7 +6,8 @@ import mcjty.rftoolsstorage.modules.scanner.blocks.StorageScannerContainer;
 import java.util.Optional;
 
 /**
- * Exact manual request extraction only; no buffer, crafting, remote-tablet or generic PROXY admission.
+ * Exact existing-item requests and grid-crafting ingredient withdrawals at placed and tablet-opened scanners.
+ * The buffer, crafting queue and Modular Storage grid stay outside this adapter.
  *
  * <p>Built on any installed RFTools Storage build (R1c). Known limitation on a changed build: if its scanner menu no
  * longer passes the binding's shape checks (for example the exact player inventory wrapper class), no binding is made
@@ -21,10 +22,10 @@ public final class RftoolsStorageMenuAdapter implements MenuTransactionAdapter {
     @Override public ObservationStrategy observationStrategy() { return ObservationStrategy.AUTHORITATIVE_OPERATION; }
     @Override public AdapterMatch match(MenuAdapterContext context) {
         if (context == null || !(context.menu() instanceof StorageScannerContainer)) return AdapterMatch.NO_MATCH;
-        return context.menu().getClass() == StorageScannerContainer.class ? AdapterMatch.SUPPORTED : AdapterMatch.AMBIGUOUS;
+        return RftoolsScannerBinding.exactMenu(context.menu()) ? AdapterMatch.SUPPORTED : AdapterMatch.AMBIGUOUS;
     }
     static Optional<RftoolsScannerBinding> current(MenuAdapterContext context) {
-        if (context == null || context.player() == null || context.menu() == null || context.menu().getClass() != StorageScannerContainer.class
+        if (context == null || context.player() == null || !RftoolsScannerBinding.exactMenu(context.menu())
                 || !(context.menu() instanceof RftoolsMenuCarrier carrier)) return Optional.empty();
         var binding = carrier.eventtrail$rftoolsBinding();
         return binding != null && binding.player == context.player() && binding.menu == context.menu() && binding.current()

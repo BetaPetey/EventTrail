@@ -175,7 +175,9 @@
     "reliquifiedtwilightforest.ReliquifiedClickEventMixin",
     "reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin",
     "bossesrise.BossesRiseStateBossDeathMixin",
-    "bossesrise.BossesRiseBossDeathMixin"
+    "bossesrise.BossesRiseBossDeathMixin",
+    "rftools.RftoolsCraftGridMixin",
+    "rftools.RftoolsCraftSourceMixin"
   ],
   "injectors": {
     "defaultRequire": 0

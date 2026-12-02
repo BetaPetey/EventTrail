@@ -419,6 +419,8 @@ public final class HookCatalog {
                 "reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin");
         // Bosses'Rise (FU-288 F1): the two cancel-death steps that keep a boss's lethal hit for its finishing hit.
         one(rows, BOSSES_RISE, "bossesrise.BossesRiseStateBossDeathMixin", "bossesrise.BossesRiseBossDeathMixin");
+        // RFTools Storage: the scanner crafting grid command and its ingredient source (withdrawals at the scanner).
+        one(rows, RFTOOLS_STORAGE, "rftools.RftoolsCraftGridMixin", "rftools.RftoolsCraftSourceMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
