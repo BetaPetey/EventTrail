@@ -1347,7 +1347,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 try (Connection connection = connection();
                      Statement statement = connection.createStatement()) {
                     statement.setQueryTimeout(Math.max(1, queryTimeoutSeconds));
-                    return withActiveReadStatement(statement, () -> {
+                    return withActiveReadStatement(statement, Math.max(1, queryTimeoutSeconds), () -> {
                         try (ResultSet result = statement.executeQuery("SELECT 1")) {
                             if (!result.next()) {
                                 throw new SQLException("Database health query returned no result");
@@ -1364,7 +1364,28 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
     }
 
-    private <T> T withActiveReadStatement(Statement statement, CheckedSupplier<T> action) throws Exception {
+    /**
+     * sqlite-timeout-01: runs one read statement's work (execute and read its rows) under {@code seconds}, the time
+     * limit its caller just set with setQueryTimeout. MySQL and PostgreSQL leave the limit to the driver's query
+     * timeout; SQLite overrides this, because its driver's query timeout is a busy timeout only. Lookup and inspect
+     * reads, the explosion-part, high-water and newest-time reads and the status ping pass through here; no write
+     * does. Startup self-tests, schema, index and maintenance reads and the writer's own rereads do not (they are
+     * small or bounded).
+     */
+    protected <T> T runBoundedReadStatement(Statement statement, int seconds, Callable<T> work) throws Exception {
+        return work.call();
+    }
+
+    /** sqlite-timeout-01: sets the configured lookup time limit on a read statement and returns it. */
+    private static int lookupReadTimeLimit(Statement statement) throws SQLException {
+        int seconds = EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get();
+        statement.setQueryTimeout(seconds);
+        return seconds;
+    }
+
+    private <T> T withActiveReadStatement(Statement statement, int seconds, CheckedSupplier<T> unbounded)
+            throws Exception {
+        CheckedSupplier<T> action = () -> runBoundedReadStatement(statement, seconds, unbounded::get);
         ReadOperation operation = currentReadOperation.get();
         if (operation == null) return action.get();
 
@@ -4054,9 +4075,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             List<AuditRecord> entries = new ArrayList<>();
             try (Connection connection = connection();
                  PreparedStatement ps = connection.prepareStatement(query.sql())) {
-                ps.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+                int readLimitSeconds = lookupReadTimeLimit(ps);
                 bind(ps, query.params());
-                withActiveReadStatement(ps, () -> {
+                withActiveReadStatement(ps, readLimitSeconds, () -> {
                     try (ResultSet rs = ps.executeQuery()) {
                         while (rs.next()) entries.add(mapRow(rs));
                         return null;
@@ -4089,9 +4110,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         HighWaterParts highWater = buildHighWaterQuery();
         try (Connection connection = connection();
              PreparedStatement statement = connection.prepareStatement(highWater.sql)) {
-            statement.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+            int readLimitSeconds = lookupReadTimeLimit(statement);
             bind(statement, highWater.params);
-            return withActiveReadStatement(statement, () -> {
+            return withActiveReadStatement(statement, readLimitSeconds, () -> {
                 try (ResultSet result = statement.executeQuery()) {
                     return result.next() ? Math.max(0L, result.getLong(1)) : 0L;
                 }
@@ -4109,9 +4130,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         return runRead(() -> {
             try (Connection connection = connection();
                  PreparedStatement statement = connection.prepareStatement(newest.sql())) {
-                statement.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+                int readLimitSeconds = lookupReadTimeLimit(statement);
                 bind(statement, newest.params());
-                return withActiveReadStatement(statement, () -> {
+                return withActiveReadStatement(statement, readLimitSeconds, () -> {
                     try (ResultSet result = statement.executeQuery()) {
                         if (!result.next()) return java.util.OptionalLong.empty();
                         long value = result.getLong(1);
@@ -4163,9 +4184,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 long total;
                 String countSql = "SELECT COUNT(*) FROM " + tableName() + where.sql;
                 try (PreparedStatement count = connection.prepareStatement(countSql)) {
-                    count.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+                    int readLimitSeconds = lookupReadTimeLimit(count);
                     bind(count, where.params);
-                    total = withActiveReadStatement(count, () -> {
+                    total = withActiveReadStatement(count, readLimitSeconds, () -> {
                         try (ResultSet rs = count.executeQuery()) {
                             return rs.next() ? rs.getLong(1) : 0L;
                         }
@@ -4183,11 +4204,11 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     String selectSql = selectBase() + where.sql
                             + " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?";
                     try (PreparedStatement select = connection.prepareStatement(selectSql)) {
-                        select.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+                        int readLimitSeconds = lookupReadTimeLimit(select);
                         int i = bind(select, where.params);
                         select.setInt(i++, perPage);
                         select.setLong(i, offset);
-                        withActiveReadStatement(select, () -> {
+                        withActiveReadStatement(select, readLimitSeconds, () -> {
                             try (ResultSet rs = select.executeQuery()) {
                                 while (rs.next()) entries.add(mapRow(rs));
                                 return null;
@@ -4310,7 +4331,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     // A database cancel of this chunk rolls back to here only, so the scan's snapshot (taken by an
                     // earlier chunk) is kept for the page read (search-partial-f1-01 own check MINOR-1).
                     chunkSavepoint = connection.setSavepoint();
-                    rowsInChunk = withActiveReadStatement(chunk, () -> {
+                    rowsInChunk = withActiveReadStatement(chunk, chunkTimeoutSeconds, () -> {
                         int rows = 0;
                         try (ResultSet rs = executeCandidateChunk(connection, chunk)) {
                             while (rs.next()) {
@@ -4379,9 +4400,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             String selectSql = selectBase() + " WHERE id IN (" + placeholders(ids.size()) + ")"
                     + " ORDER BY timestamp DESC, id DESC";
             try (PreparedStatement select = connection.prepareStatement(selectSql)) {
-                select.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+                int readLimitSeconds = lookupReadTimeLimit(select);
                 bind(select, new ArrayList<>(ids));
-                withActiveReadStatement(select, () -> {
+                withActiveReadStatement(select, readLimitSeconds, () -> {
                     try (ResultSet rs = select.executeQuery()) {
                         while (rs.next()) entries.add(mapRow(rs));
                         return null;
@@ -4859,9 +4880,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             List<AuditRecord> entries = new ArrayList<>();
             try (Connection connection = connection();
                  PreparedStatement ps = connection.prepareStatement(sql)) {
-                ps.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+                int readLimitSeconds = lookupReadTimeLimit(ps);
                 bind(ps, params);
-                withActiveReadStatement(ps, () -> {
+                withActiveReadStatement(ps, readLimitSeconds, () -> {
                     try (ResultSet rs = ps.executeQuery()) {
                         while (rs.next()) entries.add(mapRow(rs));
                         return null;

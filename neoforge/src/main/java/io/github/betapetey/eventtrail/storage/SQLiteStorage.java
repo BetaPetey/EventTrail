@@ -9,9 +9,13 @@ import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.EventTrailFailure;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.sqlite.ProgressHandler;
 import org.sqlite.SQLiteConnection;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -20,8 +24,10 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 
 /** Default zero-configuration local file backend. */
@@ -241,6 +247,11 @@ public class SQLiteStorage extends AbstractJdbcStorage {
 
     @Override
     protected void beforePoolCreation() throws Exception {
+        if (!readDeadlinesSupported()) {
+            LOGGER.info("EventTrail: the loaded SQLite driver does not keep a progress handler per connection, so"
+                    + " SQLite searches cannot be stopped at their time limit on this driver; a long search runs"
+                    + " to its end");
+        }
         synchronousMode = EventTrailConfig.sqliteSynchronousMode();
         SQLiteFileOwnership owner = SQLiteFileOwnership.acquire(dbFile);
         fileOwnership = owner;
@@ -466,6 +477,116 @@ public class SQLiteStorage extends AbstractJdbcStorage {
 
     private static void restoreBusyTimeout(Connection connection) throws SQLException {
         connection.unwrap(SQLiteConnection.class).setBusyTimeout(5000);
+    }
+
+    /** SQLite virtual-machine steps between two deadline checks of a read (a check is one clock read). */
+    static final int READ_DEADLINE_CHECK_STEPS = 1_000;
+
+    /** Read deadline handlers registered and not yet cleared (test view: 0 when no read statement runs). */
+    private final AtomicInteger registeredReadDeadlines = new AtomicInteger();
+
+    /**
+     * sqlite-timeout-01 own check MAJOR-1: whether the loaded Xerial driver keeps a progress handler per connection,
+     * probed once per class load from the driver's own classes (no field is read or made accessible). The pinned
+     * 3.53.2.1 does: NativeDB declares the instance field {@code long progressHandler} that holds each connection's
+     * handler, and register_progress_handler/clear_progress_handler are NativeDB instance methods. An older driver
+     * allowed by the jar-in-jar range may keep one handler for the whole process; two overlapping reads would then
+     * share it and a clear under a running read could crash the JVM, so such a driver keeps the old behaviour (no read
+     * deadline). The probe never throws: anything unexpected reads as "not per connection".
+     */
+    private static final boolean DRIVER_KEEPS_PROGRESS_HANDLER_PER_CONNECTION = probePerConnectionProgressHandler();
+
+    static boolean probePerConnectionProgressHandler() {
+        try {
+            Class<?> nativeDb = Class.forName("org.sqlite.core.NativeDB", false,
+                    SQLiteConnection.class.getClassLoader());
+            Field handlerField = nativeDb.getDeclaredField("progressHandler");
+            if (handlerField.getType() != long.class || Modifier.isStatic(handlerField.getModifiers())) return false;
+            Method register = nativeDb.getMethod("register_progress_handler", int.class, ProgressHandler.class);
+            Method clear = nativeDb.getMethod("clear_progress_handler");
+            if (Modifier.isStatic(register.getModifiers()) || Modifier.isStatic(clear.getModifiers())) return false;
+            ProgressHandler.class.getMethod("setHandler", Connection.class, int.class, ProgressHandler.class);
+            ProgressHandler.class.getMethod("clearHandler", Connection.class);
+            return true;
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException notConfirmed) {
+            return false;
+        }
+    }
+
+    /** Package-private seam: whether reads get a deadline; tests force the fallback by overriding it. */
+    boolean readDeadlinesSupported() {
+        return DRIVER_KEEPS_PROGRESS_HANDLER_PER_CONNECTION;
+    }
+
+    /**
+     * sqlite-timeout-01 (Owner 9:11 PM 12-02: a search that times out must say plainly it did not finish). The Xerial
+     * driver's setQueryTimeout is a busy timeout only (JDBC3Statement.withConnectionTimeout sets the connection's busy
+     * timeout for the call), so a read busy in SQLite's own work, such as a COUNT or a sort over many rows, ran to its
+     * end however long that took. Here each lookup, inspect and status read statement's work gets a SQLite progress
+     * handler on its connection: once {@code seconds} (the limit the caller set with setQueryTimeout) has passed, the
+     * handler stops the statement (SQLITE_INTERRUPT) and the failure is reported as the read time limit
+     * (SQLTimeoutException, classed TIMEOUT), so a lookup shows "search did not finish" or, when a scan had already
+     * checked rows, its partial result. The handler is registered and cleared on the read worker's own thread, only
+     * around this statement's work, on a connection the read borrowed alone; no write passes through here. Once
+     * retired it never stops anything, even if clearing it failed. On a driver without per-connection progress
+     * handlers ({@link #readDeadlinesSupported()} false) the read runs as before, with no deadline.
+     */
+    @Override
+    protected <T> T runBoundedReadStatement(Statement statement, int seconds, java.util.concurrent.Callable<T> work)
+            throws Exception {
+        if (seconds <= 0 || !readDeadlinesSupported()) return work.call();
+        SQLiteConnection sqlite = statement.getConnection().unwrap(SQLiteConnection.class);
+        ReadDeadline deadline = new ReadDeadline(
+                System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(seconds));
+        try {
+            registeredReadDeadlines.incrementAndGet();
+            ProgressHandler.setHandler(sqlite, READ_DEADLINE_CHECK_STEPS, deadline);
+            return work.call();
+        } catch (Exception failure) {
+            if (!deadline.stopped()) throw failure;
+            throw new SQLTimeoutException("EventTrail SQLite read ran past its " + seconds
+                    + " s query time limit and was stopped", "HYT00", failure);
+        } finally {
+            deadline.retire();
+            try {
+                ProgressHandler.clearHandler(sqlite);
+            } catch (SQLException | RuntimeException clearFailure) {
+                // Retired above, so a handler left on the connection never stops a later statement.
+                LOGGER.warn("EventTrail SQLite read deadline could not be cleared from its connection ({})",
+                        EventTrailDiagnostics.safeFailureSummary(clearFailure));
+            }
+            registeredReadDeadlines.decrementAndGet();
+        }
+    }
+
+    int registeredReadDeadlinesForTest() {
+        return registeredReadDeadlines.get();
+    }
+
+    /** One read statement's deadline; called back by SQLite on the statement's own thread. */
+    private static final class ReadDeadline extends ProgressHandler {
+        private final long deadlineNanos;
+        private volatile boolean retired;
+        private volatile boolean stopped;
+
+        private ReadDeadline(long deadlineNanos) {
+            this.deadlineNanos = deadlineNanos;
+        }
+
+        @Override
+        protected int progress() {
+            if (retired || System.nanoTime() - deadlineNanos < 0L) return 0;
+            stopped = true;
+            return 1;
+        }
+
+        boolean stopped() {
+            return stopped;
+        }
+
+        void retire() {
+            retired = true;
+        }
     }
 
     private void verifyConnectionSettings(Connection connection) throws SQLException {
