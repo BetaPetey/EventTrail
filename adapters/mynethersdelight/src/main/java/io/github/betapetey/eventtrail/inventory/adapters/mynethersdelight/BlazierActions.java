@@ -2,6 +2,7 @@ package io.github.betapetey.eventtrail.inventory.adapters.mynethersdelight;
 
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.MissingAdapterMemberException;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
@@ -34,6 +35,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import org.apache.logging.log4j.LogManager;
 
 import java.lang.reflect.InaccessibleObjectException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
@@ -233,15 +235,23 @@ public final class BlazierActions {
 
     private static List<?> readItems(BlockEntity entity) {
         Class<?> owner = entity.getClass();
+        String descriptor = "()Lnet/minecraft/core/NonNullList;";
         try {
             var method = owner.getMethod("getItems");
-            if (!Modifier.isStatic(method.getModifiers()) && method.invoke(entity) instanceof List<?> items) {
+            if (Modifier.isStatic(method.getModifiers()) || !List.class.isAssignableFrom(method.getReturnType())) {
+                throw MissingAdapterMemberException.missing(owner.getName(), "getItems", descriptor, null);
+            }
+            if (method.invoke(entity) instanceof List<?> items) {
                 return items;
             }
             throw new IllegalStateException("Blazier getItems() is not an instance list reader");
-        } catch (ReflectiveOperationException | InaccessibleObjectException | LinkageError failure) {
-            // The item list is optional evidence. Its read failure must leave the adapter's other actions available.
-            throw new IllegalStateException("Could not read Blazier getItems()", failure);
+        } catch (NoSuchMethodException failure) {
+            throw MissingAdapterMemberException.missing(owner.getName(), "getItems", descriptor, failure);
+        } catch (IllegalAccessException | InaccessibleObjectException failure) {
+            throw MissingAdapterMemberException.inaccessible(owner.getName(), "getItems", descriptor, failure);
+        } catch (InvocationTargetException failure) {
+            // A failure inside the mod's getter skips this action. Member failures reach the adapter fail-safe.
+            throw new IllegalStateException("Could not read Blazier getItems()", failure.getTargetException());
         }
     }
 
