@@ -9,6 +9,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.function.Consumer;
@@ -26,6 +28,16 @@ public class EventTrailConfig {
      * unless an administrator adds it; an absent key means {@code auto}.
      */
     public static final String PERMISSIONS_SOURCE_KEY = "permissions.source";
+    /** Operator level the operator check needs for every EventTrail permission except purge. */
+    public static final String OPERATOR_LEVEL_SETTING = "permissions.operatorLevel";
+    /** Operator level the operator check needs for purge; never lower than the general level. */
+    public static final String PURGE_OPERATOR_LEVEL_SETTING = "permissions.purgeOperatorLevel";
+    public static final int DEFAULT_OPERATOR_LEVEL = 3;
+    public static final int DEFAULT_PURGE_OPERATOR_LEVEL = 4;
+    /** The lowest operator level either setting accepts: level 0 would let every player in. */
+    public static final int MIN_OPERATOR_LEVEL = 1;
+    /** Minecraft's highest operator level. */
+    public static final int MAX_OPERATOR_LEVEL = 4;
 
     /** SQLite committed-transaction durability; neither mode persists the in-memory queue. */
     public enum SQLiteSynchronousMode { FULL, NORMAL }
@@ -33,7 +45,12 @@ public class EventTrailConfig {
     private static volatile SQLiteSynchronousMode sqliteSynchronous = SQLiteSynchronousMode.FULL;
     private static volatile String permissionsSource;
 
-    public static final IntValue LOG_RETENTION_DAYS = new IntValue("retention.days", 90, 0, 36500);
+    /**
+     * History is deleted by this value, so a value that is not a whole number stops the start instead of becoming
+     * the default (the file is left as the admin wrote it). Whole numbers keep their clamp: below 0 is 0 (keep
+     * everything), above 36500 is 36500.
+     */
+    public static final IntValue LOG_RETENTION_DAYS = new IntValue("retention.days", 90, 0, 36500, true);
     public static final BooleanValue RETENTION_RECLAIM_ENABLED =
             new BooleanValue("retention.reclaim.enabled", true);
     public static final IntValue PAGE_SIZE = new IntValue("inspect.pageSize", 5, 1, 50);
@@ -44,6 +61,14 @@ public class EventTrailConfig {
                     DEFAULT_LOOKUP_MAX_DAYS_WITHOUT_EXTENDED_PERMISSION,
                     0,
                     MAX_LOOKUP_DAYS_WITHOUT_EXTENDED_PERMISSION);
+    /*
+     * Who the operator check lets in, so a bad value is refused instead of clamped:
+     * a typo must never quietly lower a level, and 0 (every player) is never accepted.
+     */
+    public static final ValidatedIntValue OPERATOR_LEVEL = new ValidatedIntValue(
+            OPERATOR_LEVEL_SETTING, DEFAULT_OPERATOR_LEVEL, MIN_OPERATOR_LEVEL, MAX_OPERATOR_LEVEL);
+    public static final ValidatedIntValue PURGE_OPERATOR_LEVEL = new ValidatedIntValue(
+            PURGE_OPERATOR_LEVEL_SETTING, DEFAULT_PURGE_OPERATOR_LEVEL, MIN_OPERATOR_LEVEL, MAX_OPERATOR_LEVEL);
 
     public static final BooleanValue TRACK_MULTI_BLOCK_PLACE = new BooleanValue("recording.blocks.multiPlace.enabled", true);
     public static final BooleanValue TRACK_EXPLOSIONS = new BooleanValue("recording.blocks.explosions.enabled", true);
@@ -129,6 +154,12 @@ public class EventTrailConfig {
         SQLiteSynchronousMode selectedSynchronous = parseSQLiteSynchronousMode(
                 props.getProperty(SQLITE_SYNCHRONOUS_KEY, SQLiteSynchronousMode.FULL.name()));
         ValidatedTlsFiles tlsFiles = validateActiveTlsSettings(configPath, props, selectedBackend);
+        int operatorLevel = OPERATOR_LEVEL.parse(props);
+        int purgeOperatorLevel = PURGE_OPERATOR_LEVEL.parse(props);
+        if (purgeOperatorLevel < operatorLevel) {
+            throw new EventTrailConfigException(PURGE_OPERATOR_LEVEL_SETTING + " must not be lower than "
+                    + OPERATOR_LEVEL_SETTING + ".");
+        }
 
         LOOKUP_MAX_DAYS_WITHOUT_EXTENDED_PERMISSION.load(props);
         for (IntValue value : INT_VALUES) value.load(props);
@@ -140,9 +171,34 @@ public class EventTrailConfig {
                 DATABASE_BACKEND.get(), DATABASE_SERVER_ID.get()));
         sqliteSynchronous = selectedSynchronous;
         permissionsSource = props.getProperty(PERMISSIONS_SOURCE_KEY);
+        OPERATOR_LEVEL.set(operatorLevel);
+        PURGE_OPERATOR_LEVEL.set(purgeOperatorLevel);
         mysqlSslCaPath = tlsFiles.mysqlCaFile();
         postgresqlSslCaPath = tlsFiles.postgresqlCaFile();
         publish(props, mover);
+        for (String warning : operatorLevelWarnings(operatorLevel, purgeOperatorLevel)) {
+            LOGGER.warn("{}", warning);
+        }
+    }
+
+    /**
+     * The start-up warnings for operator levels set below their defaults (general 3, purge 4), one per such
+     * level, in that order; empty when neither is. Such a level is accepted, but the operator check then lets
+     * in operators the default would keep out.
+     */
+    static List<String> operatorLevelWarnings(int operatorLevel, int purgeOperatorLevel) {
+        List<String> warnings = new ArrayList<>(2);
+        if (operatorLevel < DEFAULT_OPERATOR_LEVEL) {
+            warnings.add(OPERATOR_LEVEL_SETTING + " is " + operatorLevel + ", below its default of "
+                    + DEFAULT_OPERATOR_LEVEL + ": when the operator check decides, operators of level "
+                    + operatorLevel + " or higher can use EventTrail.");
+        }
+        if (purgeOperatorLevel < DEFAULT_PURGE_OPERATOR_LEVEL) {
+            warnings.add(PURGE_OPERATOR_LEVEL_SETTING + " is " + purgeOperatorLevel + ", below its default of "
+                    + DEFAULT_PURGE_OPERATOR_LEVEL + ": when the operator check decides, operators of level "
+                    + purgeOperatorLevel + " or higher can purge EventTrail history.");
+        }
+        return List.copyOf(warnings);
     }
 
     public static String mysqlSslCaFileForConnection() {
@@ -267,6 +323,8 @@ public class EventTrailConfig {
         props.putAll(existing);
         props.setProperty(SQLITE_SYNCHRONOUS_KEY, sqliteSynchronous.name());
         LOOKUP_MAX_DAYS_WITHOUT_EXTENDED_PERMISSION.write(props);
+        OPERATOR_LEVEL.write(props);
+        PURGE_OPERATOR_LEVEL.write(props);
         for (IntValue value : INT_VALUES) value.write(props);
         for (BooleanValue value : BOOL_VALUES) value.write(props);
         for (StringValue value : STRING_VALUES) value.write(props);
@@ -353,13 +411,19 @@ public class EventTrailConfig {
         private final int def;
         private final int min;
         private final int max;
+        private final boolean refuseUnreadable;
         private int value;
 
         IntValue(String key, int def, int min, int max) {
+            this(key, def, min, max, false);
+        }
+
+        IntValue(String key, int def, int min, int max, boolean refuseUnreadable) {
             this.key = key;
             this.def = def;
             this.min = min;
             this.max = max;
+            this.refuseUnreadable = refuseUnreadable;
             this.value = def;
         }
 
@@ -373,18 +437,51 @@ public class EventTrailConfig {
 
         String key() { return key; }
 
+        /**
+         * An absent key is the default; a whole number is clamped to min..max. A value that is not a whole number
+         * becomes the default, or, for a setting that refuses unreadable values, stops the load with the key and
+         * the value named.
+         */
         int normalize(String raw) {
+            if (raw == null) return def;
             try {
-                int parsed = Integer.parseInt(raw == null ? String.valueOf(def) : raw.trim());
+                int parsed = Integer.parseInt(raw.trim());
                 return Math.max(min, Math.min(max, parsed));
             } catch (NumberFormatException e) {
+                if (refuseUnreadable) throw unreadable(raw);
                 return def;
             }
+        }
+
+        private EventTrailConfigException unreadable(String raw) {
+            // A whole number too large for the setting cannot be parsed either; it is named as out of range.
+            String what = raw.trim().matches("[+-]?[0-9]+") ? "not a whole number in range" : "not a whole number of days";
+            return new EventTrailConfigException(key + " is set to \"" + shownValue(raw)
+                    + "\", which is " + what + ". EventTrail will not start until " + key
+                    + " is a whole number from " + min + " to " + max + " (0 keeps all history); "
+                    + CONFIG_FILE_NAME + " was left unchanged and no history was deleted.");
         }
 
         void write(Properties props) {
             props.setProperty(key, String.valueOf(value));
         }
+    }
+
+    /**
+     * A setting's value as shown in a refusal, at most 40 characters. Control and invisible format characters
+     * (such as a right-to-left override), line and paragraph separators and lone surrogates show as '?'.
+     */
+    static String shownValue(String raw) {
+        StringBuilder shown = new StringBuilder();
+        raw.codePoints().limit(40).forEach(c -> shown.appendCodePoint(hiddenInLog(c) ? '?' : c));
+        if (raw.codePointCount(0, raw.length()) > 40) shown.append("...");
+        return shown.toString();
+    }
+
+    private static boolean hiddenInLog(int codePoint) {
+        int type = Character.getType(codePoint);
+        return Character.isISOControl(codePoint) || type == Character.FORMAT || type == Character.LINE_SEPARATOR
+                || type == Character.PARAGRAPH_SEPARATOR || type == Character.SURROGATE;
     }
 
     public static final class BooleanValue {
@@ -436,11 +533,13 @@ public class EventTrailConfig {
         }
 
         void load(Properties props) {
+            value = parse(props);
+        }
+
+        /** The value {@code props} gives (the default when absent), without applying it; a bad value throws. */
+        int parse(Properties props) {
             String raw = props.getProperty(key);
-            if (raw == null) {
-                value = def;
-                return;
-            }
+            if (raw == null) return def;
 
             String normalized = raw.trim();
             if (normalized.isEmpty()
@@ -454,7 +553,15 @@ public class EventTrailConfig {
                 throw invalidValue();
             }
             if (parsed < min || parsed > max) throw invalidValue();
-            value = parsed;
+            return parsed;
+        }
+
+        /** Applies a value {@link #parse(Properties)} has already accepted; a value outside min..max is refused. */
+        void set(int accepted) {
+            if (accepted < min || accepted > max) {
+                throw new IllegalArgumentException(key + " must be from " + min + " to " + max + ", not " + accepted);
+            }
+            value = accepted;
         }
 
         void write(Properties props) {

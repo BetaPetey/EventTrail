@@ -44,9 +44,13 @@ import java.util.function.Supplier;
  * node's default. Under FTB Ranks, a value a rank sets for exactly that node
  * decides and any other node uses the operator check. Without any of them,
  * EventTrail uses Minecraft's operator permissions so the mod remains usable
- * on servers without a permissions plugin. Non-player fallback is limited to
- * positively identified server-console and RCON sources, whichever source is
- * chosen.</p>
+ * on servers without a permissions plugin. The operator check needs both the
+ * player's own operator level and the command source's own permission level to
+ * be at least the configured level: by default 3 for every node and 4 for purge
+ * ({@code permissions.operatorLevel} and {@code permissions.purgeOperatorLevel}),
+ * so a command run as a player by someone else gains no level. Non-player
+ * fallback is limited to positively identified server-console and RCON
+ * sources, whichever source is chosen.</p>
  *
  * <p>Before a source is chosen for the server run, player checks fail closed.
  * A LuckPerms or NeoForge-handler query that fails is denied. An FTB Ranks
@@ -234,12 +238,24 @@ public final class EventTrailPermissions {
         /** FTB Ranks' value for exactly this node; UNDEFINED when it has none, the query failed or its bridge is off. */
         Result ftbRanks(String node);
 
-        /** Today's operator answer for this player. */
-        boolean operator();
+        /**
+         * The operator check: whether both the command source's own permission level and the player's own
+         * operator level are at least {@code level}.
+         */
+        boolean hasOperatorLevel(int level);
     }
 
-    /** The exact-node decision for a real player under {@code chosen}. */
+    /** The exact-node decision for a real player under {@code chosen}, with the configured operator levels. */
     static boolean decideExact(EventTrailPermissionSelection.Selection chosen, PlayerQueries queries, String node) {
+        return decideExact(chosen, queries, node, EventTrailOpFallback.Levels.configured());
+    }
+
+    /**
+     * The exact-node decision for a real player under {@code chosen}. Where the operator check decides
+     * (no permission mod, or a node FTB Ranks has no value for), the node needs {@code levels}' level for it.
+     */
+    static boolean decideExact(EventTrailPermissionSelection.Selection chosen, PlayerQueries queries, String node,
+                               EventTrailOpFallback.Levels levels) {
         if (chosen == null || queries == null || node == null) return false;
         return switch (chosen.source()) {
             case LUCKPERMS -> chosen.viaNeoForgeApi()
@@ -249,17 +265,28 @@ public final class EventTrailPermissions {
             case NEOFORGE_HANDLER -> neoForgeAnswer(queries, node);
             case FTB_RANKS -> {
                 Result value = queries.ftbRanks(node);
-                yield value == Result.UNDEFINED ? queries.operator() : value == Result.TRUE;
+                yield value == Result.UNDEFINED ? operatorCheck(queries, node, levels) : value == Result.TRUE;
             }
             case OPERATOR -> evaluateExactPermission(EventTrailOpFallback.SourceKind.PLAYER,
-                    Result.UNDEFINED, false, queries.operator());
+                    Result.UNDEFINED, false, operatorCheck(queries, node, levels));
         };
+    }
+
+    /** The operator check for {@code node}: the source's and the player's own level against the level it needs. */
+    private static boolean operatorCheck(PlayerQueries queries, String node, EventTrailOpFallback.Levels levels) {
+        return levels != null && queries.hasOperatorLevel(levels.requiredFor(node));
     }
 
     /** The root is visible when the root node or any public command node is granted. */
     static boolean decideRoot(EventTrailPermissionSelection.Selection chosen, PlayerQueries queries) {
-        if (decideExact(chosen, queries, EventTrailPermissionNodes.ROOT_PERMISSION)) return true;
-        return Arrays.stream(ROOT_NODES).anyMatch(node -> decideExact(chosen, queries, node));
+        return decideRoot(chosen, queries, EventTrailOpFallback.Levels.configured());
+    }
+
+    /** As {@link #decideRoot(EventTrailPermissionSelection.Selection, PlayerQueries)} with these operator levels. */
+    static boolean decideRoot(EventTrailPermissionSelection.Selection chosen, PlayerQueries queries,
+                              EventTrailOpFallback.Levels levels) {
+        if (decideExact(chosen, queries, EventTrailPermissionNodes.ROOT_PERMISSION, levels)) return true;
+        return Arrays.stream(ROOT_NODES).anyMatch(node -> decideExact(chosen, queries, node, levels));
     }
 
     static boolean evaluateRootPermission(
@@ -315,7 +342,8 @@ public final class EventTrailPermissions {
             public Boolean neoForge(String node) {
                 PermissionNode<Boolean> registered = EventTrailPermissionNodes.node(node);
                 if (player == null || registered == null) return Boolean.FALSE;
-                return PermissionAPI.getPermission(player, registered);
+                return EventTrailOpFallback.whileAsking(source::hasPermission,
+                        () -> PermissionAPI.getPermission(player, registered));
             }
 
             @Override
@@ -324,8 +352,8 @@ public final class EventTrailPermissions {
             }
 
             @Override
-            public boolean operator() {
-                return EventTrailOpFallback.allowsOperatorFallback(source);
+            public boolean hasOperatorLevel(int level) {
+                return EventTrailOpFallback.hasOperatorLevel(source, level);
             }
         };
     }

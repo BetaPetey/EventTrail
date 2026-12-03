@@ -48,6 +48,11 @@ public final class EventTrailConfigFormatter {
             // Optional: written only when an administrator has set permissions.source.
             new Section("Permissions", List.of("permissions.source"), true),
 
+            new Section("Operator Check", List.of(
+                    "permissions.operatorLevel",
+                    "permissions.purgeOperatorLevel"
+            )),
+
             new Section("Recording - Blocks", List.of(
                     "recording.blocks.multiPlace.enabled", "recording.blocks.explosions.enabled")),
             new Section("Recording - Containers", List.of(
@@ -543,6 +548,34 @@ public final class EventTrailConfigFormatter {
                 writer.write("# EventTrail uses the operator check and logs a warning; it never uses another mod.");
                 writer.newLine();
                 writer.write("# Read at server start; a change applies after a restart.");
+                writer.newLine();
+            }
+            case "permissions.operatorLevel" -> {
+                writer.write("# Operator level a player needs to use EventTrail when the operator check decides");
+                writer.newLine();
+                writer.write("# (default 3, range 1-4). Applies to every EventTrail permission except purge. A command");
+                writer.newLine();
+                writer.write("# run as a player, such as /execute as or a sign's command, also needs this level from");
+                writer.newLine();
+                writer.write("# whoever or whatever ran it. The operator check decides when no permission mod is used,");
+                writer.newLine();
+                writer.write("# for permissions FTB Ranks has no value for, and for permissions another permission mod");
+                writer.newLine();
+                writer.write("# leaves unset. It is never used with LuckPerms. The server console and RCON are always");
+                writer.newLine();
+                writer.write("# allowed. A level below the default is accepted with a warning at start.");
+                writer.newLine();
+            }
+            case "permissions.purgeOperatorLevel" -> {
+                writer.write("# Operator level a player needs for /eventtrail purge when the operator check decides");
+                writer.newLine();
+                writer.write("# (default 4, range 1-4). It may not be lower than permissions.operatorLevel.");
+                writer.newLine();
+                writer.write("# A value outside 1-4, or a purge level below the general level, stops the server from");
+                writer.newLine();
+                writer.write("# starting with a message naming the setting. A level below the default is accepted");
+                writer.newLine();
+                writer.write("# with a warning at start. Read at server start.");
                 writer.newLine();
             }
             default -> {

@@ -6,6 +6,7 @@ import net.minecraft.core.BlockPos;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
 
@@ -118,6 +119,19 @@ public interface ILogStorage {
     List<AuditRecord> queryTimeRange(long startTime, long endTime, int limit);
 
     long deleteOlderThan(long cutoffTimestamp);
+
+    /**
+     * The newest stored action time among the rows a retention pass of this storage can delete (this server's rows
+     * on MySQL and PostgreSQL), read before an automatic pass so a wrong clock cannot delete the whole history while
+     * the pause it causes lasts. That pause ends when an operator purge finishes (even one that deletes nothing) or
+     * the server restarts; on a still-wrong clock either can then delete history that should be kept, so the server
+     * clock must be fixed before any purge or restart. Empty when no such row is stored. This default, for test
+     * storages only, reports none, which leaves the automatic pass as it was; every production storage reads it from
+     * the database. Retention worker only.
+     */
+    default OptionalLong newestTimestamp() {
+        return OptionalLong.empty();
+    }
 
     /**
      * Runs one bounded retention pass with an explicit stopping condition.

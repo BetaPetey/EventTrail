@@ -1547,6 +1547,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             try {
                 row = SchemaV1RowCodec.encode(record);
             } catch (IllegalArgumentException invalid) {
+                // A row that fails its own encode check: the whole action is not stored. Counted with the per-row
+                // refusals, so status shows it under "Dropped before admission", and warned about by action kind.
+                rejectedOversizedWrites.addAndGet(rowCount);
+                warnInvalidRow(record.action(), rowCount);
                 return false;
             }
             long rowBytes = SchemaV1RowCodec.retainedBytes(row);
@@ -4094,6 +4098,39 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
     }
 
+    /**
+     * The newest stored action time among the rows retention can delete: this server's rows on MySQL and
+     * PostgreSQL, every row on SQLite. One indexed MAX read on a read worker; empty when no such row is stored.
+     */
+    @Override
+    public final java.util.OptionalLong newestTimestamp() {
+        ReadParts newest = buildNewestTimestampQuery();
+        return runRead(() -> {
+            try (Connection connection = connection();
+                 PreparedStatement statement = connection.prepareStatement(newest.sql())) {
+                statement.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
+                bind(statement, newest.params());
+                return withActiveReadStatement(statement, () -> {
+                    try (ResultSet result = statement.executeQuery()) {
+                        if (!result.next()) return java.util.OptionalLong.empty();
+                        long value = result.getLong(1);
+                        return result.wasNull() ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(value);
+                    }
+                });
+            }
+        });
+    }
+
+    ReadParts buildNewestTimestampQuery() {
+        StringBuilder sql = new StringBuilder("SELECT MAX(timestamp) FROM ").append(tableName());
+        List<Object> params = new ArrayList<>();
+        if (usesServerIdColumn()) {
+            sql.append(" WHERE server_id = ?");
+            params.add(serverId);
+        }
+        return new ReadParts(sql.toString(), List.copyOf(params));
+    }
+
     HighWaterParts buildHighWaterQuery() {
         StringBuilder sql = new StringBuilder("SELECT COALESCE(MAX(id), 0) FROM ").append(tableName());
         List<Object> params = new ArrayList<>();
@@ -5393,6 +5430,39 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 auditRows(since), total, dropReason(causes, newSince), dropBreakdown(causes, total));
     }
 
+    /**
+     * An action refused because one of its rows failed its own encode check: one WARN at most every
+     * {@value #DROP_WARN_INTERVAL_MILLIS} ms, naming the action kind only (never the payload), with the actions refused
+     * since the last WARN and since startup. Called before any storage lock is taken.
+     */
+    private void warnInvalidRow(AuditAction action, int rows) {
+        long since;
+        long total;
+        synchronized (invalidRowWarnLock) {
+            invalidRowActionsTotal++;
+            invalidRowActionsUnreported++;
+            long now = diagnosticNowMillis();
+            boolean due = !invalidRowWarnWritten || now < invalidRowWarnLastMillis
+                    || now - invalidRowWarnLastMillis >= DROP_WARN_INTERVAL_MILLIS;
+            if (!due) return;
+            invalidRowWarnWritten = true;
+            invalidRowWarnLastMillis = now;
+            since = invalidRowActionsUnreported;
+            total = invalidRowActionsTotal;
+            invalidRowActionsUnreported = 0L;
+        }
+        LOGGER.warn("EventTrail did not store a {} action ({}): one of its rows failed EventTrail's own check before "
+                        + "writing. Refused actions like this: {} since the last such warning, {} since startup. "
+                        + "They are counted in /eventtrail status under \"Dropped before admission\".",
+                action == null ? "unknown" : action.name(), auditRows(rows), since, total);
+    }
+
+    private final Object invalidRowWarnLock = new Object();
+    private boolean invalidRowWarnWritten;
+    private long invalidRowWarnLastMillis;
+    private long invalidRowActionsTotal;
+    private long invalidRowActionsUnreported;
+
     /** "1 audit row" / "2 audit rows": the WARN's count in plain words. */
     static String auditRows(long rows) {
         return rows + (rows == 1L ? " audit row" : " audit rows");
@@ -5834,7 +5904,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             LOGGER.info(
                     "{} storage closed after persisting {} of {} accepted database write(s); {} action rows are waiting "
                             + "on disk and will be written at the next start. "
-                            + "Rejected by count/payload/entry-size limits: {}/{}/{}.",
+                            + "Rejected by count limit/payload limit/entry-size limit or failed own check: {}/{}/{}.",
                     getBackendName(), stats.written(), stats.accepted(), waitingOnDisk, stats.rejectedFull(),
                     stats.rejectedPayload(), stats.rejectedOversized());
         } else if (stats.pending() == 0 && stats.shutdownLost() == 0 && stats.permanentFailed() == 0 &&
@@ -5842,7 +5912,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 && stats.written() == stats.accepted()) {
             LOGGER.info(
                     "{} storage closed after persisting all {} accepted database write(s). " +
-                            "Rejected by count/payload/entry-size limits: {}/{}/{}.",
+                            "Rejected by count limit/payload limit/entry-size limit or failed own check: {}/{}/{}.",
                     getBackendName(), stats.accepted(), stats.rejectedFull(), stats.rejectedPayload(),
                     stats.rejectedOversized());
         } else {
@@ -5855,7 +5925,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                             "{} estimated payload bytes), " +
                             "{} discarded at shutdown without commit confirmation, {} permanently discarded without commit confirmation, " +
                             "{} refused because the database writer had stopped or the storage was closing, " +
-                            "rejected by count/payload/entry-size limits: {}/{}/{}. Uncertain transactions may still have database rows.",
+                            "rejected by count limit/payload limit/entry-size limit or failed own check: {}/{}/{}. Uncertain transactions may still have database rows.",
                     getBackendName(), stats.pending(), stats.pendingPayloadBytes(), stats.shutdownLost(),
                     stats.permanentFailed(), stats.rejectedClosed(), stats.rejectedFull(), stats.rejectedPayload(),
                     stats.rejectedOversized());

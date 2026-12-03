@@ -6,11 +6,28 @@ activity, keeps the history in a database, and gives staff inspect and lookup to
 EventTrail records and investigates history. It does not roll back or restore the world; use normal server and world
 backups for that.
 
-## Status: pre-release, not yet audited
+## Alpha: read this first
 
-EventTrail has not been released. Its code has not yet been through its security and release audit, and it is not
-for public servers. Nothing is released (no download, no tag, no CurseForge file) until that audit gives the
-go-ahead.
+EventTrail is in alpha. An alpha is an early test version: it works and records real activity, but it is not
+finished, it has not yet been through its full security and release audit, and it has bugs nobody has found yet.
+
+- Back up your world, and your MySQL or PostgreSQL database if you use one, before you install or update EventTrail.
+- Expect changes. Commands, settings and what gets recorded can change from one alpha to the next. Read the release
+  notes before you update.
+- Some actions are not recorded yet, and some mods are only partly supported. When EventTrail cannot tell who did
+  something, it is built to record nothing rather than guess, but a few known cases can still give a wrong record.
+- Do not use an alpha on a server that cannot afford to lose or miss log entries, or as your only record of what
+  happened. Keep your normal backups and server logs.
+
+## Reporting bugs
+
+Report bugs here: [open a bug report](https://github.com/BetaPetey/EventTrail/issues/new?template=bug_report.yml).
+Please include:
+
+- the EventTrail version (from the jar's file name), and the NeoForge and Minecraft versions;
+- the database you use (SQLite, MySQL or PostgreSQL), and the modpack and its version, if any;
+- what happened, what you expected, and the steps to make it happen again;
+- the relevant part of the server log. Remove passwords, database details and IP addresses before you post it.
 
 To report a security problem, see [SECURITY.md](SECURITY.md). Please do not post it in a public issue.
 
@@ -23,11 +40,22 @@ To report a security problem, see [SECURITY.md](SECURITY.md). Please do not post
 
 EventTrail runs on the server only; players do not install it. Other Minecraft versions and loaders are future work.
 
-## Installation (private test servers only)
+## Installation
 
-Put the main EventTrail jar in the dedicated server's `mods` folder; do not install development helper or test
-jars. On first start EventTrail creates `config/eventtrail-server.properties` and, with the default SQLite backend,
-`world/eventtrail/eventtrail.db`. Review the permissions and database settings before giving staff access.
+1. Stop the server and back up the world (and your database, if EventTrail will use MySQL or PostgreSQL).
+2. Put the EventTrail jar in the dedicated server's `mods` folder. Use only the main jar, named
+   `EventTrail-1.21.1-NeoForge-<version>.jar`; do not install development helper or test jars.
+3. Start the server once. EventTrail creates its configuration file, `config/eventtrail-server.properties`, and, with
+   the default SQLite database, `world/eventtrail/eventtrail.db`. The log shows which permission source EventTrail
+   uses.
+4. To keep SQLite, nothing else is needed. To use MySQL or PostgreSQL instead, stop the server, follow
+   [Database setup](#database-setup), and start it again.
+5. Review the permissions below before you give staff access, then run `/eventtrail status` to check that
+   EventTrail is recording.
+
+To update, stop the server, back up as in step 1, replace the old jar with the new one (never keep both), and start
+the server. To remove EventTrail, stop the server and delete the jar; its data stays in the database until you delete
+it yourself.
 
 ## What it records
 
@@ -50,6 +78,11 @@ tested; it is not a claim of compatibility with every storage mod.
 /eventtrail page <num>
 /eventtrail status
 /eventtrail maintenance status
+/eventtrail purge [days]
+/eventtrail purge confirm
+/eventtrail purge shrink
+/eventtrail purge shrink confirm
+/eventtrail purge shrink confirm-space
 ```
 
 `/et` is a convenience alias for the same commands when no other mod has registered it. There is no rollback, undo,
@@ -60,6 +93,32 @@ player-search or teleport command.
 - `/eventtrail status` is read-only. It reports whether EventTrail is recording, the storage state and the audit
   write backlog, without showing connection secrets.
 - `/eventtrail maintenance status` is read-only and reports retention and database clean-up progress.
+
+### Purge and shrink
+
+These commands delete data, so they have their own permission, `command.eventtrail.purge`, which no other EventTrail
+permission includes. A LuckPerms wildcard such as `command.eventtrail.*`, `command.*` or `*` does include it. Every
+step asks for a confirm, which must be typed within 60 seconds by the same player (or the console); a confirm is void
+after a restart.
+
+- `/eventtrail purge` deletes every record on this server older than `retention.days`; `/eventtrail purge <days>`
+  uses that number of days instead (1 to 36500). It shows what it will delete and waits for
+  `/eventtrail purge confirm`. Deleted records cannot be restored. The purge runs in small steps in the background,
+  gently while players are online, and tells you when it ends. If the server stops first, run it again later. When
+  `retention.days` is 0 (keep forever), give a day count.
+- Deleting records does not make the database file or table smaller. `/eventtrail purge shrink` gives that space back
+  (SQLite `VACUUM`, MySQL `OPTIMIZE TABLE`, PostgreSQL `VACUUM FULL`). It shows the size now and what the shrink
+  needs, then waits for `/eventtrail purge shrink confirm`. On SQLite it refuses to start without enough free disk
+  space next to the database file and enough free memory. For MySQL and PostgreSQL, EventTrail cannot see the
+  database server's disk, so it tells you how much free space the database server needs and waits for
+  `/eventtrail purge shrink confirm-space` after you have checked it. The shrink also refuses to start while the disk
+  spool is off.
+- While a shrink runs, new records wait in EventTrail's disk spool and are written afterwards. On SQLite and
+  PostgreSQL, lookups wait until it ends; PostgreSQL locks the table for the whole shrink, and MySQL locks it briefly
+  at the start and the end. When several servers share one MySQL or PostgreSQL database, the shrink affects them all.
+  Run it when the server is quiet, and back up first.
+- Purge and shrink write no EventTrail records of their own; each one writes lines to the server log naming who ran
+  it.
 
 ### Lookup
 
@@ -118,12 +177,14 @@ command.eventtrail.lookup.world
 command.eventtrail.lookup.global
 command.eventtrail.lookup.extended
 command.eventtrail.teleport
+command.eventtrail.purge
 ```
 
 `command.eventtrail` only makes the command root visible; it grants nothing else. `command.eventtrail.status` also
 covers `/eventtrail maintenance status`. `command.eventtrail.lookup.extended` matters only when
 `lookup.maxDaysWithoutExtendedPermission` is set above 0: it then allows longer time windows, and grants nothing
-else.
+else. `command.eventtrail.purge` allows `/eventtrail purge`, which deletes old history on request and can give the
+freed space back.
 
 EventTrail uses one permission source for players, chosen at server start. By default (`permissions.source=auto`)
 it uses the first that applies:
@@ -133,7 +194,20 @@ it uses the first that applies:
    default one (`neoforge:default_handler`). That handler decides through NeoForge's permission API.
 3. FTB Ranks, when neither of the above applies and FTB Ranks is installed. Only a value set on exactly the node
    being checked counts; other nodes fall back to the operator check.
-4. The operator check: operators are allowed, other players are not.
+4. The operator check: by default, operators need level 3, and level 4 to purge; other players are not allowed.
+
+The operator check looks at the player's operator level, the level they have in the server's `ops.json`. `/op`
+gives the level set by `op-permission-level` in `server.properties`, which is 4 unless changed. By default a player
+needs level 3 for every EventTrail permission and level 4 for `command.eventtrail.purge`. A command run as a player
+by someone or something else, such as `/execute as` or a command on a sign, also needs that level from whoever or
+whatever ran it, so it never gains the player's level. Datapack functions cannot run EventTrail commands, at any
+level; run them from the console or RCON instead. Two settings change the levels: `permissions.operatorLevel`
+(default 3) for every permission except purge, and `permissions.purgeOperatorLevel` (default 4) for purge. Each is
+a whole number from 1 to 4. The purge level cannot be lower than the other one. A value that breaks these rules
+stops the server from starting, with a message naming the setting; a level below its default is accepted with a
+warning in the server log at start. The same levels apply when FTB Ranks has no value for a permission, and when
+another permission handler leaves a permission unset. A value set in LuckPerms or FTB Ranks decides exactly as
+before. With LuckPerms, operator levels play no part.
 
 `permissions.source` can also be `luckperms`, `neoforge`, `ftbranks` or `operator` to use only that source. If the
 chosen source is not installed, or the value is not known, EventTrail uses the operator check and logs a warning; it
@@ -152,21 +226,107 @@ that command for that player whatever EventTrail's source says. To keep LuckPerm
 leave every `command.eventtrail` name, and broad entries such as `command` or `command.*`, out of the FTB Ranks rank
 files.
 
-## Storage
+## Database setup
+
+EventTrail can store its records in:
 
 - SQLite, the default, with no database server to set up;
-- MySQL Server 8.4 or newer; and
-- PostgreSQL.
+- MySQL Server 8.4 or newer; or
+- PostgreSQL (tested with PostgreSQL 17).
 
-MariaDB is not supported. The JDBC drivers and connection pool are inside the EventTrail jar.
+MariaDB is not supported. The database drivers and connection pool are inside the EventTrail jar. EventTrail creates
+its own tables in the database you give it; you only create the empty database and a user for it.
 
-When several Minecraft servers share one MySQL or PostgreSQL database, give each a different `database.serverId`.
-If a chosen MySQL or PostgreSQL backend cannot start, EventTrail does not switch to SQLite on its own. TLS to MySQL
-and PostgreSQL is supported; when it is on, EventTrail verifies the database server's certificate and host name.
+All database settings are in `config/eventtrail-server.properties`. Stop the server before you edit it (see
+[Configuration](#configuration)). `database.backend` chooses the database: `sqlite`, `mysql` or `postgresql`. If a
+chosen MySQL or PostgreSQL database cannot start, EventTrail does not switch to SQLite on its own; `/eventtrail status`
+and the server log say why. Changing `database.backend` does not copy old records to the new database.
 
-SQLite keeps its data under the world folder (`eventtrail/eventtrail.db`). Keep that database on a local disk, used
-by EventTrail only. Do not delete its `-wal`, `-shm` or `-journal` files or the `eventtrail.db.eventtrail.lock`
-file.
+### SQLite
+
+Nothing to set up. The database is `world/eventtrail/eventtrail.db` under the server folder (it follows the world
+folder's name). Keep it on a local disk, used by EventTrail only. Do not delete its `-wal`, `-shm` or `-journal` files
+or the `eventtrail.db.eventtrail.lock` file. To back it up, stop the server and copy the whole `world/eventtrail`
+folder.
+
+`database.sqlite.synchronous` is `FULL` by default. `NORMAL` is faster but can lose the newest records after a power
+cut or operating system crash. No other value is accepted.
+
+### MySQL
+
+1. On the MySQL server, create an empty database and a user with all privileges on it, for example:
+
+   ```sql
+   CREATE DATABASE eventtrail;
+   CREATE USER 'eventtrail'@'%' IDENTIFIED BY 'choose-a-password';
+   GRANT ALL PRIVILEGES ON eventtrail.* TO 'eventtrail'@'%';
+   ```
+
+   Replace `%` with the Minecraft server's address if you want to allow only that machine.
+2. Stop the Minecraft server and set these lines in `config/eventtrail-server.properties`:
+
+   ```properties
+   database.backend=mysql
+   database.serverId=survival
+   database.mysql.host=127.0.0.1
+   database.mysql.port=3306
+   database.mysql.database=eventtrail
+   database.mysql.username=eventtrail
+   database.mysql.password=choose-a-password
+   database.mysql.ssl=false
+   ```
+
+3. Start the server and run `/eventtrail status`.
+
+### PostgreSQL
+
+1. On the PostgreSQL server, create a user and an empty database it owns, for example:
+
+   ```sql
+   CREATE ROLE eventtrail LOGIN PASSWORD 'choose-a-password';
+   CREATE DATABASE eventtrail OWNER eventtrail;
+   ```
+
+   EventTrail uses the user's default schema (normally `public`), so the user must be able to create tables there.
+   Making the user the database's owner is the simplest way. Allow the Minecraft server's address in the PostgreSQL
+   server's `pg_hba.conf` if it runs on another machine.
+2. Stop the Minecraft server and set these lines in `config/eventtrail-server.properties`:
+
+   ```properties
+   database.backend=postgresql
+   database.serverId=survival
+   database.postgresql.host=127.0.0.1
+   database.postgresql.port=5432
+   database.postgresql.database=eventtrail
+   database.postgresql.username=eventtrail
+   database.postgresql.password=choose-a-password
+   database.postgresql.ssl=false
+   ```
+
+3. Start the server and run `/eventtrail status`.
+
+### Settings for MySQL and PostgreSQL
+
+- `database.serverId` is required: a short name for this Minecraft server, up to 64 characters, such as `survival`.
+  When several Minecraft servers share one database, give each a different `database.serverId`, or their records
+  mix. Do not change it later: records saved under the old name are no longer shown.
+- `host` is a host name, an IPv4 address or an IPv6 address, with no port or slashes; the port goes in `port`.
+- The settings file treats a backslash as special: write `\\` for each `\` in a password.
+- TLS: set `database.mysql.ssl=true` or `database.postgresql.ssl=true` to encrypt the connection. Do this whenever the
+  database runs on another machine. With TLS on, EventTrail checks the database server's certificate and host name,
+  and refuses to connect if they do not match; it never falls back to an unencrypted connection. MySQL also needs
+  `database.mysql.sslCaFile`, the certificate (PEM file) of the authority that signed the server's certificate.
+  For PostgreSQL, set the same in `database.postgresql.sslCaFile` too. Without it, the PostgreSQL driver looks for
+  its own default file (`.postgresql/root.crt` in the home folder of the user that runs the server, or
+  `postgresql\root.crt` under `%APPDATA%` on Windows), not the system's trusted certificates, and the connection
+  fails if that file is missing or does not match. The PostgreSQL server certificate must also list the host name or
+  address you connect to as a subject alternative name. A relative path is read from the `config` folder. Set
+  `sslCaFile` only when `ssl=true`.
+- `database.poolSize` (10, from 1 to 50) is the most connections EventTrail opens;
+  `database.connectionTimeoutMs` (10000) is how long it waits for a connection; `database.queryTimeoutSeconds` (30)
+  is how long a query may run.
+
+### Disk spool
 
 Accepted entries wait briefly in a bounded in-memory queue before they are written. When the database cannot
 take them yet, EventTrail keeps them in a disk spool under the world folder (`eventtrail/spool/`) and writes them
@@ -185,20 +345,62 @@ code and the whole database, files included, before you change anything; do not 
 place or switch backends to get past it. Recording is back only when EventTrail says so and `/eventtrail status`
 confirms it.
 
+Players who hold `command.eventtrail.status` also get this alert in game. Under the operator check that means
+operators of level 3 or higher (`permissions.operatorLevel`): operators below that level no longer get the in-game
+`AUDIT LOGGING DISABLED` alert, but the server log still has it.
+
 ## Configuration
 
-The server's settings are in `config/eventtrail-server.properties`, created on first start. Main settings:
+The server's settings are in `config/eventtrail-server.properties`, created on first start. It is a plain text file
+of `name=value` lines; lines starting with `#` are comments. EventTrail reads it only when the server starts, so stop
+the server, edit the file, then start the server again. At start EventTrail rewrites the file in its own order with
+its own explanations. Your own comments and your valid values are kept, but a bad number is not: for most number
+settings, a value outside the allowed range is moved to the nearest allowed value, and a value that is not a whole
+number is replaced by the default (for `retention.days` it stops the server instead; see below). The new value is
+written back into the file, with no warning. For example, `retention.days=-1` becomes `0`, which keeps everything
+forever. A `true`/`false` setting with another value uses the default and logs a warning.
 
-- `retention.days` (90; 0 turns off clean-up of old entries);
+Some wrong settings stop the whole server from starting, not only EventTrail; the error in the server log says
+what is wrong:
+
+- a settings file that cannot be read or written back, or that holds a broken `\u` escape;
+- an unknown `database.backend` or `database.sqlite.synchronous` value;
+- a `retention.days` value that is not a whole number EventTrail can read (for example `365d`, `1 year` or
+  `99999999999`); the error names the bad value, and your file is left unchanged;
+- a bad `lookup.maxDaysWithoutExtendedPermission`, `permissions.operatorLevel` or `permissions.purgeOperatorLevel`
+  (see [Permissions](#permissions));
+- the same setting written twice with values that mean different things, for `retention.days`, `inspect.pageSize`,
+  `lookup.maxRadiusBlocks`, a `recording.*.enabled` switch or a `permissions.*` setting (for other settings the last
+  line wins);
+- with MySQL or PostgreSQL chosen: a blank or too long `database.serverId`; an `ssl` value other than `true` or
+  `false`; an `sslCaFile` set while `ssl=false`; a certificate file that cannot be read; and, for MySQL,
+  `ssl=true` with no `database.mysql.sslCaFile`.
+
+Check the server log after you change settings.
+
+Main settings:
+
+- `retention.days` (90; 0 turns off clean-up of old entries). Old entries are deleted automatically in the
+  background, quickly when no players are online and gently when they are; deleting them does not shrink the
+  database file (see [Purge and shrink](#purge-and-shrink)). If the server clock looks wrong, automatic clean-up
+  pauses until an operator's `/eventtrail purge` finishes, even one that deletes nothing, or the server restarts, so
+  fix the server clock before any purge or restart;
 - `lookup.maxRadiusBlocks` (500);
 - `lookup.maxDaysWithoutExtendedPermission` (0: no limit);
 - `inspect.pageSize` (5);
 - `permissions.source` (not written by default; `auto` when absent);
+- `permissions.operatorLevel` (3) and `permissions.purgeOperatorLevel` (4), the operator levels the operator check
+  needs (1 to 4);
 - `database.backend` (`sqlite`, `mysql` or `postgresql`), `database.serverId`, and each backend's connection and
-  TLS settings; and
-- the `recording.*.enabled` switches, all on by default, which turn off single kinds of entry.
+  TLS settings (see [Database setup](#database-setup)); and
+- the `recording.*.enabled` switches, all on by default, which turn off single kinds of entry:
+  `recording.blocks.multiPlace.enabled`, `recording.blocks.explosions.enabled`,
+  `recording.containers.access.enabled`, `recording.containers.deposits.enabled`,
+  `recording.containers.withdrawals.enabled`, `recording.entities.kills.enabled`,
+  `recording.players.deaths.enabled`, `recording.items.drops.enabled` and `recording.items.pickups.enabled`.
 
-Keep database passwords only in the server's own configuration file.
+Keep database passwords only in the server's own configuration file, and do not post that file in a bug report
+without removing them.
 
 ## Building from source
 

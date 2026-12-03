@@ -43,6 +43,13 @@ final class EventTrailConfigInput {
                 String source = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
                 yield source.isEmpty() ? "auto" : source;
             }
+            // The operator levels decide who the operator check lets in: two different assignments fail loudly
+            // too. Surrounding spaces and leading zeros do not count; anything else compares as trimmed text
+            // (a bad value is refused when the setting is read).
+            case EventTrailConfig.OPERATOR_LEVEL_SETTING, EventTrailConfig.PURGE_OPERATOR_LEVEL_SETTING -> {
+                String level = raw == null ? "" : raw.trim();
+                yield level.matches("[0-9]{1,9}") ? Integer.toString(Integer.parseInt(level)) : level;
+            }
             // Other settings retain their existing parser semantics. Unknown
             // properties are not normalized or assigned special meaning here.
             default -> null;

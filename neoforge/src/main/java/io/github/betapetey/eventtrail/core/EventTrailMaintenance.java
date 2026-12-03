@@ -339,14 +339,24 @@ public final class EventTrailMaintenance {
                 commandOutcome = result;
                 logResult(lifecycle, result);
             } else {
-                cutoff = automaticCutoff(lifecycle.retentionDays, lifecycle.wallClock.getAsLong());
-                LOGGER.info("Running bounded EventTrail {} retention maintenance for history older than {} days",
-                        kind.name().toLowerCase(java.util.Locale.ROOT), lifecycle.retentionDays);
-                BooleanSupplier admission = kind == PassKind.BUSY ? () -> mayStartBusyBatch(lifecycle)
-                        : () -> mayStartBatch(lifecycle, epoch, idle);
-                result = Objects.requireNonNull(lifecycle.storage.deleteOlderThanWithResult(cutoff, admission,
-                        kind == PassKind.BUSY ? RetentionPace.GENTLE : RetentionPace.STANDARD), "retention result");
-                logResult(lifecycle, result);
+                // The newest stored time is read before the clock, so a row stored while the read waits cannot
+                // look newer than "now". A paused run needs no read.
+                boolean paused;
+                synchronized (LIFECYCLE_LOCK) { paused = lifecycle.clockSkipLatched; }
+                java.util.OptionalLong newest = paused ? java.util.OptionalLong.empty() : lifecycle.storage.newestTimestamp();
+                long now = lifecycle.wallClock.getAsLong();
+                cutoff = automaticCutoff(lifecycle.retentionDays, now);
+                // A skipped pass deletes nothing and is recorded as a failed pass, so status shows it as not run.
+                // An operator purge is not checked and stays the way to delete old history on purpose.
+                if (!clockStopsAutomaticPass(lifecycle, kind, now, cutoff, newest)) {
+                    LOGGER.info("Running bounded EventTrail {} retention maintenance for history older than {} days",
+                            kind.name().toLowerCase(java.util.Locale.ROOT), lifecycle.retentionDays);
+                    BooleanSupplier admission = kind == PassKind.BUSY ? () -> mayStartBusyBatch(lifecycle)
+                            : () -> mayStartBatch(lifecycle, epoch, idle);
+                    result = Objects.requireNonNull(lifecycle.storage.deleteOlderThanWithResult(cutoff, admission,
+                            kind == PassKind.BUSY ? RetentionPace.GENTLE : RetentionPace.STANDARD), "retention result");
+                    logResult(lifecycle, result);
+                }
             }
         } catch (RuntimeException failure) {
             LOGGER.error("EventTrail retention maintenance failed for lifecycle {}; cleanup remains eligible for a later idle check ({}).",
@@ -396,6 +406,15 @@ public final class EventTrailMaintenance {
                             lifecycle.completedBusyPasses++;
                         } else if (kind == PassKind.COMMAND) {
                             lifecycle.completedCommandPasses++;
+                            if (retentionPass && result.outcome() == RetentionResult.Outcome.EXHAUSTED
+                                    && lifecycle.clockSkipLatched) {
+                                // A finished operator purge, even one that deleted nothing, ends a clock pause; the
+                                // jump check then counts from now. With no pause latched the baseline stays, so a
+                                // jump during a long purge is still caught by the next automatic pass.
+                                lifecycle.clockSkipLatched = false;
+                                lifecycle.wallAtStart = lifecycle.wallClock.getAsLong();
+                                lifecycle.nanoAtStart = lifecycle.nanoClock.getAsLong();
+                            }
                         } else if (!idle) {
                             lifecycle.startupSettled = true;
                         } else {
@@ -434,6 +453,88 @@ public final class EventTrailMaintenance {
             throw new IllegalStateException("no automatic retention pass at retention.days = " + retentionDays);
         }
         return nowMillis - retentionDays * 24L * 60L * 60L * 1000L;
+    }
+
+    /**
+     * True when this automatic pass must be skipped. A skip latches: every later automatic pass of this run is
+     * skipped too, until an operator purge finishes (even one that deletes nothing); a restart starts unpaused.
+     * Each reason is warned once per run; repeats log at INFO.
+     */
+    private static boolean clockStopsAutomaticPass(Lifecycle lifecycle, PassKind kind, long now, long cutoff,
+                                                   java.util.OptionalLong newest) {
+        String pass = kind.name().toLowerCase(java.util.Locale.ROOT);
+        String unsafe;
+        String behind = null;
+        boolean warn;
+        synchronized (LIFECYCLE_LOCK) {
+            if (lifecycle.clockSkipLatched) {
+                unsafe = "the server clock looked wrong earlier in this run";
+                warn = false;
+            } else {
+                String jump = clockJump(now - lifecycle.wallAtStart,
+                        lifecycle.nanoClock.getAsLong() - lifecycle.nanoAtStart);
+                unsafe = jump != null ? jump : clockCheck(now, cutoff, newest);
+                if (unsafe == null) behind = clockBehind(now, newest);
+                if (unsafe == null && behind == null) return false;
+                if (unsafe != null) lifecycle.clockSkipLatched = true;
+                warn = lifecycle.clockWarnings.add(jump != null ? "jump" : unsafe != null ? "all" : "behind");
+            }
+        }
+        org.apache.logging.log4j.Level level = warn ? org.apache.logging.log4j.Level.WARN
+                : org.apache.logging.log4j.Level.INFO;
+        if (unsafe == null) {
+            LOGGER.log(level, "EventTrail found {}. The automatic {} history cleanup still runs: on this clock it can "
+                    + "only delete less than it should. Check the server clock.", behind, pass);
+            return false;
+        }
+        LOGGER.log(level, "EventTrail skipped its automatic {} history cleanup (retention.days={}): {}. Nothing was "
+                + "deleted. Automatic cleanup stays paused until an operator's /eventtrail purge finishes, even one "
+                + "that deletes nothing, or the server restarts. Fix the server clock before any purge or restart: "
+                + "on a wrong clock, either can delete history that should be kept.", pass, lifecycle.retentionDays,
+                unsafe);
+        return true;
+    }
+
+    /** More than this between wall-clock time and monotonic time since start is a clock jump while running. */
+    static final long CLOCK_JUMP_LIMIT_MILLIS = TimeUnit.DAYS.toMillis(1);
+
+    /**
+     * Why an automatic pass must not run because the wall clock moved forward against the monotonic clock since
+     * this run started, or null. A clock that moved back only moves the cutoff earlier, so it can delete less only.
+     */
+    static String clockJump(long wallElapsedMillis, long monotonicElapsedNanos) {
+        long ahead = wallElapsedMillis - TimeUnit.NANOSECONDS.toMillis(monotonicElapsedNanos);
+        if (ahead <= CLOCK_JUMP_LIMIT_MILLIS) return null;
+        return "the server clock jumped forward by about " + TimeUnit.MILLISECONDS.toHours(ahead)
+                + " hours while the server was running";
+    }
+
+    /**
+     * Why an automatic pass must not run on this clock, or null when it may. {@code newest} is the newest stored
+     * action time among the rows the pass can delete. A cutoff after it would delete every row, which a clock
+     * jumped forward by more than retention.days would do. With no stored row there is nothing to protect.
+     */
+    static String clockCheck(long nowMillis, long cutoffMillis, java.util.OptionalLong newest) {
+        Objects.requireNonNull(newest, "newest");
+        if (newest.isEmpty()) return null;
+        long newestMillis = newest.getAsLong();
+        if (newestMillis < cutoffMillis) {
+            return "it would delete every stored action of this server: the newest ("
+                    + java.time.Instant.ofEpochMilli(newestMillis) + ") is older than the cutoff ("
+                    + java.time.Instant.ofEpochMilli(cutoffMillis) + "), so the clock may have jumped forward";
+        }
+        return null;
+    }
+
+    /**
+     * A clock earlier than the newest stored action, or null. It has gone back, or the rows were stored while it
+     * was ahead. The pass still runs: its cutoff is earlier than a correct clock's, so it can only delete less.
+     */
+    static String clockBehind(long nowMillis, java.util.OptionalLong newest) {
+        Objects.requireNonNull(newest, "newest");
+        if (newest.isEmpty() || nowMillis >= newest.getAsLong()) return null;
+        return "the server clock (" + java.time.Instant.ofEpochMilli(nowMillis)
+                + ") is earlier than the newest stored action (" + java.time.Instant.ofEpochMilli(newest.getAsLong()) + ")";
     }
 
     /** The reply to an operator request whose work failed unexpectedly; null for a retention pass. */
@@ -572,12 +673,18 @@ public final class EventTrailMaintenance {
         long lastDeletedCount;
         long lastCutoffTimestamp;
         long lastRetentionCompletedAtMillis;
+        // Both clocks at start (or at the last finished purge), for the jump check; a clock skip pauses the run.
+        long wallAtStart;
+        long nanoAtStart;
+        boolean clockSkipLatched;
+        final java.util.Set<String> clockWarnings = new java.util.HashSet<>();
 
         Lifecycle(long generation, ILogStorage storage, int retentionDays, boolean fullyStarted, int recognizedHumanPlayers,
                   LongSupplier nanoClock, LongSupplier wallClock) {
             this.generation = generation; this.storage = storage; this.retentionDays = retentionDays;
             this.fullyStarted = fullyStarted; this.recognizedHumanPlayers = recognizedHumanPlayers;
             this.nanoClock = nanoClock; this.wallClock = wallClock;
+            this.wallAtStart = wallClock.getAsLong(); this.nanoAtStart = nanoClock.getAsLong();
         }
     }
 }
