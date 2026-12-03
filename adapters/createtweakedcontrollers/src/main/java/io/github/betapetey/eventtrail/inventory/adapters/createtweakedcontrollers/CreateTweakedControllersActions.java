@@ -41,9 +41,10 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.apache.logging.log4j.LogManager;
 
-import java.lang.reflect.InaccessibleObjectException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Modifier;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -60,6 +61,12 @@ public final class CreateTweakedControllersActions {
             "com.getitemfromblock.create_tweaked_controllers.block.TweakedLecternControllerBlockEntity";
     private static final String CONTROLLER_DESCRIPTOR = "()Lnet/minecraft/world/item/ItemStack;";
     private static final RateLimitedDiagnosticGate NOT_RECORDED = new RateLimitedDiagnosticGate(60_000);
+    private static final ClassValue<MethodHandle> CONTROLLER_GETTER = new ClassValue<>() {
+        @Override
+        protected MethodHandle computeValue(Class<?> owner) {
+            return controllerGetter(owner);
+        }
+    };
 
     private CreateTweakedControllersActions() {}
 
@@ -468,16 +475,27 @@ public final class CreateTweakedControllersActions {
     }
 
     private static ItemStack readController(BlockEntity lectern) throws InvocationTargetException {
-        Class<?> owner = lectern.getClass();
+        MethodHandle getter = CONTROLLER_GETTER.get(lectern.getClass());
         try {
-            var method = owner.getMethod("getController");
-            if (method.getReturnType() != ItemStack.class || Modifier.isStatic(method.getModifiers())) {
-                throw MissingAdapterMemberException.missing(owner.getName(), "getController", CONTROLLER_DESCRIPTOR, null);
-            }
-            return (ItemStack) method.invoke(lectern);
+            return (ItemStack) getter.invoke(lectern);
+        } catch (Throwable failure) {
+            // As Method.invoke: whatever the mod's getter throws is its own failure, not a missing member.
+            throw new InvocationTargetException(failure);
+        }
+    }
+
+    /**
+     * The entity's public instance {@code getController()} returning {@link ItemStack}, resolved by name and
+     * descriptor alone. {@code Class.getMethod} would resolve every public method's parameter types, and the
+     * mod's entity has one naming an optional ComputerCraft type that is absent on most servers.
+     */
+    static MethodHandle controllerGetter(Class<?> owner) {
+        try {
+            return MethodHandles.publicLookup().findVirtual(owner, "getController",
+                    MethodType.methodType(ItemStack.class));
         } catch (NoSuchMethodException failure) {
             throw MissingAdapterMemberException.missing(owner.getName(), "getController", CONTROLLER_DESCRIPTOR, failure);
-        } catch (IllegalAccessException | InaccessibleObjectException failure) {
+        } catch (IllegalAccessException failure) {
             throw MissingAdapterMemberException.inaccessible(owner.getName(), "getController", CONTROLLER_DESCRIPTOR,
                     failure);
         }
