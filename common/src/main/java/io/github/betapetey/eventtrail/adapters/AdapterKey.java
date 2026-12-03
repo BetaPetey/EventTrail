@@ -165,7 +165,9 @@ public enum AdapterKey {
      * Bosses'Rise (FU-288 F1, kill credit B): the two cancel-death hooks that keep each boss's lethal hit for its
      * later finishing hit. A bridge key on the mod's id; no menu specification belongs to it.
      */
-    BOSSES_RISE(Kind.BRIDGE, "block_factorys_bosses", "Bosses'Rise");
+    BOSSES_RISE(Kind.BRIDGE, "block_factorys_bosses", "Bosses'Rise"),
+    /** Cobblemon lectern and fossil machine bridge key (one hook, no menu). */
+    COBBLEMON(Kind.BRIDGE, "cobblemon", "Cobblemon");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

@@ -41,6 +41,7 @@ io.github.betapetey.eventtrail.inventory.adapters.apothicenchanting.ApothicEncha
 io.github.betapetey.eventtrail.inventory.adapters.apothicenchanting.ApothicEnchantingOperations	apothicenchanting	apothic_enchanting	support
 io.github.betapetey.eventtrail.inventory.adapters.berrypouch.BerryPouchHarvestActions	berrypouch	berrypouch	support
 io.github.betapetey.eventtrail.inventory.adapters.bumblezone.BumblezoneMenuAdapter	bumblezone	the_bumblezone	adapter
+io.github.betapetey.eventtrail.inventory.adapters.cobblemon.CobblemonLecternFossilActions	cobblemon	cobblemon	support
 io.github.betapetey.eventtrail.inventory.adapters.corpse.CorpseGraveSpec	corpse	corpse	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEnderMountedAnchor	create+enderstorage	create,enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEntityCarrier	create	create	support
@@ -222,6 +223,7 @@ io.github.betapetey.eventtrail.mixin.arsitem.ArsItemTouchMixin	ars	ars_nouveau	m
 io.github.betapetey.eventtrail.mixin.berrypouch.BerryPouchHarvestMixin	berrypouch	berrypouch	mixin
 io.github.betapetey.eventtrail.mixin.bossesrise.BossesRiseBossDeathMixin	bossesrise	block_factorys_bosses	mixin
 io.github.betapetey.eventtrail.mixin.bossesrise.BossesRiseStateBossDeathMixin	bossesrise	block_factorys_bosses	mixin
+io.github.betapetey.eventtrail.mixin.cobblemon.CobblemonPlayerPacketMixin	cobblemon	cobblemon	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCarriageMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateControlledMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateEntityBindingMixin	create	create	mixin

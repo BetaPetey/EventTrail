@@ -18,6 +18,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.ARS_ITEM;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BERRY_POUCH;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BOSSES_RISE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.BUILDING_GADGETS;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.COBBLEMON;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_CONNECTED;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_SUBMARINE;
@@ -421,6 +422,8 @@ public final class HookCatalog {
         one(rows, BOSSES_RISE, "bossesrise.BossesRiseStateBossDeathMixin", "bossesrise.BossesRiseBossDeathMixin");
         // RFTools Storage: the scanner crafting grid command and its ingredient source (withdrawals at the scanner).
         one(rows, RFTOOLS_STORAGE, "rftools.RftoolsCraftGridMixin", "rftools.RftoolsCraftSourceMixin");
+        // Cobblemon lectern and fossil machine right-click transfers.
+        one(rows, COBBLEMON, "cobblemon.CobblemonPlayerPacketMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
