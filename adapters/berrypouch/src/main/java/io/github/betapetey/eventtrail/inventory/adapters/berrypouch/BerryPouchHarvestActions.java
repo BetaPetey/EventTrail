@@ -139,14 +139,18 @@ public final class BerryPouchHarvestActions {
         try {
             if (position != null && inventory != null && inventory.player == click.player
                     && stack != null && !stack.isEmpty()) {
-                creative = click.player.gameMode.getGameModeForPlayer() == GameType.CREATIVE;
-                before = stack.copy();
-                if (creative && CreativeStoreMoves.hasRoomFor(inventory, InventoryItemIdentity.of(before))) {
-                    inventoryBefore = matchingInventoryCount(inventory, before);
+                if (click.player.gameMode.getGameModeForPlayer() != click.mode) {
+                    click.valid = false;
+                } else {
+                    creative = click.mode == GameType.CREATIVE;
+                    before = stack.copy();
+                    if (creative && CreativeStoreMoves.hasRoomFor(inventory, InventoryItemIdentity.of(before))) {
+                        inventoryBefore = matchingInventoryCount(inventory, before);
+                    }
                 }
             }
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
-            if (!creative) click.valid = false;
+            click.valid = false;
             failed("adapter:BerryPouchHarvestActions.inventory", failure);
         }
 
@@ -171,8 +175,11 @@ public final class BerryPouchHarvestActions {
             if (gain <= removed && removed <= before.getCount()
                     && (remainder.isEmpty() || ItemStack.isSameItemSameComponents(before, remainder))) {
                 addEntry(click, position, Destination.INVENTORY, before.copyWithCount((int) gain));
+            } else {
+                click.valid = false;
             }
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            click.valid = false;
             failed("adapter:BerryPouchHarvestActions.inventory", failure);
         }
     }

@@ -205,9 +205,12 @@ public final class FoundationStorageActions {
 
     private static void record(Action action, TransactionDirection direction, ItemStack item) {
         try {
-            if (!action.valid || action.recorded || !enabled(action.player)
-                    || action.mode != action.player.gameMode.getGameModeForPlayer()
-                    || action.player.serverLevel() != action.level
+            if (!action.valid || action.recorded || !enabled(action.player)) return;
+            if (action.mode != action.player.gameMode.getGameModeForPlayer()) {
+                action.valid = false;
+                return;
+            }
+            if (action.player.serverLevel() != action.level
                     || action.level.getBlockEntity(action.pos) != action.blockEntity || action.blockEntity.isRemoved()
                     || !ContainerTransactionRecordingPolicy.enabled(direction)) return;
             var target = action.binding.currentTarget();
