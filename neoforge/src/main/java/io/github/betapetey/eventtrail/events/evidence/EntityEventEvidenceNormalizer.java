@@ -95,7 +95,7 @@ public final class EntityEventEvidenceNormalizer {
             EntityKillAttribution storedAttribution,
             boolean rowActorSynthetic,
             boolean captureFullWeaponMetadata) {
-        String presentation = rowName(evidence.victim());
+        String technicalIdentity = evidence.victim().typeId().toString();
         String encoded = EntityEventPayloadCodec.encode(
                 evidence,
                 rowKind,
@@ -110,8 +110,8 @@ public final class EntityEventEvidenceNormalizer {
                 new AuditLocation(evidence.dimensionId(), evidence.position()),
                 new AuditSubject(
                         AuditSubject.Kind.ENTITY,
-                        evidence.victim().typeId().toString(),
-                        presentation),
+                        technicalIdentity,
+                        storedPresentation(technicalIdentity, encoded, evidence.victim())),
                 new AuditEvidence.Entity(
                         EntityEventPayloadCodec.CURRENT_VERSION,
                         action == AuditAction.ENTITY_KILL
@@ -178,6 +178,25 @@ public final class EntityEventEvidenceNormalizer {
         };
         return AuditAttribution.actor(
                 actor.playerId(), actor.displayName(), synthetic, causality, null);
+    }
+
+    /**
+     * The victim's name for the row. The schema-v1 row has no subject-presentation column, so a read takes the subject's
+     * name from the payload. Only the codec's bounded fallback payload (flagged metadata-unavailable) uses that stored
+     * name here: it keeps only the canonical (player) name and the registry id, so a mob, a renamed mob or any other
+     * non-player victim reads as its registry id there, and its kill row is kept instead of refused. Every other payload,
+     * full rows included, keeps {@link #rowName}, so the record check compares it with the stored name as strictly as
+     * before; a fallback payload whose projection does not decode keeps {@link #rowName} too, and is refused as before.
+     */
+    private static String storedPresentation(String technicalIdentity, String encoded, EntityIdentity victim) {
+        EntityEventPayloadCodec.DecodedPayload decoded = EntityEventPayloadCodec.decode(encoded);
+        if (!decoded.successful()
+                || !decoded.tag().getBoolean(EntityEventPayloadCodec.METADATA_UNAVAILABLE_KEY)) {
+            return rowName(victim);
+        }
+        EntityEventPayloadCodec.AuditProjectionResult projected =
+                EntityEventPayloadCodec.decodeAuditProjection(technicalIdentity, encoded);
+        return projected.successful() ? projected.projection().subjectPresentationIdentity() : rowName(victim);
     }
 
     private static String rowName(EntityIdentity identity) {

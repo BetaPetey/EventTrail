@@ -334,7 +334,7 @@ public final class EntityEventPayloadCodec {
             return PresentationProjectionResult.success(new PresentationProjection(
                     audit.projection().rowKind(),
                     PresentationSubjectKind.valueOf(victimKind.name()),
-                    identityDisplay(victim, canonicalVictimId),
+                    entityDisplay(victim, canonicalVictimId),
                     PresentationProvenance.valueOf(provenance.name()),
                     accountableActor,
                     provenance.accountable && attribution.getBoolean("synthetic"),
@@ -821,7 +821,7 @@ public final class EntityEventPayloadCodec {
         }
         CompoundTag killer = EntityKillAttribution.killingEntity(direct, causing, isProjectileIdentity(direct));
         CompoundTag other = killer == direct ? causing : direct;
-        return new ViaForm(identityDisplay(killer, null), identityDisplay(other, null));
+        return new ViaForm(entityDisplay(killer, null), entityDisplay(other, null));
     }
 
     /** The two labels of 4.2's via form: "Killed by {@code killer} ... • via {@code via}". */
@@ -858,10 +858,10 @@ public final class EntityEventPayloadCodec {
         CompoundTag direct = damage.getCompound("direct");
         CompoundTag causing = damage.getCompound("causing");
         if (!direct.isEmpty()) {
-            return identityDisplay(direct, null);
+            return entityDisplay(direct, null);
         }
         if (!causing.isEmpty() && !isPlayerIdentity(causing)) {
-            return identityDisplay(causing, null);
+            return entityDisplay(causing, null);
         }
         return null;
     }
@@ -871,6 +871,22 @@ public final class EntityEventPayloadCodec {
         return "player".equals(kind)
                 || "synthetic_player".equals(kind)
                 || "redacted_synthetic_player".equals(kind);
+    }
+
+    /**
+     * The Owner's name rule: a renamed mob shows its real name with the custom name alongside, never instead, in the
+     * form a renamed item uses ({@code Zombie (renamed "Steve")}). The real name is the stored type name, else the
+     * registry ID. Players and unrenamed entities read as before. Display only: it reads keys every full payload
+     * already stores.
+     */
+    private static String entityDisplay(CompoundTag identity, String fallback) {
+        String custom = safeText(identity.getString("custom_name"), null);
+        if (custom == null || isPlayerIdentity(identity)) return identityDisplay(identity, fallback);
+        String real = safeText(identity.getString("type_name"), null);
+        if (real == null) real = safeText(identity.getString("id"), null);
+        if (real == null) real = safeText(fallback, null);
+        if (real == null) return identityDisplay(identity, fallback);
+        return real + " (renamed \"" + DisplayNameResolver.quoted(custom) + "\")";
     }
 
     private static String identityDisplay(CompoundTag identity, String fallback) {
