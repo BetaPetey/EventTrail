@@ -327,17 +327,26 @@
       </component>
       <component group="curse.maven" name="architectury-api-419699" version="9608861">
          <artifact name="architectury-api-419699-9608861.jar">
-            <sha256 value="aa558d884c9d35399bf5471e042d6be30c32e4a1cf0a5d06a4480ad49dba3ac0" origin="EventTrail pin (internal-testing real-jar tests VINERY FARM_AND_CHARM BREWERY COBBLEFURNIES POWERGRID BEACHPARTY, required dependency Architectury API); equals the hash-checked grave-jars-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="aa558d884c9d35399bf5471e042d6be30c32e4a1cf0a5d06a4480ad49dba3ac0" origin="EventTrail pin (internal-testing real-jar tests VINERY FARM_AND_CHARM BREWERY COBBLEFURNIES POWERGRID BEACHPARTY, required dependency Architectury API); equals the hash-checked grave-jars-01 copy"/>
+         </artifact>
+         <artifact name="architectury-api-419699-9608861.pom">
+            <sha256 value="4699764f328f5e88d42be9b9356ad00c4698ade3b59e32ff858666e6ca67a70f" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="biolith-852512" version="8435635">
          <artifact name="biolith-852512-8435635.jar">
-            <sha256 value="ded9169efb903198046cf44cf91a290ec836ed83a28e29179087eb860e0e6ce9" origin="EventTrail pin (internal-testing real-jar test QUARK, required dependency Biolith); equals the hash-checked jar-round-03 copy; the pom hash is added by the online fill"/>
+            <sha256 value="ded9169efb903198046cf44cf91a290ec836ed83a28e29179087eb860e0e6ce9" origin="EventTrail pin (internal-testing real-jar test QUARK, required dependency Biolith); equals the hash-checked jar-round-03 copy"/>
+         </artifact>
+         <artifact name="biolith-852512-8435635.pom">
+            <sha256 value="44b83a7bfe73d9fdc292101f64ab68eea1bb69de12db71bcf279e93ce25973ff" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="bossesrise-1314084" version="8123167">
          <artifact name="bossesrise-1314084-8123167.jar">
-            <sha256 value="9e230bd509e7aeb3af4c08125db0340734c0179d83483649a16e45c0ea085e8c" origin="EventTrail pin (internal-testing real-jar test BOSSES_RISE); equals the hash-checked jar-round-11 copy; the pom hash is added by the online fill"/>
+            <sha256 value="9e230bd509e7aeb3af4c08125db0340734c0179d83483649a16e45c0ea085e8c" origin="EventTrail pin (internal-testing real-jar test BOSSES_RISE); equals the hash-checked jar-round-11 copy"/>
+         </artifact>
+         <artifact name="bossesrise-1314084-8123167.pom">
+            <sha256 value="e2b0ac6b45400c29362c6838ddc707bc528ece90aceb41d7728a425be8c535db" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="building-gadgets-298187" version="6850515">
@@ -384,7 +393,7 @@
       </component>
       <component group="curse.maven" name="create-electro-energetics-1443327" version="9173792">
          <artifact name="create-electro-energetics-1443327-9173792.jar">
-            <sha256 value="2362decf60ace66037eb2ae79f34fed57b5f152e0435164f5f91912ea837052f" origin="EventTrail pin (internal-testing real-jar registration ELECTROENERGETICS); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="2362decf60ace66037eb2ae79f34fed57b5f152e0435164f5f91912ea837052f" origin="EventTrail pin (internal-testing real-jar registration ELECTROENERGETICS); equals the hash-checked jar-round-02 copy"/>
          </artifact>
          <artifact name="create-electro-energetics-1443327-9173792.pom">
             <sha256 value="16bdc3f769823aeee46ea39586aeb66b3308142dadf94fe7fea1154ea13e33e8" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -402,7 +411,7 @@
       </component>
       <component group="curse.maven" name="create-mob-spawners-1175578" version="8439680">
          <artifact name="create-mob-spawners-1175578-8439680.jar">
-            <sha256 value="f85f11f4b183d45b30ead9883e7a83730aa4a2ab1179551c063f75e346d40ba7" origin="EventTrail pin (internal-testing real-jar registration CREATE_MOB_SPAWNERS); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="f85f11f4b183d45b30ead9883e7a83730aa4a2ab1179551c063f75e346d40ba7" origin="EventTrail pin (internal-testing real-jar registration CREATE_MOB_SPAWNERS); equals the hash-checked jar-round-01 copy"/>
          </artifact>
          <artifact name="create-mob-spawners-1175578-8439680.pom">
             <sha256 value="263e16db67a5d1fb50d83af63579dc474f51e5985ed091d238865eb03821a702" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -410,7 +419,7 @@
       </component>
       <component group="curse.maven" name="create-ore-excavation-649832" version="7199305">
          <artifact name="create-ore-excavation-649832-7199305.jar">
-            <sha256 value="d3a2e1a6e65de7e50ae9e279de399b6535da407abc8e6b4688a56f2e461aab99" origin="EventTrail pin (internal-testing real-jar registration CREATE_ORE_EXCAVATION); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="d3a2e1a6e65de7e50ae9e279de399b6535da407abc8e6b4688a56f2e461aab99" origin="EventTrail pin (internal-testing real-jar registration CREATE_ORE_EXCAVATION); equals the hash-checked jar-round-01 copy"/>
          </artifact>
          <artifact name="create-ore-excavation-649832-7199305.pom">
             <sha256 value="22e8ab65be091fad6323b89cbfef69b4f4d4b630dea2e9bb6b7526362ae9cfe1" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -418,7 +427,7 @@
       </component>
       <component group="curse.maven" name="create-tweaked-controllers-898849" version="7958165">
          <artifact name="create-tweaked-controllers-898849-7958165.jar">
-            <sha256 value="eda56263fabfcf4064dbaa8950a7f469775d4457dc807ee84ba29169690fda34" origin="EventTrail pin (internal-testing real-jar registration CREATE_TWEAKED_CONTROLLERS); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="eda56263fabfcf4064dbaa8950a7f469775d4457dc807ee84ba29169690fda34" origin="EventTrail pin (internal-testing real-jar registration CREATE_TWEAKED_CONTROLLERS); equals the hash-checked jar-round-02 copy"/>
          </artifact>
          <artifact name="create-tweaked-controllers-898849-7958165.pom">
             <sha256 value="cdee2fc7b5c6657384707fcbaf0074520654b7976e2a0f87ebba58a0d89519e3" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -447,7 +456,7 @@
       </component>
       <component group="curse.maven" name="ecologics-570463" version="9446424">
          <artifact name="ecologics-570463-9446424.jar">
-            <sha256 value="4a34d5dbf8da7f1f6be4d72e0e4e78268475370d9f9cbb025566ba84029027d5" origin="EventTrail pin (internal-testing real-jar registration ECOLOGICS); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="4a34d5dbf8da7f1f6be4d72e0e4e78268475370d9f9cbb025566ba84029027d5" origin="EventTrail pin (internal-testing real-jar registration ECOLOGICS); equals the hash-checked jar-round-01 copy"/>
          </artifact>
          <artifact name="ecologics-570463-9446424.pom">
             <sha256 value="43bf0b53d51ff838c8d60c417516f0dc499fb603ba983bcb2236033aa00f24c6" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -518,7 +527,10 @@
       </component>
       <component group="curse.maven" name="lets-do-vinery-704465" version="9203990">
          <artifact name="lets-do-vinery-704465-9203990.jar">
-            <sha256 value="7e5e4e901a599a499bd510490ec12e72e8547e53b61790778fa7848852c451ec" origin="EventTrail pin (internal-testing real-jar test VINERY); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="7e5e4e901a599a499bd510490ec12e72e8547e53b61790778fa7848852c451ec" origin="EventTrail pin (internal-testing real-jar test VINERY); equals the hash-checked jar-round-02 copy"/>
+         </artifact>
+         <artifact name="lets-do-vinery-704465-9203990.pom">
+            <sha256 value="f28a5b6a2e50598f8518e6bee51d7e941e06321945c0e1f4773042151d50ea1a" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="mining-gadgets-351748" version="8414578">
@@ -531,7 +543,10 @@
       </component>
       <component group="curse.maven" name="plonk-345779" version="6343120">
          <artifact name="plonk-345779-6343120.jar">
-            <sha256 value="d9ec32bebdaf5786ed2ec7acd971e0c394cb71ebe3dc83a7b2938df830ec3f97" origin="EventTrail pin (internal-testing real-jar registration PLONK); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="d9ec32bebdaf5786ed2ec7acd971e0c394cb71ebe3dc83a7b2938df830ec3f97" origin="EventTrail pin (internal-testing real-jar registration PLONK); equals the hash-checked jar-round-01 copy"/>
+         </artifact>
+         <artifact name="plonk-345779-6343120.pom">
+            <sha256 value="4c3014c6d46d9a1b2c1fb9e3f5d1629de5d750fd5709a6e9983ab4fe218f2d65" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="power-grid-1321420" version="8880715">
@@ -541,7 +556,10 @@
       </component>
       <component group="curse.maven" name="quark-243121" version="9335735">
          <artifact name="quark-243121-9335735.jar">
-            <sha256 value="f693092c4bc54e8ef427ff98f93926fd85875e45d2697b9db7c45f551ae24feb" origin="EventTrail pin (internal-testing real-jar test QUARK); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="f693092c4bc54e8ef427ff98f93926fd85875e45d2697b9db7c45f551ae24feb" origin="EventTrail pin (internal-testing real-jar test QUARK); equals the hash-checked jar-round-01 copy"/>
+         </artifact>
+         <artifact name="quark-243121-9335735.pom">
+            <sha256 value="8b970fd4171be934fa15aa866969dd7af6b196a896623a4a0593546c625979ea" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="refined-storage-243076" version="8211701">
@@ -578,7 +596,7 @@
       </component>
       <component group="curse.maven" name="sgjourney-689083" version="9560112">
          <artifact name="sgjourney-689083-9560112.jar">
-            <sha256 value="a6003cfa017e1db0380f7307e38325b65b7c221329618bbad8839dbd0e0fda1b" origin="EventTrail pin (internal-testing real-jar registration SGJOURNEY); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="a6003cfa017e1db0380f7307e38325b65b7c221329618bbad8839dbd0e0fda1b" origin="EventTrail pin (internal-testing real-jar registration SGJOURNEY); equals the hash-checked jar-round-01 copy"/>
          </artifact>
          <artifact name="sgjourney-689083-9560112.pom">
             <sha256 value="1cb9246480b6800d40cc8cf3928529257ba4973803fe1d459a68de1a9dbf6358" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -586,7 +604,7 @@
       </component>
       <component group="curse.maven" name="snowy-spirit-566142" version="9413916">
          <artifact name="snowy-spirit-566142-9413916.jar">
-            <sha256 value="e6bfd9216deda36eb75e7be4c5cf63b7fffd34a694744988c54ad4367f5b338a" origin="EventTrail pin (internal-testing real-jar registration SNOWY_SPIRIT); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="e6bfd9216deda36eb75e7be4c5cf63b7fffd34a694744988c54ad4367f5b338a" origin="EventTrail pin (internal-testing real-jar registration SNOWY_SPIRIT); equals the hash-checked jar-round-01 copy"/>
          </artifact>
          <artifact name="snowy-spirit-566142-9413916.pom">
             <sha256 value="f9b45af4c49f3314e4320a34be14d0da6aafe005c1c3d4cc1f4c2f27c9297cd3" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -594,7 +612,7 @@
       </component>
       <component group="curse.maven" name="some-assembly-required-422951" version="7701961">
          <artifact name="some-assembly-required-422951-7701961.jar">
-            <sha256 value="df9f369a544418ca51011c3291382cdb9ac7fd014b0d54cf433f5875035226ae" origin="EventTrail pin (internal-testing real-jar registration SOME_ASSEMBLY_REQUIRED); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="df9f369a544418ca51011c3291382cdb9ac7fd014b0d54cf433f5875035226ae" origin="EventTrail pin (internal-testing real-jar registration SOME_ASSEMBLY_REQUIRED); equals the hash-checked jar-round-02 copy"/>
          </artifact>
          <artifact name="some-assembly-required-422951-7701961.pom">
             <sha256 value="5bafcb8392664b8bfca833c98a5a3c8ed11a6e6a3d0cc3f251d9926091b372d8" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -663,7 +681,7 @@
       </component>
       <component group="curse.maven" name="storage-racks-483682" version="6306988">
          <artifact name="storage-racks-483682-6306988.jar">
-            <sha256 value="3994b195cfb55036efcefe3f4459c2edc97b24532605307df5ef22220b965227" origin="EventTrail pin (internal-testing real-jar registration STORAGE_RACKS); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="3994b195cfb55036efcefe3f4459c2edc97b24532605307df5ef22220b965227" origin="EventTrail pin (internal-testing real-jar registration STORAGE_RACKS); equals the hash-checked jar-round-02 copy"/>
          </artifact>
          <artifact name="storage-racks-483682-6306988.pom">
             <sha256 value="539ce394cd1cb558a8d88c1d8d0d113b239a26b0c206c4213804601b797fa64f" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -671,7 +689,7 @@
       </component>
       <component group="curse.maven" name="supermartijn642corelib-454372" version="9352716">
          <artifact name="supermartijn642corelib-454372-9352716.jar">
-            <sha256 value="cc84edb181251ac3db45239557198ba2229332e1f9d204c651ea80c83c5e3e22" origin="EventTrail pin (internal-testing Trash Cans real-jar entry, Trash Cans' required library); equals the hash-checked jar-round-12 copy; the pom hash is added by the online fill"/>
+            <sha256 value="cc84edb181251ac3db45239557198ba2229332e1f9d204c651ea80c83c5e3e22" origin="EventTrail pin (internal-testing Trash Cans real-jar entry, Trash Cans' required library); equals the hash-checked jar-round-12 copy"/>
          </artifact>
          <artifact name="supermartijn642corelib-454372-9352716.pom">
             <sha256 value="7819627f75504c0ae0784ecc255a5fe76bfe845d612e0b049658fcbf08b50a40" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -703,12 +721,15 @@
       </component>
       <component group="curse.maven" name="transfer-labels-1184406" version="8571215">
          <artifact name="transfer-labels-1184406-8571215.jar">
-            <sha256 value="63cf347c3449fc5af431f7747ccf7f308bfcb7a9cd16af94e816871d7f2079d5" origin="EventTrail pin (internal-testing real-jar registration TRANSFER_LABELS); equals the hash-checked tracke-jars-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="63cf347c3449fc5af431f7747ccf7f308bfcb7a9cd16af94e816871d7f2079d5" origin="EventTrail pin (internal-testing real-jar registration TRANSFER_LABELS); equals the hash-checked tracke-jars-01 copy"/>
+         </artifact>
+         <artifact name="transfer-labels-1184406-8571215.pom">
+            <sha256 value="9a47fdd2c61ad93430a5a009f0f3bceed4d4697b17b4d6449a157902a057af9c" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="translocators-1-8-247695" version="7603533">
          <artifact name="translocators-1-8-247695-7603533.jar">
-            <sha256 value="9280720b5a42f1d97c0801408ffdb76bea1a7b7247cf11c7f3a63e9129691f03" origin="EventTrail pin (internal-testing real-jar registration TRANSLOCATORS); equals the hash-checked jar-round-03 copy; the pom hash is added by the online fill"/>
+            <sha256 value="9280720b5a42f1d97c0801408ffdb76bea1a7b7247cf11c7f3a63e9129691f03" origin="EventTrail pin (internal-testing real-jar registration TRANSLOCATORS); equals the hash-checked jar-round-03 copy"/>
          </artifact>
          <artifact name="translocators-1-8-247695-7603533.pom">
             <sha256 value="3a4ba3a4152819c45b9fffcbf196442d6f482495d4d141fde60c328bbfd5110d" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -716,7 +737,7 @@
       </component>
       <component group="curse.maven" name="trashcans-394535" version="9289326">
          <artifact name="trashcans-394535-9289326.jar">
-            <sha256 value="7759029b3d169cc0ed333ca771259a127db62848cc10356b9f4caaf385ba7464" origin="EventTrail pin (internal-testing Trash Cans real-jar entry); equals the hash-checked jar-round-12 copy; the pom hash is added by the online fill"/>
+            <sha256 value="7759029b3d169cc0ed333ca771259a127db62848cc10356b9f4caaf385ba7464" origin="EventTrail pin (internal-testing Trash Cans real-jar entry); equals the hash-checked jar-round-12 copy"/>
          </artifact>
          <artifact name="trashcans-394535-9289326.pom">
             <sha256 value="ecb1c13d6f59d430d204fb35252cefce724a71d7d78ef2e6c54bbae24037ef36" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
@@ -724,7 +745,10 @@
       </component>
       <component group="curse.maven" name="zeta-968868" version="7980010">
          <artifact name="zeta-968868-7980010.jar">
-            <sha256 value="4f17d1a2b9fd6d18ddb7697aa451db7fb154053b8648f79de279ae0d7e68a2fa" origin="EventTrail pin (internal-testing real-jar test QUARK, required dependency Zeta); equals the hash-checked jar-round-03 copy; the pom hash is added by the online fill"/>
+            <sha256 value="4f17d1a2b9fd6d18ddb7697aa451db7fb154053b8648f79de279ae0d7e68a2fa" origin="EventTrail pin (internal-testing real-jar test QUARK, required dependency Zeta); equals the hash-checked jar-round-03 copy"/>
+         </artifact>
+         <artifact name="zeta-968868-7980010.pom">
+            <sha256 value="4c21a91119f1996df12150fb5c921d94295c996018e5c2da1271c87635ecd9b9" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="de.siegmar" name="fastcsv" version="2.0.0">
@@ -960,7 +984,7 @@
       </component>
       <component group="maven.modrinth" name="createmechanical-confection" version="NIl9dZdO">
          <artifact name="createmechanical-confection-NIl9dZdO.jar">
-            <sha256 value="596be136459fec44b6ab8205016822933fb23e9b5bd00d8660468bf6a07a42e9" origin="EventTrail pin (internal-testing real-jar registration CREATE_MECHANICAL_CONFECTION); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="596be136459fec44b6ab8205016822933fb23e9b5bd00d8660468bf6a07a42e9" origin="EventTrail pin (internal-testing real-jar registration CREATE_MECHANICAL_CONFECTION); equals the hash-checked jar-round-01 copy"/>
          </artifact>
          <artifact name="createmechanical-confection-NIl9dZdO.pom">
             <sha256 value="ff4feb9478159b1797a0e22e0e26f1f3407fb0fa02bc748d671eb1ff60906b46" origin="Modrinth Maven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
