@@ -49,10 +49,15 @@ jobs:
           fi
 
       # Gradle's downloaded dependencies only (caches/modules-2, without its lock and gc files): no build outputs, no
-      # wrapper, no settings. The key is the runner OS and the hash of every file that decides what is downloaded; no
-      # restore-keys, so a run uses a cache made from the same inputs or starts empty. Strict dependency verification
-      # still checks the hash of every dependency file the build uses. Pull request runs only restore; a push run
-      # saves at the end, after the build and the jar upload pass.
+      # wrapper, no settings. The key is the runner OS and the hash of every file that decides what is downloaded. When
+      # no entry has that exact key, restore-keys restores the newest earlier entry with the same prefix (v1 and the
+      # runner OS), so the build downloads only new or changed files; files it no longer uses come along unused. Strict
+      # dependency verification still checks the hash of every dependency file the build uses, whichever entry it came
+      # from. Pull request runs only restore; a push run without an exact hit (a partial restore is not a hit) saves a
+      # new entry under the exact key at the end, after the build and the jar upload pass. A run restores nothing only
+      # when no gradle-deps-v1 entry is left in the scopes it can read (its own branch, a pull request's base branch,
+      # the default branch). To start clean, delete the gradle-deps entries and change v1 to v2 in both the key and
+      # restore-keys.
       - name: Restore the Gradle dependency cache
         id: gradle-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -62,6 +67,8 @@ jobs:
             !~/.gradle/caches/modules-2/*.lock
             !~/.gradle/caches/modules-2/gc.properties
           key: gradle-deps-v1-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', '**/*.gradle', '**/*.gradle.kts', 'gradle.properties', 'gradle/*.versions.toml', 'gradle/verification-metadata.xml') }}
+          restore-keys: |
+            gradle-deps-v1-${{ runner.os }}-
 
       # The restore unpacks whatever the cache entry holds, so check what it left: ~/.gradle may hold only caches and
       # caches/modules-2, only plain files and folders (no symlinks), and no user gradle.properties or init.d. Then the
@@ -94,8 +101,32 @@ jobs:
             exit 1
           fi
 
+      # Retried only for a repository's HTTP 429 (Too Many Requests): when an attempt fails with Gradle's single-failure
+      # report ("FAILURE: Build failed with an exception.") and Gradle's "Received status code 429" appears after that
+      # header, the step waits 120 s and runs the same command again, at most 3 attempts in all. A second cause inside
+      # that same failure report is retried with the 429 (a lasting one fails again on the next attempt). Any other
+      # failure, a 429 only before the header or alongside a second failure ("Build completed with N failures"), or a
+      # 429 on the third attempt fails the step at once with that attempt's exit code. Each attempt's full output stays
+      # in this log.
       - name: Build (the README command)
-        run: ./gradlew build
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            log="$RUNNER_TEMP/gradle-build-attempt-$attempt.log"
+            echo "Build attempt $attempt of 3: ./gradlew build"
+            status=0
+            ./gradlew build 2>&1 | tee "$log" || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && awk '$0 == "FAILURE: Build failed with an exception." { f = 1 } f && index($0, "Received status code 429") { found = 1 } END { exit !found }' "$log"; then
+              echo "::warning title=gradle-429::build attempt $attempt of 3 failed on HTTP 429 (Too Many Requests) from a repository; waiting 120 s before attempt $((attempt + 1))"
+              sleep 120
+              continue
+            fi
+            exit "$status"
+          done
+          exit 1
 
       # The results are notice annotations, so they can be read through the check run's annotations. The jar's
       # sha256; then its entries by the release gate's entry rule: each entry name with the sha256 of its bytes (times
