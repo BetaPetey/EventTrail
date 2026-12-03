@@ -28,6 +28,7 @@ import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransientConnectionException;
 import java.sql.SQLTransientException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Types;
 import java.nio.file.Path;
@@ -4237,6 +4238,17 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * chunk and at each row, and a spent budget throws SQLTimeoutException, classed TIMEOUT. On SQLite, whose
      * query timeout is a busy timeout only, the row check is the limit, as for the other SQLite lookup reads.
      *
+     * <p>Partial result (search-partial-f1-01, Owner 9:47 PM 12-02): once at least one row was checked, running out
+     * of time (the budget check, or a read timeout of a chunk statement, {@link EventTrailDiagnostics#isReadTimeout})
+     * no longer fails the lookup: the result is built from the rows found so far, with
+     * {@link AdvancedQueryResult#searchedBackTo()} set to the timestamp of the last row checked. Each chunk statement
+     * runs after a savepoint; after a database cancel the transaction is rolled back to that savepoint only
+     * (PostgreSQL aborts the transaction; the savepoint rollback clears that and keeps the snapshot), so the page's
+     * rows are read in the same snapshot the scan counted them in. Should the page read still come back short of the
+     * ids it asked for, the lookup fails with the time limit it ran into ("search did not finish"), never a broken
+     * screen. Each partial lookup writes one INFO log line ({@link #partialLookupLogLine}). With no row checked the
+     * lookup still fails as TIMEOUT; a read canceled because storage is stopping still fails.</p>
+     *
      * <p>The exact-name filter ({@link LoggedNameFilter}) uses the same scan: its SQL part is only a necessary
      * condition, and each candidate also passes only when its decoded logged name equals the typed name. A row
      * must pass the text check (when there is one) and the name check (when there is one). A candidate the
@@ -4278,47 +4290,85 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 + " ORDER BY timestamp DESC, id DESC LIMIT ?";
         CandidateScan scan = new CandidateScan(perPage, requestedPage);
         List<String> stored = new ArrayList<>();
-        int rowsInChunk;
-        do {
-            int chunkTimeoutSeconds = remainingScanSeconds(deadline, budgetSeconds);
-            boolean firstChunk = !scan.positioned;
-            try (PreparedStatement chunk = connection.prepareStatement(firstChunk ? firstChunkSql : nextChunkSql)) {
-                chunk.setQueryTimeout(chunkTimeoutSeconds);
-                int index = bind(chunk, where.params);
-                if (!firstChunk) {
-                    chunk.setLong(index++, scan.lastTimestamp);
-                    chunk.setLong(index++, scan.lastTimestamp);
-                    chunk.setLong(index++, scan.lastId);
-                }
-                chunk.setInt(index, chunkRows);
-                rowsInChunk = withActiveReadStatement(chunk, () -> {
-                    int rows = 0;
-                    try (ResultSet rs = chunk.executeQuery()) {
-                        while (rs.next()) {
-                            remainingScanSeconds(deadline, budgetSeconds);
-                            rows++;
-                            long id = rs.getLong(1);
-                            scan.position(rs.getLong(2), id);
-                            stored.clear();
-                            for (int column = 0; column < readColumns.size(); column++) {
-                                stored.add(rs.getString(column + 3));
-                            }
-                            boolean matches = check == null || check.matches(stored.subList(0, textColumns));
-                            if (matches && nameCheck != null) {
-                                matches = nameCheck.matches(payloadCodec, stored.get(actionColumn),
-                                        stored.get(subjectColumn), stored.get(payloadColumn));
-                            }
-                            if (matches && thingCheck != null) {
-                                matches = thingCheck.matchesRow(payloadCodec, stored.get(actionColumn),
-                                        stored.get(subjectColumn), stored.get(payloadColumn));
-                            }
-                            if (matches) scan.match(id);
-                        }
+        Exception partialCause = null;
+        Savepoint chunkSavepoint = null;
+        try {
+            int rowsInChunk;
+            do {
+                int chunkTimeoutSeconds = remainingScanSeconds(deadline, budgetSeconds);
+                boolean firstChunk = !scan.positioned;
+                try (PreparedStatement chunk =
+                             connection.prepareStatement(firstChunk ? firstChunkSql : nextChunkSql)) {
+                    chunk.setQueryTimeout(chunkTimeoutSeconds);
+                    int index = bind(chunk, where.params);
+                    if (!firstChunk) {
+                        chunk.setLong(index++, scan.lastTimestamp);
+                        chunk.setLong(index++, scan.lastTimestamp);
+                        chunk.setLong(index++, scan.lastId);
                     }
-                    return rows;
-                });
+                    chunk.setInt(index, chunkRows);
+                    // A database cancel of this chunk rolls back to here only, so the scan's snapshot (taken by an
+                    // earlier chunk) is kept for the page read (search-partial-f1-01 own check MINOR-1).
+                    chunkSavepoint = connection.setSavepoint();
+                    rowsInChunk = withActiveReadStatement(chunk, () -> {
+                        int rows = 0;
+                        try (ResultSet rs = executeCandidateChunk(connection, chunk)) {
+                            while (rs.next()) {
+                                // Checked before the row is taken, so scan.lastTimestamp is always a row whose
+                                // check finished.
+                                remainingScanSeconds(deadline, budgetSeconds);
+                                rows++;
+                                long id = rs.getLong(1);
+                                scan.position(rs.getLong(2), id);
+                                stored.clear();
+                                for (int column = 0; column < readColumns.size(); column++) {
+                                    stored.add(rs.getString(column + 3));
+                                }
+                                boolean matches = check == null || check.matches(stored.subList(0, textColumns));
+                                if (matches && nameCheck != null) {
+                                    matches = nameCheck.matches(payloadCodec, stored.get(actionColumn),
+                                            stored.get(subjectColumn), stored.get(payloadColumn));
+                                }
+                                if (matches && thingCheck != null) {
+                                    matches = thingCheck.matchesRow(payloadCodec, stored.get(actionColumn),
+                                            stored.get(subjectColumn), stored.get(payloadColumn));
+                                }
+                                if (matches) scan.match(id);
+                            }
+                        }
+                        return rows;
+                    });
+                }
+                Savepoint finished = chunkSavepoint;
+                chunkSavepoint = null;
+                connection.releaseSavepoint(finished);
+            } while (rowsInChunk == chunkRows);
+        } catch (Exception failure) {
+            // search-partial-f1-01 (Owner 9:47 PM 12-02): a search that ran out of time after checking some rows
+            // shows what it found, marked partial, never a bare "0 results". Nothing checked keeps the TIMEOUT
+            // failure; any other failure, and a read canceled because storage is stopping, still fails the lookup.
+            if (!scan.positioned || !EventTrailDiagnostics.isReadTimeout(failure) || currentReadCanceled()) {
+                throw failure;
             }
-        } while (rowsInChunk == chunkRows);
+            boolean databaseCancel = !(failure instanceof ScanBudgetSpentException);
+            // A database cancel with no chunk savepoint to return to (it came from outside a chunk statement)
+            // cannot keep the scan's snapshot, so it fails the lookup as it did before partial results.
+            if (databaseCancel && chunkSavepoint == null) throw failure;
+            try {
+                if (databaseCancel) {
+                    // The database canceled a chunk statement (PostgreSQL has aborted the transaction): roll back
+                    // to the chunk's savepoint, which clears the aborted state and keeps the transaction and its
+                    // snapshot, so the page's rows are read in the snapshot the scan counted them in.
+                    connection.rollback(chunkSavepoint);
+                }
+                if (chunkSavepoint != null) connection.releaseSavepoint(chunkSavepoint);
+            } catch (SQLException savepointFailure) {
+                // The caller rolls the transaction back and restores or evicts the connection.
+                failure.addSuppressed(savepointFailure);
+                throw failure;
+            }
+            partialCause = failure;
+        }
         afterAdvancedCount(connection, scan.total);
         long total = scan.total;
         int totalPages = total == 0L ? 1 : (int) Math.min(Integer.MAX_VALUE, (total + perPage - 1L) / perPage);
@@ -4339,18 +4389,75 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 });
             }
         }
-        return new AdvancedQueryResult(total, entries, page, totalPages);
+        if (partialCause == null) return new AdvancedQueryResult(total, entries, page, totalPages);
+        if (entries.size() < ids.size()) {
+            // Belt and braces (own check MINOR-1 b): a page short of the rows the scan counted cannot be shown
+            // (the screen's page window rejects it), so the lookup fails with the time limit it ran into and the
+            // moderator sees "search did not finish" instead of no screen at all.
+            throw partialCause;
+        }
+        LOGGER.info(partialLookupLogLine(getBackendName(), budgetSeconds,
+                partialCause instanceof ScanBudgetSpentException, total, scan.lastTimestamp));
+        return new AdvancedQueryResult(total, entries, page, totalPages, scan.lastTimestamp);
+    }
+
+    /**
+     * search-partial-f1-01 NIT-5: the one INFO line a partial lookup writes. It names the backend, the time limit,
+     * what stopped the scan, the matches kept and how far back the scan read; it carries nothing the player typed.
+     */
+    static String partialLookupLogLine(String backend, int budgetSeconds, boolean stoppedByBudgetCheck,
+            long matches, long searchedBackToMillis) {
+        return "EventTrail " + backend + " lookup with a text or name filter ran past its " + budgetSeconds
+                + " s query time limit (" + (stoppedByBudgetCheck ? "scan time check" : "database canceled the read")
+                + "); showing " + matches + " match(es) found, searched back to "
+                + java.time.Instant.ofEpochMilli(searchedBackToMillis) + " (" + searchedBackToMillis
+                + " ms); older rows NOT searched";
+    }
+
+    /**
+     * search-partial-f1-01 test seam: runs one candidate chunk statement. A test may throw a database cancel here
+     * (a timeout SQLException inside a chunk), as a driver does when the chunk's query timeout fires.
+     */
+    ResultSet executeCandidateChunk(Connection connection, PreparedStatement chunk) throws SQLException {
+        CandidateChunkRunner runner = candidateChunkForTest;
+        return runner == null ? chunk.executeQuery() : runner.run(connection, chunk);
+    }
+
+    /**
+     * search-partial-f1-01 test seam for the final MySQL and PostgreSQL storages, which a test cannot subclass (DB
+     * suite): when set, runs each candidate chunk statement instead of {@code chunk.executeQuery()}. Null in
+     * production.
+     */
+    volatile CandidateChunkRunner candidateChunkForTest;
+
+    /** Runs one candidate chunk statement on the read transaction's connection (test seam). */
+    @FunctionalInterface
+    interface CandidateChunkRunner {
+        ResultSet run(Connection connection, PreparedStatement chunk) throws SQLException;
+    }
+
+    /** True when this thread's read was canceled because storage is stopping (not a time limit). */
+    private boolean currentReadCanceled() {
+        ReadOperation operation = currentReadOperation.get();
+        return operation != null && operation.isCanceled();
     }
 
     /** Seconds left of the scan budget (at least 1, rounded up); throws once the budget is spent. */
     private int remainingScanSeconds(long deadline, int budgetSeconds) throws SQLTimeoutException {
         long remaining = deadline - candidateScanNanoTime();
         if (remaining <= 0L) {
-            throw new SQLTimeoutException(
+            throw new ScanBudgetSpentException(
                     "EventTrail lookup check (text or name filter) ran past the " + budgetSeconds
                             + " s query time limit");
         }
         return (int) Math.max(1L, (remaining + 999_999_999L) / 1_000_000_000L);
+    }
+
+    /** The scan's own budget check ran out (no statement failed, so the read transaction is still usable). */
+    private static final class ScanBudgetSpentException extends SQLTimeoutException {
+        private ScanBudgetSpentException(String message) {
+            super(message);
+        }
     }
 
     /** The Java-checked scan's state: matches so far, the two kept pages of ids, and the last row read. */

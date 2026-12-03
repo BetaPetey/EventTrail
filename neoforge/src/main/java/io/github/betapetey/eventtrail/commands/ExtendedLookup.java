@@ -1275,7 +1275,8 @@ public final class ExtendedLookup {
                 () -> server.getPlayerList().getPlayer(playerId),
                 player,
                 (currentPlayer, result) -> handlePageResult(
-                        transition, session, playerId, requestedPage, result.totalPages(), detachedLinks.get(),
+                        transition, session, playerId, requestedPage, result.totalPages(), result.searchedBackTo(),
+                        detachedLinks.get(),
                         () -> revalidatePageLookupState(playerId, session,
                                 node -> EventTrailPermissions.hasExactPermission(
                                         currentPlayer.createCommandSourceStack(), node)),
@@ -1752,6 +1753,27 @@ public final class ExtendedLookup {
             Supplier<String> permissionRecheck,
             Consumer<Component> send,
             Runnable showRequestedPage) {
+        handlePageResult(transition, session, playerId, requestedPage, totalPages, null, detachedLinks,
+                permissionRecheck, send, showRequestedPage);
+    }
+
+    /**
+     * {@link #handlePageResult} for a page result that may be partial: {@code searchedBackTo} is null for a search
+     * that finished. A page past the end of a partial result is not said not to exist (older rows were not searched,
+     * so it may): the page on screen stays, as for any page past the end, and one line says the search did not reach
+     * that page, with the Owner's "searched back to <date> only; older rows NOT searched" (search-partial-f1-01).
+     */
+    static void handlePageResult(
+            RequestTransition transition,
+            LookupSession session,
+            UUID playerId,
+            int requestedPage,
+            int totalPages,
+            Long searchedBackTo,
+            ConcurrentHashMap<String, TeleportLink> detachedLinks,
+            Supplier<String> permissionRecheck,
+            Consumer<Component> send,
+            Runnable showRequestedPage) {
         if (!InvestigationSessions.REGISTRY.isPending(transition)) return;
         String denial = permissionRecheck.get();
         if (denial != null) {
@@ -1761,10 +1783,21 @@ public final class ExtendedLookup {
         if (isPastTheEnd(requestedPage, totalPages)) {
             // Same message as inspect; the page on screen, its session and its links stay as they were.
             if (!keepShownPage(transition, session, playerId, detachedLinks)) return;
-            send.accept(pageDoesNotExist(requestedPage));
+            send.accept(searchedBackTo == null ? pageDoesNotExist(requestedPage)
+                    : pageNotReached(requestedPage, searchedBackTo, ZoneId.systemDefault()));
             return;
         }
         showRequestedPage.run();
+    }
+
+    /**
+     * A page past the end of a partial result: {@code Page N was not reached: searched back to <date> only; older rows
+     * NOT searched}, YELLOW like the line on the results screen, in the server's zone as the rows' times are.
+     */
+    static Component pageNotReached(int requestedPage, long searchedBackTo, ZoneId displayZone) {
+        return Component.literal("Page " + requestedPage + " was not reached: "
+                + AuditResultsComponentRenderer.searchedBackToLine(searchedBackTo, displayZone))
+                .withStyle(ChatFormatting.YELLOW);
     }
 
     /**
@@ -1904,7 +1937,8 @@ public final class ExtendedLookup {
                 result.totalPages(),
                 System.currentTimeMillis() - started,
                 query.withPage(result.page()),
-                verdicts
+                verdicts,
+                result.searchedBackTo()
         );
     }
 
@@ -1922,20 +1956,40 @@ public final class ExtendedLookup {
                 session.scope() == Scope.GLOBAL ? LookupSummaryView.ALL_DIMENSIONS : session.world(),
                 result.elapsedMs(),
                 session.baseQuery(),
-                session.scope() == Scope.RADIUS ? session.world() : null);
+                session.scope() == Scope.RADIUS ? session.world() : null,
+                result.searchedBackTo());
         LookupResultsView view = ENTRY_PRESENTER.lookup(
                 summary,
                 page,
                 session.scope() == Scope.GLOBAL,
                 lookupNavigationTargets(player.getUUID(), canRunTeleportLinks(player.createCommandSourceStack())),
                 result.verdicts());
-        // The Owner's two lines (Q248 A): only when nothing is found, in the rows' place inside the Design B frame.
-        List<String> noMatch = result.total() == 0L && view.rows().isEmpty()
-                ? noMatchLines(session.baseQuery(), installedModIds()) : List.of();
-        RESULTS_RENDERER.render(view, noMatch).forEach(player::sendSystemMessage);
-        if (result.total() == 0L) {
-            InvestigationSessions.REGISTRY.revokeLookup(player.getUUID());
-        }
+        lookupScreen(RESULTS_RENDERER, view, session.baseQuery(), installedModIds()).forEach(player::sendSystemMessage);
+        afterLookupScreen(player.getUUID(), result.total(), result.searchedBackTo());
+    }
+
+    /**
+     * After a lookup screen is sent (a package-visible seam): a complete search that found nothing has nothing to page
+     * through, so its lookup session is revoked. A partial one ({@code searchedBackTo} not null) keeps its session, even
+     * with no match so far, so "/eventtrail page" runs the search again (with a fresh time limit) instead of saying
+     * there are no results (search-partial-f1-01).
+     */
+    static void afterLookupScreen(UUID playerId, long total, Long searchedBackTo) {
+        if (total == 0L && searchedBackTo == null) InvestigationSessions.REGISTRY.revokeLookup(playerId);
+    }
+
+    /**
+     * The lookup screen's lines (a package-visible seam). The Owner's no-match lines (Q248 A) show only when the search
+     * finished and found nothing, in the rows' place inside the Design B frame. A search that ran out of time
+     * (search-partial-f1-01, Owner 9:47 PM 12-02) shows "N+ results" (or "0 results so far") and the line
+     * "searched back to <date> only; older rows NOT searched" right after the rows, never a no-match line.
+     */
+    static List<Component> lookupScreen(AuditResultsComponentRenderer renderer, LookupResultsView view,
+            String baseQuery, Collection<String> installedModIds) {
+        LookupSummaryView summary = view.summary();
+        List<String> noMatch = summary.resultCount() == 0L && view.rows().isEmpty() && !summary.partial()
+                ? noMatchLines(baseQuery, installedModIds) : List.of();
+        return renderer.render(view, noMatch);
     }
 
     /**
@@ -2674,8 +2728,10 @@ public final class ExtendedLookup {
         String error;
     }
 
+    /** {@code searchedBackTo}: null for a complete search, else the partial result's last checked row timestamp. */
     private record QueryResult(long total, List<AuditRecord> entries, int page, int totalPages,
-                               long elapsedMs, AdvancedQuery query, ExplosionVerdicts verdicts) {}
+                               long elapsedMs, AdvancedQuery query, ExplosionVerdicts verdicts,
+                               Long searchedBackTo) {}
 
     static record LookupSession(
             Scope scope,

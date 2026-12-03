@@ -9,7 +9,9 @@ import java.util.Optional;
  * search's own tokens, plus " in <world>" for a radius search). {@code baseQuery} is the canonical query text the
  * filter line shows and its click puts back in the chat box; {@code scopeWorld} is the world a radius search covers.
  * {@code radius}, {@code timeLabel} and {@code worldLabel} are kept for existing callers and for summaries built
- * without a base query.
+ * without a base query. {@code searchedBackTo} is null for a complete search; for a search that ran out of time after
+ * checking some rows (search-partial-f1-01) it is the timestamp (epoch milliseconds) of the last row checked, the
+ * count reads "N+ results" ("0 results so far" when none matched), and the screen adds the "searched back to" line.
  */
 public record LookupSummaryView(
         long resultCount,
@@ -18,7 +20,8 @@ public record LookupSummaryView(
         String worldLabel,
         long queryMillis,
         String baseQuery,
-        String scopeWorld) {
+        String scopeWorld,
+        Long searchedBackTo) {
 
     public static final String ALL_DIMENSIONS = "All dimensions";
     public static final String LOOKUP_COMMAND_PREFIX = "/eventtrail lookup ";
@@ -37,13 +40,28 @@ public record LookupSummaryView(
         if (scopeWorld != null && scopeWorld.isBlank()) scopeWorld = null;
     }
 
+    /** A complete search's summary. */
+    public LookupSummaryView(long resultCount, Integer radius, String timeLabel, String worldLabel, long queryMillis,
+            String baseQuery, String scopeWorld) {
+        this(resultCount, radius, timeLabel, worldLabel, queryMillis, baseQuery, scopeWorld, null);
+    }
+
     /** The earlier form with no base query: the filter line is rebuilt from the scope and time, with no click. */
     public LookupSummaryView(long resultCount, Integer radius, String timeLabel, String worldLabel, long queryMillis) {
         this(resultCount, radius, timeLabel, worldLabel, queryMillis, null, radius == null ? null : worldLabel);
     }
 
-    /** "1 result" or "N results". */
+    /** True when the search did not check every row in range (it ran out of time). */
+    public boolean partial() {
+        return searchedBackTo != null;
+    }
+
+    /**
+     * "1 result" or "N results"; for a partial search "N+ results", or "0 results so far" when nothing matched, so a
+     * search that did not finish never reads as a bare "0 results" (Owner 9:47 PM 12-02).
+     */
     public String resultText() {
+        if (partial()) return resultCount == 0L ? "0 results so far" : resultCount + "+ results";
         return resultCount + (resultCount == 1L ? " result" : " results");
     }
 

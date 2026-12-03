@@ -70,21 +70,38 @@ public final class AuditResultsComponentRenderer {
     /**
      * The lookup screen, with the no-match lines (ExtendedLookup.noMatchLines, Q248 A) in the rows' place when the
      * page has no rows. The lines are shown as given, one chat line each, GRAY; with rows they are not shown.
+     *
+     * <p>A partial search (it ran out of time, {@link LookupSummaryView#partial()}) never shows the no-match lines,
+     * and gets one YELLOW line right after the rows: {@link #searchedBackToLine} (Owner 9:47 PM 12-02).</p>
      */
     public List<Component> render(LookupResultsView view, List<String> noMatchLines) {
         Objects.requireNonNull(view, "view");
         ZoneId displayZone = zone.get();
+        LookupSummaryView summary = view.summary();
         List<Component> lines = new ArrayList<>();
         lines.add(titleRule(LOOKUP_TITLE));
-        lines.add(summaryLine(view.summary().resultText(), view.summary().queryText()));
-        lines.add(filterLine(view.summary()));
+        lines.add(summaryLine(summary.resultText(), summary.queryText()));
+        lines.add(filterLine(summary));
         lines.add(ChatRule.solid());
         for (AuditRowView row : view.rows()) lines.add(row(row, true, displayZone));
-        if (view.rows().isEmpty() && noMatchLines != null) {
+        if (view.rows().isEmpty() && noMatchLines != null && !summary.partial()) {
             for (String note : noMatchLines) lines.add(Component.literal(note).withStyle(ChatFormatting.GRAY));
+        }
+        if (summary.partial()) {
+            lines.add(Component.literal(searchedBackToLine(summary.searchedBackTo(), displayZone))
+                    .withStyle(ChatFormatting.YELLOW));
         }
         lines.add(navigationRenderer.render(view.navigation()));
         return List.copyOf(lines);
+    }
+
+    /**
+     * The Owner's line for a search that ran out of time (9:47 PM 12-02): {@code searched back to <date> only; older
+     * rows NOT searched}, the date in the one display form every row's exact time uses ({@link #exactTime}).
+     */
+    public static String searchedBackToLine(long searchedBackToMillis, ZoneId displayZone) {
+        return "searched back to " + DisplayTimeFormatter.format(searchedBackToMillis, displayZone)
+                + " only; older rows NOT searched";
     }
 
     public List<Component> renderInspect(InspectResultsView view) {
