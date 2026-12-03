@@ -16,6 +16,8 @@ io.github.betapetey.eventtrail.events.mekanism.MekanismMeltdownBlasts	mekanism	m
 io.github.betapetey.eventtrail.events.parts.Ae2InPlaceMoves	ae2	ae2	support
 io.github.betapetey.eventtrail.events.parts.Ae2PartReader	ae2	ae2	part-reader
 io.github.betapetey.eventtrail.events.parts.Ae2PartSlots	ae2	ae2	support
+io.github.betapetey.eventtrail.events.parts.CobbleFurniesPartReader	cobblefurnies	cobblefurnies	part-reader
+io.github.betapetey.eventtrail.events.parts.CobbleFurniesPartSlots	cobblefurnies	cobblefurnies	support
 io.github.betapetey.eventtrail.events.parts.EnderIoPartReader	enderio	enderio	part-reader
 io.github.betapetey.eventtrail.events.parts.EnderIoPartSlots	enderio	enderio	support
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	integrated	integrateddynamics	support

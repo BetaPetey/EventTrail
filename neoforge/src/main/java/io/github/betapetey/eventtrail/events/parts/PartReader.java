@@ -62,6 +62,16 @@ public interface PartReader {
      */
     List<Piece> pieces(BlockEntity blockEntity);
 
+    /** True when a player's own click can put a piece into the claimed block entity and warrants a DEPOSIT row. */
+    default boolean recordsAdditions() {
+        return false;
+    }
+
+    /** Frozen provider id of addition rows, matching {@code [a-z0-9_.-]+} and at most 96 characters. */
+    default String additionProviderId() {
+        return null;
+    }
+
     /**
      * One removable piece in one slot of a claimed block.
      *

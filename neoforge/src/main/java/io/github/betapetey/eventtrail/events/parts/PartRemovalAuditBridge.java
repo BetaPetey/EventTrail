@@ -166,7 +166,9 @@ public final class PartRemovalAuditBridge {
             new ReaderRow(AdapterKey.PARTS_AE2, READER_PACKAGE + "Ae2PartReader", "ae2-part-removal"),
             new ReaderRow(AdapterKey.PARTS_INTEGRATED_DYNAMICS, READER_PACKAGE + "IntegratedDynamicsPartReader",
                     "integrateddynamics-part-removal"),
-            new ReaderRow(AdapterKey.PARTS_ENDERIO, READER_PACKAGE + "EnderIoPartReader", "enderio-part-removal"));
+            new ReaderRow(AdapterKey.PARTS_ENDERIO, READER_PACKAGE + "EnderIoPartReader", "enderio-part-removal"),
+            new ReaderRow(AdapterKey.PARTS_COBBLEFURNIES, READER_PACKAGE + "CobbleFurniesPartReader",
+                    "cobblefurnies-part-removal"));
 
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
     /**
@@ -862,7 +864,10 @@ public final class PartRemovalAuditBridge {
 
     /** How an action that the existing break path does not own and that was not voided ends (r3 review M-1, M-2). */
     enum Ending {
-        /** Nothing was removed (no change, or an in-place change): no row, no line, no count. */
+        /**
+         * Nothing was removed (no change, an in-place change, or a piece put in): no removal row, no line, no count;
+         * on the use path a reader that records additions may write one DEPOSIT row through the addition leg.
+         */
         NOTHING(null),
         /** {@link PartRemovalAuditBridge#blockReplaced}: nothing written, one warning and one count. */
         REPLACED(BLOCK_REPLACED),
@@ -1462,6 +1467,7 @@ public final class PartRemovalAuditBridge {
             OpenAction action = new OpenAction(reader, handle, level, player, actor, position.immutable(), before,
                     player.getItemInHand(hand).getItem());
             action.commandEntriesAtOpen = commandEntries;
+            action.freeUseAtOpen = player.isCreative() || player.getAbilities().instabuild;
             // F6: the block's saved data taken before the action. The preimage's captured save is read at finish;
             // when the preimage kept none (writer pressure, too large, failed), the bridge takes its own save now.
             action.savedAtOpen = saveAtOpen(preimage.blockEntityEvidence(),
@@ -1505,6 +1511,9 @@ public final class PartRemovalAuditBridge {
          * M6). FU-058b: an action a command ran in ({@link PartRemovalAuditBridge#commandMasks}) writes nothing; it
          * ends right after the ending is read, silently when it removed nothing and no family touched it
          * ({@link PartRemovalAuditBridge#silentMask}), else with one {@value #COMMAND_RAN} count.
+         * An action that ends NOTHING on the use path, that no in-place family touched and that no memory card armed
+         * goes to the addition leg ({@link #additionLeg}) before the in-place finish; only a reader that records
+         * additions writes there.
          */
         void finish(OpenAction action) {
             if (ownedReturn(action)) return;
@@ -1540,6 +1549,8 @@ public final class PartRemovalAuditBridge {
                 if (!silentMask(ending, action.inPlaceTouched())) unrecorded(action, COMMAND_RAN);
                 return;
             }
+            if (ending == Ending.NOTHING && action.handle.path == PartActionSlot.Path.USE
+                    && !action.inPlaceTouched() && !action.cardAtOpen) additionLeg(action, after, frame);
             if (inPlaceFinish(action, ending, frame::moving,
                     () -> frame.isCurrent() && liveActor(action.player) && action.player.serverLevel() == action.level,
                     () -> {
@@ -1733,6 +1744,62 @@ public final class PartRemovalAuditBridge {
                 AdapterFailSafe.invalid(action.row.row().key(), RECORD_SITE, IN_PLACE_MIXED);
             }
             return true;
+        }
+
+        private void additionLeg(OpenAction action, PartSnapshot.After after, AuditBlockLocations.Frame frame) {
+            additionFinish(action, after,
+                    () -> inventoryCopy(action.player),
+                    () -> action.player.isCreative() || action.player.getAbilities().instabuild,
+                    () -> placementEnd(
+                            () -> AdapterFailSafe.active(action.row.row().key()),
+                            () -> false,
+                            () -> liveActor(action.player) && action.player.serverLevel() == action.level,
+                            () -> ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT),
+                            () -> frame,
+                            frame::currentLocation,
+                            () -> EventTrailManager.getInstance().admitCapture(),
+                            () -> action.actor != null),
+                    () -> new RowContext(action.actor, action.player.getUUID(),
+                            action.player.getGameProfile().getName(), action.before.preimage(), after.state(),
+                            frame.currentLocation().orElseThrow(), action.row.reader().additionProviderId(),
+                            EventTrailManager.getInstance().canAcceptAuditWrite()));
+        }
+
+        WriteResult additionFinish(OpenAction action, PartSnapshot.After after, Supplier<List<ItemStack>> inventoryNow,
+                                   BooleanSupplier freeUseNow, Supplier<PlacementEnd> verdict,
+                                   Supplier<RowContext> context) {
+            PartReader reader = action.row.reader();
+            if (reader == null || !reader.recordsAdditions()) return WriteResult.NOTHING;
+            String provider = reader.additionProviderId();
+            if (provider == null || provider.length() > 96 || !provider.matches("[a-z0-9_.-]+")) {
+                return WriteResult.NOTHING;
+            }
+            if (!after.sameClaimedBlockEntity()) return WriteResult.NOTHING;
+            List<PartReader.Piece> appeared = PartAdditionLeg.appeared(action.before.pieces(), after.pieces());
+            if (appeared.isEmpty()) return WriteResult.NOTHING;
+
+            AdapterKey key = action.row.row().key();
+            if (freeUseNow.getAsBoolean() != action.freeUseAtOpen) {
+                if (!action.reported) {
+                    action.reported = true;
+                    AdapterFailSafe.invalid(key, PLACEMENT_SITE, FINISH_CHECK);
+                }
+                return WriteResult.NOTHING;
+            }
+            List<ItemStack> planned = PartAdditionLeg.plan(action.before.pieces(), after.pieces(), action.freeUseAtOpen,
+                    action.handItem, action.before.inventory(), inventoryNow.get());
+            if (planned.size() != 1 || appeared.size() != 1) return WriteResult.NOTHING;
+
+            PlacementEnd end = verdict.get();
+            if (end != PlacementEnd.WRITE) {
+                if (end.reason != null && !action.reported) {
+                    action.reported = true;
+                    AdapterFailSafe.invalid(key, PLACEMENT_SITE, end.reason);
+                }
+                return end == PlacementEnd.NOT_READY ? WriteResult.NOT_READY : WriteResult.NOTHING;
+            }
+            List<AuditRecord> rows = assemblePlacement(planned.getFirst(), context.get());
+            return rows.isEmpty() ? WriteResult.NOTHING : publish(key, rows, () -> true);
         }
 
         /**
@@ -1986,6 +2053,8 @@ public final class PartRemovalAuditBridge {
         boolean commandSeen;
         /** FU-058b: the command runner's entry count when the action opened ({@link CommandEntryCount}). */
         long commandEntriesAtOpen;
+        /** Creative mode or the instabuild ability at open: the mod may take nothing from the hand. */
+        boolean freeUseAtOpen;
 
         OpenAction(
                 ReaderSlot row,

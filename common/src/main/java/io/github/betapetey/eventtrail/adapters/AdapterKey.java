@@ -13,7 +13,7 @@ import java.util.Optional;
  * {@code OptionalMenuAdapterLoader}, which names its key explicitly (GF-ADAPTERSPECS:
  * a mod may have several specifications, each with its own appended menu key;
  * today each mod has one); the other keys cover the
- * optional-mod bridges (the three part-removal readers, the three AE2
+ * optional-mod bridges (the four part-removal readers, the three AE2
  * in-place hook keys and the seven grave-mod keys included), the
  * Sophisticated linked-group guard and the Sable location provider, which have
  * no menu specification.</p>
@@ -167,7 +167,9 @@ public enum AdapterKey {
      */
     BOSSES_RISE(Kind.BRIDGE, "block_factorys_bosses", "Bosses'Rise"),
     /** Cobblemon lectern and fossil machine bridge key (one hook, no menu). */
-    COBBLEMON(Kind.BRIDGE, "cobblemon", "Cobblemon");
+    COBBLEMON(Kind.BRIDGE, "cobblemon", "Cobblemon"),
+    /** CobbleFurnies part reader key: the pot, concrete and glass pieces taken out and put in (no hook, no menu). */
+    PARTS_COBBLEFURNIES(Kind.BRIDGE, "cobblefurnies", "CobbleFurnies parts");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {
