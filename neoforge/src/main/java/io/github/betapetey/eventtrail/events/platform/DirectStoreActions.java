@@ -1,12 +1,17 @@
 package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
+import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.inventory.action.DestroyedTakes;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
+import io.github.betapetey.eventtrail.inventory.action.TrashMoveWriter;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator.Snapshot;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
+import io.github.betapetey.eventtrail.inventory.core.DirectStoreReaders;
+import io.github.betapetey.eventtrail.inventory.core.DirectStoreReaders.Rule;
 import io.github.betapetey.eventtrail.inventory.core.EvidenceKind;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
@@ -17,12 +22,14 @@ import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
@@ -38,6 +45,8 @@ import org.apache.logging.log4j.LogManager;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -106,6 +115,11 @@ public final class DirectStoreActions {
         NO_LOCATION,
         POLICY,
         NOT_ADMITTED,
+        READER_CONFLICT,
+        NO_HOLDER,
+        FAR_STORE,
+        READER_GONE,
+        NOT_DESTROYED,
         FAILED
     }
 
@@ -346,6 +360,15 @@ public final class DirectStoreActions {
         /** A copy of the scope's hand's stack at begin (FU-300: a creative deposit's held stack). */
         final ItemStack held;
         final PhysicalContainerLocationBinding location;
+        final BlockPos clicked;
+        final DirectStoreReaders.Answer answer;
+        final DirectStoreReaders.Store readerBefore;
+        final Optional<ContainerTarget> target0;
+        final String blockId;
+        final String blockName;
+        final String blockTranslationKey;
+        final boolean useOn;
+        boolean vanishing;
         final long when = System.currentTimeMillis();
         boolean ended;
 
@@ -353,7 +376,8 @@ public final class DirectStoreActions {
               BlockEntity blockEntity, Block block, GameType mode, Inventory inventory, AbstractContainerMenu menu,
               ItemStack cursor, DirectStoreSources.Layout layout, List<DirectStoreSources.Reading> before,
               Map<InventoryItemIdentity, Long> playerBefore, ItemStack held,
-              PhysicalContainerLocationBinding location) {
+              PhysicalContainerLocationBinding location, BlockPos clicked, DirectStoreReaders.Answer answer,
+              ContainerTarget nativeTarget, boolean useOn) {
             this.claims = claims;
             this.player = player;
             this.level = level;
@@ -368,6 +392,14 @@ public final class DirectStoreActions {
             this.playerBefore = playerBefore;
             this.held = held;
             this.location = location;
+            this.clicked = clicked;
+            this.answer = answer;
+            this.readerBefore = answer == null ? null : answer.store();
+            this.target0 = answer == null ? Optional.empty() : location.currentTarget();
+            this.blockId = answer == null ? null : BuiltInRegistries.BLOCK.getKey(block).toString();
+            this.blockName = answer == null ? null : nativeTarget.label();
+            this.blockTranslationKey = answer == null ? null : block.getDescriptionId();
+            this.useOn = useOn;
         }
     }
 
@@ -447,19 +479,48 @@ public final class DirectStoreActions {
      * Opens a watch at the clicked block entity, or null when a begin guard refuses. {@code hand}: the scope's hand,
      * whose stack is a creative deposit's held stack (null: none). Never throws.
      */
-    static Watch begin(ServerPlayer player, ServerLevel level, BlockPos clicked, InteractionHand hand) {
+    static Watch begin(ServerPlayer player, ServerLevel level, BlockPos clicked, InteractionHand hand, boolean useOn) {
         try {
             if (player == null || level == null || clicked == null) return null;
             BlockPos position = clicked.immutable();
+            DirectStoreReaders.Answer answer = null;
+            if (DirectStoreReaders.any() && level.hasChunkAt(clicked)) {
+                DirectStoreReaders.Lookup lookup = DirectStoreReaders.find(level, clicked,
+                        level.getBlockState(clicked), level.getBlockEntity(clicked));
+                if (lookup.found() == DirectStoreReaders.Found.CONFLICT) {
+                    count(Refusal.READER_CONFLICT);
+                    return null;
+                }
+                if (lookup.found() == DirectStoreReaders.Found.ONE) {
+                    answer = lookup.answer();
+                    switch (DirectStoreReaders.placement(clicked, answer.store())) {
+                        case FAR_STORE -> {
+                            count(Refusal.FAR_STORE);
+                            return null;
+                        }
+                        case NO_HOLDER -> {
+                            count(Refusal.NO_HOLDER);
+                            return null;
+                        }
+                        case OK -> position = answer.store().position();
+                    }
+                }
+            }
             LiveBegin view = new LiveBegin(player, level, position);
             BeginRefusal refused = beginGuards(view);
             if (refused == BeginRefusal.LOOT_PENDING) count(Refusal.LOOT_PENDING);
+            if (answer != null && refused == BeginRefusal.NO_BLOCK_ENTITY) count(Refusal.NO_HOLDER);
             if (refused != null) return null;
             BlockEntity blockEntity = view.blockEntity();
+            if (answer != null && blockEntity != answer.store().holder()) {
+                count(Refusal.NO_HOLDER);
+                return null;
+            }
             AbstractContainerMenu menu = player.containerMenu;
             Inventory inventory = player.getInventory();
             DirectStoreClaims.Watch claims = DirectStoreClaims.beginWatch(
-                    new PlayerActionScopeFrame.Key(level, position));
+                    new PlayerActionScopeFrame.Key(level, position),
+                    position.equals(clicked) ? null : new PlayerActionScopeFrame.Key(level, clicked.immutable()));
             if (claims == null) {
                 // A live claim holds the position, or a watch is still open on this thread (counted and warned
                 // by DirectStoreClaims as a leftover): no watch, counted (fix round 1, MINOR-1).
@@ -467,13 +528,16 @@ public final class DirectStoreActions {
                 return null;
             }
             try {
-                DirectStoreSources.Layout layout = DirectStoreSources.cachedLayout(blockEntity.getClass(),
-                        BlockEntity.class);
-                if (layout.refused()) {
-                    DirectStoreClaims.endWatch(claims);
-                    return null;
+                DirectStoreSources.Layout layout = null;
+                List<DirectStoreSources.Reading> before = null;
+                if (answer == null) {
+                    layout = DirectStoreSources.cachedLayout(blockEntity.getClass(), BlockEntity.class);
+                    if (layout.refused()) {
+                        DirectStoreClaims.endWatch(claims);
+                        return null;
+                    }
+                    before = DirectStoreSources.read(blockEntity, layout);
                 }
-                List<DirectStoreSources.Reading> before = DirectStoreSources.read(blockEntity, layout);
                 Map<InventoryItemIdentity, Long> playerBefore = playerTotals(inventory);
                 BlockState state = level.getBlockState(position);
                 ContainerTarget nativeTarget = ContainerTarget.block(level.dimension().location().toString(),
@@ -488,7 +552,8 @@ public final class DirectStoreActions {
                 }
                 return new Watch(claims, player, level, position, blockEntity, state.getBlock(), view.mode(), inventory,
                         menu, menu.getCarried().copy(), layout, before, playerBefore,
-                        hand == null ? ItemStack.EMPTY : player.getItemInHand(hand).copy(), location.get());
+                        hand == null ? ItemStack.EMPTY : player.getItemInHand(hand).copy(), location.get(),
+                        clicked.immutable(), answer, nativeTarget, useOn);
             } catch (DirectStoreSources.Unreadable unreadable) {
                 DirectStoreClaims.endWatch(claims);
                 count(Refusal.UNREADABLE);
@@ -510,7 +575,8 @@ public final class DirectStoreActions {
         Refusal refusal;
         try {
             boolean claimed = DirectStoreClaims.endWatch(watch.claims)
-                    || DirectStoreClaims.claimed(watch.level, watch.position);
+                    || DirectStoreClaims.claimed(watch.level, watch.position)
+                    || (!watch.position.equals(watch.clicked) && DirectStoreClaims.claimed(watch.level, watch.clicked));
             refusal = scopeGuards(claimed, evidence);
             if (refusal == null) refusal = record(watch);
         } catch (Throwable failure) {
@@ -519,6 +585,38 @@ public final class DirectStoreActions {
         }
         count(refusal);
         return refusal;
+    }
+
+    /** Whether a use-on watch owns the withdrawal when its store vanishes before the observer runs. */
+    static boolean watchesVanishedStore(Watch watch, boolean use, boolean hadBreakSession) {
+        return watch != null && !watch.ended && watch.readerBefore != null
+                && vanishedOwner(watch.useOn, use, hadBreakSession, watch.readerBefore.rules())
+                && storeGone(watch.expected, new LiveWorld(watch));
+    }
+
+    static boolean vanishedOwner(boolean useOn, boolean use, boolean hadBreakSession, Set<Rule> rules) {
+        return useOn && use && !hadBreakSession && rules.contains(Rule.VANISH_OWNER);
+    }
+
+    private static boolean storeGone(Expected expected, WorldView now) {
+        return now.chunkLoaded() && (now.blockEntityRemoved() || now.levelBlock() != expected.block());
+    }
+
+    static Refusal vanishedGuards(Expected expected, WorldView now, Refusal world) {
+        if (world != Refusal.BLOCK_CHANGED || !storeGone(expected, now)) return world;
+        return now.lootPending() ? Refusal.LOOT_PENDING : null;
+    }
+
+    /** Ends a vanished-store watch and returns the location only when its rows were handed to storage. */
+    static AuditLocation finishVanished(Watch watch, ScopeEvidence evidence) {
+        if (watch == null || watch.ended) return null;
+        watch.vanishing = true;
+        return vanishedLocation(finish(watch, evidence), watch.target0);
+    }
+
+    static AuditLocation vanishedLocation(Refusal result, Optional<ContainerTarget> target) {
+        return result == Refusal.RECORDED ? target.map(where ->
+                AuditLocation.of(where.dimensionId(), where.x(), where.y(), where.z())).orElse(null) : null;
     }
 
     /** The scope's guards in order; null when all pass. */
@@ -537,56 +635,96 @@ public final class DirectStoreActions {
     private static Refusal record(Watch watch) {
         ServerPlayer player = watch.player;
         Refusal world = worldGuards(watch.expected, new LiveWorld(watch));
+        if (watch.vanishing) world = vanishedGuards(watch.expected, new LiveWorld(watch), world);
         if (world != null) return world;
-        List<DirectStoreSources.Reading> after;
-        Map<InventoryItemIdentity, Long> playerAfter;
-        DirectStoreSources.Selection selection;
-        try {
-            after = DirectStoreSources.read(watch.blockEntity, watch.layout);
-            selection = DirectStoreSources.select(watch.before, after);
-            playerAfter = playerTotals(watch.inventory);
-        } catch (DirectStoreSources.Unreadable unreadable) {
-            return Refusal.UNREADABLE;
-        }
-        switch (selection.outcome()) {
-            case NONE -> {
-                return Refusal.NO_CHANGE;
+        List<PhysicalInventoryActionCorrelator.Transfer> transfers;
+        List<DestroyedPart> destroyed;
+        if (watch.answer == null) {
+            List<DirectStoreSources.Reading> after;
+            Map<InventoryItemIdentity, Long> playerAfter;
+            DirectStoreSources.Selection selection;
+            try {
+                after = DirectStoreSources.read(watch.blockEntity, watch.layout);
+                selection = DirectStoreSources.select(watch.before, after);
+                playerAfter = playerTotals(watch.inventory);
+            } catch (DirectStoreSources.Unreadable unreadable) {
+                return Refusal.UNREADABLE;
             }
-            case MANY -> {
-                return Refusal.MANY_STORES;
+            switch (selection.outcome()) {
+                case NONE -> {
+                    return Refusal.NO_CHANGE;
+                }
+                case MANY -> {
+                    return Refusal.MANY_STORES;
+                }
+                case UNPROVEN -> {
+                    return Refusal.UNPROVEN_STORE;
+                }
+                default -> { }
             }
-            case UNPROVEN -> {
-                return Refusal.UNPROVEN_STORE;
+            Map<InventoryItemIdentity, Long> storeBefore = DirectStoreSources.totals(watch.before.get(selection.index()));
+            Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(after.get(selection.index()));
+            List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
+                    storeAfter, playerAfter);
+            if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {
+                // FU-300 (Owner D5): the scope's guards passed, so no other player's action and no ticket work ran in it.
+                balanced = creativeBalance(CreativeStoreMoves.actor(player, false), watch.held,
+                        watch.blockEntity.getClass(), storeBefore, watch.playerBefore, storeAfter, playerAfter,
+                        item -> !CreativeStoreMoves.hasRoomFor(watch.inventory, item));
             }
-            default -> { }
+            if (balanced == null) return Refusal.UNBALANCED;
+            transfers = balanced;
+            destroyed = List.of();
+        } else {
+            DirectStoreReaders.Store after = watch.vanishing ? null : DirectStoreReaders.again(watch.answer, watch.level);
+            if (!watch.vanishing && (after == null || !watch.position.equals(after.position())
+                    || after.holder() != watch.blockEntity)) return Refusal.READER_GONE;
+            ReadBalance reading;
+            try {
+                reading = balanceRead(storeTotals(watch.readerBefore, watch.vanishing), watch.playerBefore,
+                        after == null ? Map.of() : storeTotals(after, false), playerTotals(watch.inventory),
+                        watch.readerBefore.rules(), watch.readerBefore.vessels(), watch.held, watch.useOn,
+                        item -> CreativeStoreMoves.hasRoomFor(watch.inventory, item));
+            } catch (DirectStoreSources.Unreadable unreadable) {
+                return Refusal.UNREADABLE;
+            }
+            if (reading == null) {
+                if (watch.useOn && watch.readerBefore.rules().contains(Rule.DESTROYED_TAKE)) count(Refusal.NOT_DESTROYED);
+                return Refusal.UNBALANCED;
+            }
+            transfers = reading.transfers();
+            destroyed = reading.destroyed();
         }
-        Map<InventoryItemIdentity, Long> storeBefore = DirectStoreSources.totals(watch.before.get(selection.index()));
-        Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(after.get(selection.index()));
-        List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
-                storeAfter, playerAfter);
-        if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {
-            // FU-300 (Owner D5): the scope's guards passed, so no other player's action and no ticket work ran in it.
-            balanced = creativeBalance(CreativeStoreMoves.actor(player, false), watch.held,
-                    watch.blockEntity.getClass(), storeBefore, watch.playerBefore, storeAfter, playerAfter,
-                    item -> !CreativeStoreMoves.hasRoomFor(watch.inventory, item));
+        if (destroyed.isEmpty()) {
+            if (transfers.isEmpty()) return Refusal.NO_CHANGE;
         }
-        if (balanced == null) return Refusal.UNBALANCED;
-        List<PhysicalInventoryActionCorrelator.Transfer> transfers = balanced;
-        if (transfers.isEmpty()) return Refusal.NO_CHANGE;
-        Optional<ContainerTarget> target = watch.location.currentTarget();
+        Optional<ContainerTarget> target = watch.vanishing ? watch.target0 : watch.location.currentTarget();
         if (target.isEmpty()) return Refusal.NO_LOCATION;
-        if (!anyEnabled(transfers, ContainerTransactionRecordingPolicy::enabled)) return Refusal.POLICY;
+        boolean lossEnabled = !destroyed.isEmpty() && (ContainerTransactionRecordingPolicy.enabled(TransactionDirection.WITHDRAWAL)
+                || ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT));
+        if (!lossEnabled) {
+            if (!anyEnabled(transfers, ContainerTransactionRecordingPolicy::enabled)) return Refusal.POLICY;
+        }
         EventTrailManager manager = EventTrailManager.getInstance();
         if (!manager.admitCapture()) return Refusal.NOT_ADMITTED;
         long session = NEXT_SESSION.incrementAndGet();
         if (session <= 0) return Refusal.FAILED;
         ContainerTarget where = target.get();
+        List<TrashMoveWriter.Records> losses = new ArrayList<>(destroyed.size());
+        for (DestroyedPart part : destroyed) {
+            Optional<TrashMoveWriter.Records> loss = DestroyedTakes.lossPair(watch.answer.key(), watch.answer.site(),
+                    player, PROVIDER_ID, watch.level, watch.position, where, watch.answer.key().modId(), watch.blockId,
+                    watch.blockName, watch.blockTranslationKey, part.item(), part.count());
+            if (loss.isEmpty()) return Refusal.NOT_DESTROYED;
+            losses.add(loss.get());
+        }
         String name = player.getGameProfile().getName();
         boolean handed = ActionRecordBatch.collect(manager::tryLogAll, batch -> {
             for (InventoryTransactionEvidence row : rows(watch.when, player.getUUID(), name, session, transfers,
                     where, ContainerTransactionRecordingPolicy::enabled)) {
                 batch.addAll(InventoryTransactionNormalizer.toAuditRecords(row, manager.canAcceptAuditWrite()));
             }
+            for (TrashMoveWriter.Records loss : losses) batch.addAll(loss.records());
         });
         return handed ? Refusal.RECORDED : Refusal.FAILED;
     }
@@ -604,6 +742,106 @@ public final class DirectStoreActions {
                 Optional.empty());
         if (!result.accepted() || result.nextEscrow().isPresent()) return null;
         return result.transfers();
+    }
+
+    record DestroyedPart(InventoryItemIdentity item, long count) { }
+
+    record ReadBalance(List<PhysicalInventoryActionCorrelator.Transfer> transfers, List<DestroyedPart> destroyed) { }
+
+    /** Balances reader snapshots against the clicker's inventory using only the reader's declared use-on rules. */
+    static ReadBalance balanceRead(Map<InventoryItemIdentity, Long> storeBefore,
+                                   Map<InventoryItemIdentity, Long> playerBefore,
+                                   Map<InventoryItemIdentity, Long> storeAfter,
+                                   Map<InventoryItemIdentity, Long> playerAfter,
+                                   Set<Rule> rules, Set<Item> vessels, ItemStack held, boolean useOn,
+                                   Predicate<InventoryItemIdentity> hasRoom) {
+        boolean itemAndCount = useOn && rules.contains(Rule.ITEM_AND_COUNT);
+        boolean destroyedTake = useOn && rules.contains(Rule.DESTROYED_TAKE);
+        boolean consumedVessel = useOn && rules.contains(Rule.CONSUMED_VESSEL);
+        if (!itemAndCount && !destroyedTake && !consumedVessel) {
+            var transfers = balance(storeBefore, playerBefore, storeAfter, playerAfter);
+            return transfers == null ? null : new ReadBalance(transfers, List.of());
+        }
+
+        Map<Object, ItemChanges> changes = new LinkedHashMap<>();
+        collectChanges(changes, storeBefore, storeAfter, itemAndCount, true);
+        collectChanges(changes, playerBefore, playerAfter, itemAndCount, false);
+        List<PhysicalInventoryActionCorrelator.Transfer> transfers = new ArrayList<>();
+        List<DestroyedPart> destroyed = new ArrayList<>();
+        InventoryItemIdentity heldItem = consumedVessel && held != null && !held.isEmpty()
+                && vessels.contains(held.getItem()) ? InventoryItemIdentity.of(held) : null;
+        boolean vesselLost = false;
+        boolean vesselAddedToStore = false;
+        boolean withdrawal = false;
+        for (ItemChanges group : changes.values()) {
+            if (group.player.size() > 1) return null;
+            var playerChange = group.player.entrySet().stream().findFirst().orElse(null);
+            long player = playerChange == null ? 0 : playerChange.getValue();
+            long store = group.store.values().stream().reduce(0L, Math::addExact);
+            if (heldItem != null) {
+                for (var change : group.store.entrySet()) {
+                    if (change.getValue() > 0 && change.getKey().registryId().equals(heldItem.registryId())) {
+                        vesselAddedToStore = true;
+                    }
+                }
+                if (store == 0 && player == -1 && heldItem.equals(playerChange.getKey())) {
+                    vesselLost = true;
+                    continue;
+                }
+            }
+            if (store == -player) {
+                if (player > 0) {
+                    withdrawal = true;
+                    transfers.add(new PhysicalInventoryActionCorrelator.Transfer(
+                            TransactionDirection.WITHDRAWAL, playerChange.getKey(), player));
+                } else if (player < 0) {
+                    transfers.add(new PhysicalInventoryActionCorrelator.Transfer(
+                            TransactionDirection.DEPOSIT, playerChange.getKey(), -player));
+                }
+                continue;
+            }
+            if (!destroyedTake || store >= 0 || player < 0 || player >= -store || group.store.size() != 1) return null;
+            InventoryItemIdentity lost = group.store.keySet().iterator().next();
+            if (hasRoom.test(lost)) return null;
+            if (player > 0) {
+                withdrawal = true;
+                transfers.add(new PhysicalInventoryActionCorrelator.Transfer(
+                        TransactionDirection.WITHDRAWAL, playerChange.getKey(), player));
+            }
+            destroyed.add(new DestroyedPart(lost, -store - player));
+        }
+        if (vesselLost && (!withdrawal || vesselAddedToStore)) return null;
+        return new ReadBalance(List.copyOf(transfers), List.copyOf(destroyed));
+    }
+
+    private static final class ItemChanges {
+        final Map<InventoryItemIdentity, Long> store = new LinkedHashMap<>();
+        final Map<InventoryItemIdentity, Long> player = new LinkedHashMap<>();
+    }
+
+    private static void collectChanges(Map<Object, ItemChanges> changes,
+                                       Map<InventoryItemIdentity, Long> before, Map<InventoryItemIdentity, Long> after,
+                                       boolean byItem, boolean store) {
+        Set<InventoryItemIdentity> identities = new LinkedHashSet<>(before.keySet());
+        identities.addAll(after.keySet());
+        for (InventoryItemIdentity identity : identities) {
+            long delta = Math.subtractExact(after.getOrDefault(identity, 0L), before.getOrDefault(identity, 0L));
+            if (delta == 0) continue;
+            Object key = byItem ? identity.registryId() : identity;
+            ItemChanges group = changes.computeIfAbsent(key, ignored -> new ItemChanges());
+            (store ? group.store : group.player).put(identity, delta);
+        }
+    }
+
+    static Map<InventoryItemIdentity, Long> storeTotals(DirectStoreReaders.Store store, boolean vanishing) {
+        Map<InventoryItemIdentity, Long> totals = new LinkedHashMap<>();
+        for (ItemStack stack : store.stacks()) {
+            totals.merge(InventoryItemIdentity.of(stack), (long) stack.getCount(), Math::addExact);
+        }
+        if (vanishing && store.handedOnVanish() != null) {
+            totals.merge(InventoryItemIdentity.of(new ItemStack(store.handedOnVanish())), 1L, Math::addExact);
+        }
+        return totals;
     }
 
     /**

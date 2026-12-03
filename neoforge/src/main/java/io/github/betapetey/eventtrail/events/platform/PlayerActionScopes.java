@@ -402,7 +402,8 @@ public final class PlayerActionScopes {
     private static void watchDirectStore(Scope scope, BlockPos clicked, InteractionHand hand) {
         if (!(scope instanceof Open open) || open.closed || open.directStore != null || clicked == null) return;
         try {
-            open.directStore = DirectStoreActions.begin(open.player, open.player.serverLevel(), clicked, hand);
+            open.directStore = DirectStoreActions.begin(open.player, open.player.serverLevel(), clicked, hand,
+                    open.frame.kind == PlayerActionScopeRules.Kind.USE_ON);
         } catch (Throwable failure) {
             report("direct store", failure);
         }
@@ -1772,6 +1773,7 @@ public final class PlayerActionScopes {
             report("close", failure);
         }
         OPEN.decrementAndGet();
+        finishVanishedStore(open);
         // GF-DIRECTSTORE (fix round 1, MINOR-3): the observer's block rows first; the direct-store watch then refuses
         // (OTHER_BLOCK_ROWS) when the observer planned a row at its clicked position, or when that is unknown.
         boolean clickedRow;
@@ -1799,6 +1801,24 @@ public final class PlayerActionScopes {
         } catch (Throwable failure) {
             report("entity store", failure);
             EntityStoreActions.finish(watch, null); // ends the watch once, writes nothing (never throws)
+        }
+    }
+
+    /** A reader's vanished-store withdrawal goes first so the observer skips that position's withdrawal. */
+    private static void finishVanishedStore(Open open) {
+        DirectStoreActions.Watch watch = open.directStore;
+        if (watch == null) return;
+        try {
+            if (!DirectStoreActions.watchesVanishedStore(watch, open.frame.kind.isUse(),
+                    open.frame.hadBreakSession())) return;
+            PlayerActionScopeFrame.Key store = new PlayerActionScopeFrame.Key(watch.level, watch.position);
+            AuditLocation written = DirectStoreActions.finishVanished(watch,
+                    DirectStoreActions.scopeEvidence(open.frame, store, open.itemRows,
+                            !open.blockRowsWritten.isEmpty(), false));
+            if (written != null) open.withdrawalsWritten.add(written);
+        } catch (Throwable failure) {
+            report("vanished direct store", failure);
+            DirectStoreActions.finish(watch, null);
         }
     }
 

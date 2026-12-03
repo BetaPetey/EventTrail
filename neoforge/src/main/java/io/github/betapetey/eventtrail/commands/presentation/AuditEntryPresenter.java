@@ -33,6 +33,7 @@ import java.util.regex.Pattern;
 public final class AuditEntryPresenter {
     /** The note a trash target's rows carry (GF-TRASHTARGET): the row names a trash, never a destroyed item. */
     public static final String TRASH_NOTE = " (trash)";
+    public static final String INVENTORY_FULL_NOTE = " (inventory full)";
     private static final String RENAMED_MARKER = " (renamed \"";
     private static final Pattern COUNTED_ITEM = Pattern.compile("(\\d{1,10})[x×] (.+)", Pattern.DOTALL);
     private static final RowPart SPACE = new RowPart.Joiner(" ");
@@ -338,10 +339,13 @@ public final class AuditEntryPresenter {
             return;
         }
         boolean deposit = transfer.direction() == AuditEvidence.TransferDirection.DEPOSIT;
-        parts.add(new RowPart.Joiner(deposit ? (trash ? " into " : " to ") : " from "));
+        boolean loss = actions.lossRow(record);
+        String joiner = deposit ? (trash ? " into " : " to ") : " from ";
+        parts.add(new RowPart.Joiner(loss ? " at " : joiner));
         // Plan G8: the transfer's backing reference gets a hover only when it is a registry ID (never a wrong ID).
         parts.add(thing(EventTrailTextBounds.containerTargetDisplayName(record.subject().presentationIdentity()),
                 record.subject().technicalIdentity(), RowPart.Role.CONTAINER));
+        if (loss && actions.inventoryFullLoss(record)) parts.add(new RowPart.Note(INVENTORY_FULL_NOTE));
         if (trash) parts.add(new RowPart.Note(TRASH_NOTE));
     }
 
@@ -543,7 +547,8 @@ public final class AuditEntryPresenter {
         }
         return transfer.quantity() + "× " + itemPresentation
                 + " • " + graveText.orElseGet(() -> EventTrailTextBounds.containerTargetDisplayName(
-                        record.subject().presentationIdentity()));
+                        record.subject().presentationIdentity())
+                        + (actions.inventoryFullLoss(record) ? INVENTORY_FULL_NOTE : ""));
     }
 
     private static String metadataFidelitySuffix(ContainerTransferPayload payload) {

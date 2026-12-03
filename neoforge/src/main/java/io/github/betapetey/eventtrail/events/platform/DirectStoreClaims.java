@@ -77,14 +77,16 @@ public final class DirectStoreClaims {
         }
     }
 
-    /** One open direct-store watch of this thread: the clicked position and whether an adapter claimed it. */
+    /** One open watch: the store position, a different clicked position if any, and whether either was claimed. */
     static final class Watch {
         final PlayerActionScopeFrame.Key key;
+        final PlayerActionScopeFrame.Key also;
         boolean claimed;
         boolean ended;
 
-        Watch(PlayerActionScopeFrame.Key key) {
+        Watch(PlayerActionScopeFrame.Key key, PlayerActionScopeFrame.Key also) {
             this.key = key;
+            this.also = also;
         }
     }
 
@@ -170,6 +172,10 @@ public final class DirectStoreClaims {
      * watch never nests: it fails closed and the open one is claimed).
      */
     static Watch beginWatch(PlayerActionScopeFrame.Key key) {
+        return beginWatch(key, null);
+    }
+
+    static Watch beginWatch(PlayerActionScopeFrame.Key key, PlayerActionScopeFrame.Key also) {
         State state = STATE.get();
         if (state.watch != null) {
             state.watch.claimed = true;
@@ -180,7 +186,9 @@ public final class DirectStoreClaims {
             return null;
         }
         if (key == null || claimed(key.level(), key.position())) return null;
-        Watch watch = new Watch(key);
+        if (key.equals(also)) also = null;
+        if (also != null && claimed(also.level(), also.position())) return null;
+        Watch watch = new Watch(key, also);
         state.watch = watch;
         return watch;
     }
@@ -218,7 +226,7 @@ public final class DirectStoreClaims {
 
     private static void mark(State state, PlayerActionScopeFrame.Key key) {
         Watch watch = state.watch;
-        if (watch != null && !watch.ended && watch.key.equals(key)) watch.claimed = true;
+        if (watch != null && !watch.ended && (watch.key.equals(key) || key.equals(watch.also))) watch.claimed = true;
     }
 
     private static void failClosed() {

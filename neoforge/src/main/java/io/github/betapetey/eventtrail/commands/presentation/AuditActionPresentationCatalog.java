@@ -17,14 +17,16 @@ public final class AuditActionPresentationCatalog {
     /** Own-slot screens "opened" line: appended to the open and close label of a row marked "items not tracked". */
     public static final String ITEMS_NOT_TRACKED_SUFFIX = " (items not tracked)";
     /**
-     * GF-TRASHTARGET (Question 15): the labels of a trash target's rows. A trash keeps what was put into it until a
-     * later loss that writes nothing, so its rows say "put into trash" and "taken from trash", never "destroyed", and
-     * they never read as a block's container at the trash's access point.
+     * GF-TRASHTARGET (Question 15): ordinary trash rows say "put into trash" or "taken from trash".
+     * An explicit loss deposit into a trash target says "destroyed". Neither reads as a block's container.
      */
     public static final String PUT_INTO_TRASH = "Put Into Trash";
     public static final String TAKEN_FROM_TRASH = "Taken From Trash";
     public static final String OPEN_TRASH = "Open Trash";
     public static final String CLOSE_TRASH = "Close Trash";
+    public static final String DESTROYED_ITEM = "Destroyed Item";
+    public static final String LOSS_SUFFIX = ".loss";
+    public static final String INVENTORY_FULL_PROVIDER = "eventtrail.directstore.loss";
 
     private final Map<AuditAction, String> labels;
     private final Map<AuditAction, AuditRowView.Verb> verbs;
@@ -77,6 +79,7 @@ public final class AuditActionPresentationCatalog {
                     ? label + ITEMS_NOT_TRACKED_SUFFIX
                     : label;
         }
+        if (lossRow(record)) return DESTROYED_ITEM;
         if (record.evidence() instanceof AuditEvidence.ContainerTransfer transfer
                 && trashTransfer(record.action(), transfer)) {
             return record.action() == AuditAction.CONTAINER_DEPOSIT ? PUT_INTO_TRASH : TAKEN_FROM_TRASH;
@@ -92,8 +95,8 @@ public final class AuditActionPresentationCatalog {
 
     /**
      * The row's lower-case action word (Design B, design03.py VERB). The words the Owner's pictures did not show are
-     * lead calls (plan G4): closed, accessed, died, blew up, and "put" for an item put into a trash (the row adds the
-     * " (trash)" note, so it never reads as destroyed). Every action word is drawn GRAY (Owner Q443 B); the renderer
+     * lead calls (plan G4): closed, accessed, died, blew up, and "put" for an ordinary trash deposit. A loss deposit
+     * says "destroyed". Every action word is drawn GRAY (Owner Q443 B); the renderer
      * sets the colour, so no word carries one here.
      */
     public AuditRowView.Verb verb(AuditRecord record) {
@@ -101,6 +104,7 @@ public final class AuditActionPresentationCatalog {
         if (record.evidence() instanceof AuditEvidence.ContainerAccess access) {
             return new AuditRowView.Verb(access.phase() == AuditEvidence.AccessPhase.OPEN ? "opened" : "closed");
         }
+        if (lossRow(record)) return new AuditRowView.Verb("destroyed");
         if (record.evidence() instanceof AuditEvidence.ContainerTransfer transfer
                 && record.action() == AuditAction.CONTAINER_DEPOSIT
                 && trashTransfer(record.action(), transfer)) {
@@ -122,7 +126,32 @@ public final class AuditActionPresentationCatalog {
             return ContainerAccessPayloadCodec.trashTarget(access.encodedPayload());
         }
         return record.evidence() instanceof AuditEvidence.ContainerTransfer transfer
-                && trashTransfer(record.action(), transfer);
+                && !lossRow(record) && trashTransfer(record.action(), transfer);
+    }
+
+    /** An explicit loss deposit into a trash target, proven by the stored transfer payload. */
+    public boolean lossRow(AuditRecord record) {
+        return lossProvider(record) != null;
+    }
+
+    /** A direct-store loss whose detail includes the inventory-full note. */
+    public boolean inventoryFullLoss(AuditRecord record) {
+        return INVENTORY_FULL_PROVIDER.equals(lossProvider(record));
+    }
+
+    private static String lossProvider(AuditRecord record) {
+        if (record == null || record.action() != AuditAction.CONTAINER_DEPOSIT
+                || !(record.evidence() instanceof AuditEvidence.ContainerTransfer transfer)) return null;
+        try {
+            ContainerTransferPayloadCodec.DecodeResult decoded =
+                    ContainerTransferPayloadCodec.decode(transfer.encodedPayload());
+            if (!decoded.successful() || decoded.payload().backingContextKind() != BackingContextKind.TRASH
+                    || decoded.payload().direction() != TransactionDirection.DEPOSIT) return null;
+            String provider = decoded.payload().providerId();
+            return provider != null && provider.endsWith(LOSS_SUFFIX) ? provider : null;
+        } catch (RuntimeException | LinkageError failure) {
+            return null;
+        }
     }
 
     /** Own-slot screens: whether an access row's screen records no item moves. */
