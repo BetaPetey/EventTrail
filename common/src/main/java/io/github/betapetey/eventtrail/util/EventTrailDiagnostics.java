@@ -35,8 +35,9 @@ public final class EventTrailDiagnostics {
 
     private EventTrailDiagnostics() {}
 
+    /** Read and status classification: a read time limit ({@link #isReadTimeout}) is TIMEOUT. */
     public static DatabaseFailureKind classifyDatabaseFailure(Throwable error) {
-        if (isTimeout(error)) return DatabaseFailureKind.TIMEOUT;
+        if (isReadTimeout(error)) return DatabaseFailureKind.TIMEOUT;
         if (isConnectionOutage(error) || containsTypedConnectionFailure(error) ||
                 containsAuthorizationFailure(error)) {
             return DatabaseFailureKind.CONNECTION_FAILED;
@@ -54,6 +55,22 @@ public final class EventTrailDiagnostics {
                 if (state != null && (state.startsWith("HYT") || state.equals("57014"))) {
                     return true;
                 }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * A read that did not finish within its time limit: {@link #isTimeout}, or SQLState 70100 (MySQL error 1317
+     * "Query execution was interrupted", MariaDB 1969 max_statement_time) in the chain. Used for lookups and the
+     * status check only; the writer keeps {@link #isTimeout} (writer-01 2.4), so an interrupted write is classified
+     * exactly as before (pg-timeout-text-01).
+     */
+    public static boolean isReadTimeout(Throwable error) {
+        if (isTimeout(error)) return true;
+        for (Throwable current : failureChain(error)) {
+            if (current instanceof SQLException sqlException && "70100".equals(sqlException.getSQLState())) {
+                return true;
             }
         }
         return false;

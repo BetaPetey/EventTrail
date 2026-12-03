@@ -19,6 +19,11 @@ import java.util.UUID;
  */
 public final class PlayerInvestigationRegistry<I, L> {
     private final Map<UUID, PlayerInvestigationState<I, L>> players = new HashMap<>();
+    /**
+     * Players whose last admitted search failed (see {@link #failSearch}), with the kind of that search; cleared by
+     * any later state change.
+     */
+    private final Map<UUID, RequestKind> lastSearchFailed = new HashMap<>();
     private long generationSequence;
 
     public Optional<PlayerInvestigationState<I, L>> state(UUID playerId) {
@@ -68,7 +73,7 @@ public final class PlayerInvestigationRegistry<I, L> {
                 : current.inspectMode().toggled();
         PlayerInvestigationState<I, L> updated = new PlayerInvestigationState<>(
                 nextGeneration(), nextMode, PageState.empty());
-        players.put(id, updated);
+        store(id, updated);
         return updated;
     }
 
@@ -117,7 +122,7 @@ public final class PlayerInvestigationRegistry<I, L> {
         }
 
         InspectMode mode = current == null ? InspectMode.DISABLED : current.inspectMode();
-        players.put(transition.playerId(), new PlayerInvestigationState<>(
+        store(transition.playerId(), new PlayerInvestigationState<>(
                 transition.requestId(), mode,
                 new PageState.Pending<>(transition.kind(), transition.requestId())));
         return true;
@@ -128,7 +133,7 @@ public final class PlayerInvestigationRegistry<I, L> {
         PlayerInvestigationState<I, L> current = matchingPending(
                 transition, RequestKind.INSPECT_POSITION);
         if (current == null || !current.inspecting()) return false;
-        players.put(transition.playerId(), new PlayerInvestigationState<>(
+        store(transition.playerId(), new PlayerInvestigationState<>(
                 nextGeneration(), current.inspectMode(), new PageState.InspectResults<>(snapshot)));
         return true;
     }
@@ -140,7 +145,7 @@ public final class PlayerInvestigationRegistry<I, L> {
                     && transition.kind() != RequestKind.LOOKUP_PAGE)) return false;
         PlayerInvestigationState<I, L> current = matchingPending(transition, transition.kind());
         if (current == null) return false;
-        players.put(transition.playerId(), new PlayerInvestigationState<>(
+        store(transition.playerId(), new PlayerInvestigationState<>(
                 nextGeneration(), current.inspectMode(), new PageState.LookupResults<>(context)));
         return true;
     }
@@ -156,9 +161,38 @@ public final class PlayerInvestigationRegistry<I, L> {
         if (transition == null) return false;
         PlayerInvestigationState<I, L> current = matchingPending(transition, transition.kind());
         if (current == null) return false;
-        players.put(transition.playerId(), new PlayerInvestigationState<>(
+        store(transition.playerId(), new PlayerInvestigationState<>(
                 nextGeneration(), current.inspectMode(), PageState.empty()));
         return true;
+    }
+
+    /**
+     * {@link #fail} for a search that did not finish (timeout, error, busy, unavailable), as opposed to an inspect
+     * that found nothing: the page reply then says the last search did not finish (pg-timeout-text-01).
+     */
+    public boolean failSearch(RequestTransition transition) {
+        if (!fail(transition)) return false;
+        lastSearchFailed.put(transition.playerId(), transition.kind());
+        return true;
+    }
+
+    /**
+     * True when this player's last lookup, lookup page or inspect failed and nothing has changed their state since.
+     * Any later state change (a new admitted request, a published page, a toggle, a revoke) and logout clear it.
+     */
+    public boolean lastSearchFailed(UUID playerId) {
+        return lastSearchFailed.containsKey(requirePlayer(playerId));
+    }
+
+    /** The kind of this player's last search when it failed (see {@link #lastSearchFailed}); empty otherwise. */
+    public Optional<RequestKind> failedSearchKind(UUID playerId) {
+        return Optional.ofNullable(lastSearchFailed.get(requirePlayer(playerId)));
+    }
+
+    /** True while an admitted lookup, lookup page or inspect of this player is still running (no result yet). */
+    public boolean searchPending(UUID playerId) {
+        PlayerInvestigationState<I, L> state = players.get(requirePlayer(playerId));
+        return state != null && state.pageState() instanceof PageState.Pending<?, ?>;
     }
 
     /** Disables inspect and invalidates only inspect-owned or inspect-pending state. */
@@ -172,7 +206,7 @@ public final class PlayerInvestigationRegistry<I, L> {
         PageState<I, L> retained = inspectPage || inspectPending
                 ? PageState.empty()
                 : current.pageState();
-        players.put(id, new PlayerInvestigationState<>(
+        store(id, new PlayerInvestigationState<>(
                 nextGeneration(), InspectMode.DISABLED, retained));
         return true;
     }
@@ -186,7 +220,7 @@ public final class PlayerInvestigationRegistry<I, L> {
         boolean lookupPending = pendingKind(current.pageState(), RequestKind.LOOKUP_INITIAL)
                 || pendingKind(current.pageState(), RequestKind.LOOKUP_PAGE);
         if (!lookupPage && !lookupPending) return false;
-        players.put(id, new PlayerInvestigationState<>(
+        store(id, new PlayerInvestigationState<>(
                 nextGeneration(), current.inspectMode(), PageState.empty()));
         return true;
     }
@@ -202,7 +236,7 @@ public final class PlayerInvestigationRegistry<I, L> {
         boolean results = current.pageState().owner() != PageState.Owner.NONE;
         boolean pagePending = pendingKind(current.pageState(), RequestKind.LOOKUP_PAGE);
         if (!results && !pagePending) return false;
-        players.put(id, new PlayerInvestigationState<>(
+        store(id, new PlayerInvestigationState<>(
                 nextGeneration(), current.inspectMode(), PageState.empty()));
         return true;
     }
@@ -210,11 +244,19 @@ public final class PlayerInvestigationRegistry<I, L> {
     /** Logout is a hard boundary; a reconnect starts with a fresh generation. */
     public void logout(UUID playerId) {
         players.remove(requirePlayer(playerId));
+        lastSearchFailed.remove(playerId);
     }
 
     /** Server stop clears players but intentionally does not reuse generation IDs. */
     public void clearAll() {
         players.clear();
+        lastSearchFailed.clear();
+    }
+
+    /** Every state change goes through here, so any change clears the "last search failed" flag. */
+    private void store(UUID playerId, PlayerInvestigationState<I, L> state) {
+        players.put(playerId, state);
+        lastSearchFailed.remove(playerId);
     }
 
     private RequestTransition plan(UUID playerId, RequestKind kind, long expectedGeneration) {

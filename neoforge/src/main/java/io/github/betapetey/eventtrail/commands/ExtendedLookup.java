@@ -87,6 +87,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -908,8 +909,7 @@ public final class ExtendedLookup {
         LookupSession session = InvestigationSessions.REGISTRY
                 .lookupContext(player.getUUID()).orElse(null);
         if (session == null) {
-            source.sendFailure(Component.literal(
-                    "§cNo results to page through. Run a lookup or inspect first."));
+            source.sendFailure(InspectCommand.nothingToPage(InspectCommand.nothingToPageReason(player.getUUID())));
             return 0;
         }
 
@@ -1208,24 +1208,37 @@ public final class ExtendedLookup {
                     if (!InvestigationSessions.REGISTRY.publishLookup(transition, session)) return;
                     render(currentPlayer, session, result);
                 },
-                (currentPlayer, error) -> {
-                    if (!InvestigationSessions.REGISTRY.fail(transition)) return;
-                    if (EventTrailQueryException.find(error) == null
-                            && !EventTrailQueryDispatcher.isExpectedRejection(error)) {
-                        LOGGER.error("Unexpected error during structured EventTrail lookup", error);
-                    }
-                    String message = EventTrailQueryDispatcher.isExpectedRejection(error)
-                            ? EventTrailQueryDispatcher.busyMessage()
-                            : EventTrailAvailabilityMessages.isUnavailable(error)
-                            ? EventTrailAvailabilityMessages.unavailable(currentPlayer.createCommandSourceStack())
-                            : EventTrailQueryException.safeUserMessage(error);
-                    currentPlayer.sendSystemMessage(Component.literal("§c" + message));
-                });
+                (currentPlayer, error) -> handleLookupFailure(transition, error,
+                        "structured EventTrail lookup",
+                        () -> EventTrailPermissions.hasExactPermission(
+                                currentPlayer.createCommandSourceStack(), STATUS_PERMISSION),
+                        currentPlayer::sendSystemMessage));
         if (!submission.accepted()) {
             source.sendFailure(Component.literal("§c" + EventTrailQueryDispatcher.busyMessage()));
             return 0;
         }
         return 1;
+    }
+
+    /**
+     * The failure callback of a lookup or a lookup page (server thread), a package-visible seam: the request fails as
+     * a search that did not finish (so the page reply says so), then the one red line is sent. Nothing else is sent:
+     * no results header, count or "No match for" line, which only a lookup that finished may show (Owner 9:11 PM
+     * 12-02; pg-timeout-text-01).
+     */
+    static void handleLookupFailure(RequestTransition transition, Throwable error, String operation,
+            BooleanSupplier statusAuthorized, Consumer<Component> send) {
+        if (!InvestigationSessions.REGISTRY.failSearch(transition)) return;
+        if (EventTrailQueryException.find(error) == null
+                && !EventTrailQueryDispatcher.isExpectedRejection(error)) {
+            LOGGER.error("Unexpected error during {}", operation, error);
+        }
+        String message = EventTrailQueryDispatcher.isExpectedRejection(error)
+                ? EventTrailQueryDispatcher.busyMessage()
+                : EventTrailAvailabilityMessages.isUnavailable(error)
+                ? EventTrailAvailabilityMessages.unavailable(statusAuthorized.getAsBoolean())
+                : EventTrailQueryException.safeUserMessage(error);
+        send.accept(Component.literal("§c" + message));
     }
 
     private static int startPageQuery(
@@ -1272,19 +1285,11 @@ public final class ExtendedLookup {
                             if (!InvestigationSessions.REGISTRY.publishLookup(transition, updated)) return;
                             render(currentPlayer, updated, result);
                         }),
-                (currentPlayer, error) -> {
-                    if (!InvestigationSessions.REGISTRY.fail(transition)) return;
-                    if (EventTrailQueryException.find(error) == null
-                            && !EventTrailQueryDispatcher.isExpectedRejection(error)) {
-                        LOGGER.error("Unexpected error during structured EventTrail lookup paging", error);
-                    }
-                    String message = EventTrailQueryDispatcher.isExpectedRejection(error)
-                            ? EventTrailQueryDispatcher.busyMessage()
-                            : EventTrailAvailabilityMessages.isUnavailable(error)
-                            ? EventTrailAvailabilityMessages.unavailable(currentPlayer.createCommandSourceStack())
-                            : EventTrailQueryException.safeUserMessage(error);
-                    currentPlayer.sendSystemMessage(Component.literal("§c" + message));
-                });
+                (currentPlayer, error) -> handleLookupFailure(transition, error,
+                        "structured EventTrail lookup paging",
+                        () -> EventTrailPermissions.hasExactPermission(
+                                currentPlayer.createCommandSourceStack(), STATUS_PERMISSION),
+                        currentPlayer::sendSystemMessage));
         if (!submission.accepted()) {
             source.sendFailure(Component.literal("§c" + EventTrailQueryDispatcher.busyMessage()));
             return 0;

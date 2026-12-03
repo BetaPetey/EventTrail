@@ -19,6 +19,9 @@ import java.util.UUID;
  * the adapter; this service owns state transitions, query facts, and paging.
  */
 final class InspectUseCase {
+    /** The most rows one inspect shows (the newest ones); the query reads one more to tell whether older rows exist. */
+    static final int ROW_CAP = 100;
+
     private final PlayerInvestigationRegistry<InspectSnapshot, ?> sessions;
     private final AuditEntryPresenter presenter;
 
@@ -60,10 +63,20 @@ final class InspectUseCase {
         return sessions.admit(requireRequest(request).transition());
     }
 
+    /**
+     * The block's newest rows, up to {@link #ROW_CAP} + 1: the one extra row only tells whether older rows exist
+     * (pg-timeout-text-01 item 4); it is never shown.
+     */
     List<AuditRecord> execute(QueryRequest request, PositionHistoryQuery query) {
         QueryRequest current = requireRequest(request);
         return List.copyOf(Objects.requireNonNull(query, "query").query(
-                current.position(), current.dimensionId(), 100));
+                current.position(), current.dimensionId(), ROW_CAP + 1));
+    }
+
+    /** "Showing the newest 100 entries; ...": the line after the entries when the block has more than the cap. */
+    static String olderEntriesNote() {
+        return "Showing the newest " + ROW_CAP + " entries; older entries exist. "
+                + "Use /eventtrail lookup for the full history.";
     }
 
     /**
@@ -91,12 +104,14 @@ final class InspectUseCase {
                 idMark = null;
             }
         }
-        List<AuditRecord> records = execute(request, query);
+        List<AuditRecord> read = execute(request, query);
+        boolean olderEntriesExist = read.size() > ROW_CAP;
+        List<AuditRecord> records = olderEntriesExist ? read.subList(0, ROW_CAP) : read;
         ExplosionVerdicts verdicts = idMark == null
                 ? ExplosionVerdicts.none()
                 : ExplosionVerdicts.read(records, reader, idMark);
         long queryMillis = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
-        return new InspectRows(records, verdicts, queryMillis);
+        return new InspectRows(records, verdicts, queryMillis, olderEntriesExist);
     }
 
     Completion complete(
@@ -105,15 +120,17 @@ final class InspectUseCase {
             boolean permitted,
             int perPage) {
         Objects.requireNonNull(rows, "rows");
-        return complete(request, rows.records(), rows.verdicts(), rows.queryMillis(), permitted, perPage);
+        return complete(request, rows.records(), rows.verdicts(), rows.queryMillis(), rows.olderEntriesExist(),
+                permitted, perPage);
     }
 
+    /** Rows as {@link #execute} reads them: more than {@link #ROW_CAP} means older rows exist. */
     Completion complete(
             QueryRequest request,
             List<AuditRecord> records,
             boolean permitted,
             int perPage) {
-        return complete(request, records, ExplosionVerdicts.none(), 0L, permitted, perPage);
+        return complete(request, records, ExplosionVerdicts.none(), 0L, false, permitted, perPage);
     }
 
     private Completion complete(
@@ -121,6 +138,7 @@ final class InspectUseCase {
             List<AuditRecord> records,
             ExplosionVerdicts verdicts,
             long queryMillis,
+            boolean olderEntriesExist,
             boolean permitted,
             int perPage) {
         QueryRequest current = requireRequest(request);
@@ -129,17 +147,26 @@ final class InspectUseCase {
             sessions.revokeInspect(current.transition().playerId());
             return Completion.failure(CompletionStatus.PERMISSION_DENIED);
         }
-        List<AuditRecord> snapshotRows = List.copyOf(records);
+        boolean older = olderEntriesExist || records.size() > ROW_CAP;
+        List<AuditRecord> snapshotRows = List.copyOf(records.size() > ROW_CAP ? records.subList(0, ROW_CAP) : records);
         if (snapshotRows.isEmpty()) {
             if (!sessions.fail(current.transition())) return Completion.stale();
             return Completion.failure(CompletionStatus.EMPTY);
         }
         InspectSnapshot snapshot = new InspectSnapshot(
-                current.dimensionId(), current.position(), snapshotRows, verdicts, queryMillis);
+                current.dimensionId(), current.position(), snapshotRows, verdicts, queryMillis, older);
         if (!sessions.publishInspect(current.transition(), snapshot)) return Completion.stale();
-        return Completion.page(presenter.inspect(
-                snapshot.dimensionId(), snapshot.position(), snapshot.records(), 1, perPage, snapshot.verdicts(),
-                snapshot.queryMillis()));
+        return Completion.page(view(snapshot, 1, perPage));
+    }
+
+    /** One page of the snapshot, with the older-entries line when the block has more rows than the cap. */
+    private InspectResultsView view(InspectSnapshot snapshot, int requestedPage, int perPage) {
+        InspectResultsView view = presenter.inspect(
+                snapshot.dimensionId(), snapshot.position(), snapshot.records(), requestedPage, perPage,
+                snapshot.verdicts(), snapshot.queryMillis());
+        return snapshot.olderEntriesExist()
+                ? view.withOlderEntriesNote(Optional.of(olderEntriesNote()))
+                : view;
     }
 
     Completion page(UUID playerId, int requestedPage, boolean permitted, int perPage) {
@@ -153,16 +180,15 @@ final class InspectUseCase {
             return Completion.failure(CompletionStatus.EMPTY);
         }
         try {
-            return Completion.page(presenter.inspect(
-                    snapshot.dimensionId(), snapshot.position(), snapshot.records(),
-                    requestedPage, perPage, snapshot.verdicts(), snapshot.queryMillis()));
+            return Completion.page(view(snapshot, requestedPage, perPage));
         } catch (IllegalArgumentException invalidPage) {
             return Completion.failure(CompletionStatus.INVALID_PAGE);
         }
     }
 
+    /** The inspect query failed (it did not finish): the page reply then says so (pg-timeout-text-01). */
     boolean fail(QueryRequest request) {
-        return sessions.fail(requireRequest(request).transition());
+        return sessions.failSearch(requireRequest(request).transition());
     }
 
     boolean revalidate(UUID playerId, boolean permitted) {
@@ -186,12 +212,20 @@ final class InspectUseCase {
         long capture() throws Exception;
     }
 
-    /** The inspect rows, the verdicts read with them, and the query's time in ms. */
-    record InspectRows(List<AuditRecord> records, ExplosionVerdicts verdicts, long queryMillis) {
+    /**
+     * The inspect rows (at most {@link #ROW_CAP}), the verdicts read with them, the query's time in ms, and whether
+     * the block has older rows than those.
+     */
+    record InspectRows(List<AuditRecord> records, ExplosionVerdicts verdicts, long queryMillis,
+            boolean olderEntriesExist) {
         InspectRows {
             records = List.copyOf(records);
             verdicts = Objects.requireNonNull(verdicts, "verdicts");
             if (queryMillis < 0L) throw new IllegalArgumentException("queryMillis cannot be negative");
+        }
+
+        InspectRows(List<AuditRecord> records, ExplosionVerdicts verdicts, long queryMillis) {
+            this(records, verdicts, queryMillis, false);
         }
 
         InspectRows(List<AuditRecord> records, ExplosionVerdicts verdicts) {
@@ -210,19 +244,32 @@ final class InspectUseCase {
         }
     }
 
-    /** The published inspect history; {@code queryMillis} is the first query's time, shown on every page. */
+    /**
+     * The published inspect history; {@code queryMillis} is the first query's time, shown on every page;
+     * {@code olderEntriesExist}: the block has older rows than these, so every page says so.
+     */
     record InspectSnapshot(
             ResourceLocation dimensionId,
             BlockPos position,
             List<AuditRecord> records,
             ExplosionVerdicts verdicts,
-            long queryMillis) {
+            long queryMillis,
+            boolean olderEntriesExist) {
         InspectSnapshot {
             dimensionId = Objects.requireNonNull(dimensionId, "dimensionId");
             position = Objects.requireNonNull(position, "position").immutable();
             records = List.copyOf(records);
             verdicts = Objects.requireNonNull(verdicts, "verdicts");
             if (queryMillis < 0L) throw new IllegalArgumentException("queryMillis cannot be negative");
+        }
+
+        InspectSnapshot(
+                ResourceLocation dimensionId,
+                BlockPos position,
+                List<AuditRecord> records,
+                ExplosionVerdicts verdicts,
+                long queryMillis) {
+            this(dimensionId, position, records, verdicts, queryMillis, false);
         }
 
         InspectSnapshot(

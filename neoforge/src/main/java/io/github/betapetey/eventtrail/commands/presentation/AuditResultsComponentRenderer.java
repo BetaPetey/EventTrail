@@ -96,6 +96,9 @@ public final class AuditResultsComponentRenderer {
         lines.add(positionLine(view));
         lines.add(ChatRule.solid());
         for (AuditRowView row : view.rows()) lines.add(row(row, false, displayZone));
+        // The block has more rows than inspect read: one line after the rows, so the page never looks complete.
+        view.olderEntriesNote().ifPresent(note -> lines.add(
+                Component.literal(note).withStyle(ChatFormatting.YELLOW)));
         lines.add(navigationRenderer.render(view.navigation()));
         return List.copyOf(lines);
     }
