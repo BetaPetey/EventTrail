@@ -149,36 +149,31 @@ public final class EventTrailOpFallback {
     }
 
     /**
-     * The operator levels the operator check needs: {@code purge} for the purge permission and
-     * {@code general} for every other EventTrail permission, the root included. Each is 1 to 4: a level below 1
-     * would let every player through, so it is refused here as well as in the settings.
+     * The operator level the operator check needs: {@code general} for every EventTrail permission, the root
+     * included. It is 1 to 4: a level below 1 would let every player through, so it is refused here as well as in
+     * the settings. Purge is not a permission (it runs only from the server console or RCON), so no level applies
+     * to it.
      */
-    record Levels(int general, int purge) {
+    record Levels(int general) {
         Levels {
-            requireOperatorLevel("general", general);
-            requireOperatorLevel("purge", purge);
-        }
-
-        private static void requireOperatorLevel(String which, int level) {
-            if (level < EventTrailConfig.MIN_OPERATOR_LEVEL || level > EventTrailConfig.MAX_OPERATOR_LEVEL) {
-                throw new IllegalArgumentException("the " + which + " operator level must be from "
+            if (general < EventTrailConfig.MIN_OPERATOR_LEVEL || general > EventTrailConfig.MAX_OPERATOR_LEVEL) {
+                throw new IllegalArgumentException("the general operator level must be from "
                         + EventTrailConfig.MIN_OPERATOR_LEVEL + " to " + EventTrailConfig.MAX_OPERATOR_LEVEL
-                        + ", not " + level);
+                        + ", not " + general);
             }
         }
 
-        /** The defaults: level 3 for every permission, level 4 for purge. */
-        static final Levels DEFAULTS = new Levels(
-                EventTrailConfig.DEFAULT_OPERATOR_LEVEL, EventTrailConfig.DEFAULT_PURGE_OPERATOR_LEVEL);
+        /** The default: level 3 for every permission. */
+        static final Levels DEFAULTS = new Levels(EventTrailConfig.DEFAULT_OPERATOR_LEVEL);
 
-        /** The levels the server's settings give, as read at start-up. */
+        /** The level the server's settings give, as read at start-up. */
         static Levels configured() {
-            return new Levels(EventTrailConfig.OPERATOR_LEVEL.get(), EventTrailConfig.PURGE_OPERATOR_LEVEL.get());
+            return new Levels(EventTrailConfig.OPERATOR_LEVEL.get());
         }
 
-        /** The level the operator check needs for {@code node}. */
+        /** The level the operator check needs for {@code node}: the general level for every node. */
         int requiredFor(String node) {
-            return EventTrailPermissions.PURGE_PERMISSION.equals(node) ? purge : general;
+            return general;
         }
     }
 

@@ -123,8 +123,8 @@ public interface ILogStorage {
     /**
      * The newest stored action time among the rows a retention pass of this storage can delete (this server's rows
      * on MySQL and PostgreSQL), read before an automatic pass so a wrong clock cannot delete the whole history while
-     * the pause it causes lasts. That pause ends when an operator purge finishes (even one that deletes nothing) or
-     * the server restarts; on a still-wrong clock either can then delete history that should be kept, so the server
+     * the pause it causes lasts. That pause ends when a purge run from the server console or RCON finishes (even one
+     * that deletes nothing) or the server restarts; on a still-wrong clock either can then delete history that should be kept, so the server
      * clock must be fixed before any purge or restart. Empty when no such row is stored. This default, for test
      * storages only, reports none, which leaves the automatic pass as it was; every production storage reads it from
      * the database. Retention worker only.

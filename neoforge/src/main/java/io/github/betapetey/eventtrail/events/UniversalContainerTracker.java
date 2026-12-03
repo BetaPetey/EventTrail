@@ -80,6 +80,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -147,7 +148,7 @@ import java.util.function.Supplier;
  * Unsupported nonphysical menus fail closed instead of receiving speculative
  * inventory-delta attribution.</p>
  */
-@EventBusSubscriber(modid = EventTrailIds.MOD_ID)
+@EventBusSubscriber(modid = EventTrailIds.MOD_ID, value = Dist.DEDICATED_SERVER)
 public final class UniversalContainerTracker {
     private static final Logger LOGGER = LogManager.getLogger(EventTrailIds.MOD_ID);
     /** A2-44: at most one "container action not recorded" WARN per minute, with the count suppressed since. */

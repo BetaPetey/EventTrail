@@ -9,9 +9,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
- * The confirm steps of {@code /eventtrail purge}: one pending step per command source, valid for 60 seconds and
- * for the maintenance lifecycle it was offered in. Taking a step removes it; a wrong, late or stale step starts
- * nothing. Bounded: one entry per source, expired entries are dropped on every call.
+ * The confirm steps of {@code /eventtrail purge}: one pending step per source kind (the console or RCON), valid for
+ * 60 seconds and for the maintenance lifecycle it was offered in. Taking a step removes it; a wrong, late or stale
+ * step starts nothing. Bounded: one entry per source kind, expired entries are dropped on every call.
  */
 final class PurgeConfirmations {
     static final long CONFIRM_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(60);

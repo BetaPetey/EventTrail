@@ -29,7 +29,10 @@ final class EventTrailPermissionNodes {
     static final String NAMESPACE = "command";
     static final String ROOT_PERMISSION = "command.eventtrail";
 
-    /** Every node EventTrail checks, with today's names. */
+    /**
+     * Every node EventTrail checks, with today's names. There is no purge node: purge runs only from the server
+     * console or RCON, so a grant of {@code command.eventtrail.purge} does nothing.
+     */
     static final List<String> NAMES = List.of(
             ROOT_PERMISSION,
             "command.eventtrail.inspect",
@@ -38,7 +41,6 @@ final class EventTrailPermissionNodes {
             "command.eventtrail.lookup.global",
             "command.eventtrail.lookup.world",
             "command.eventtrail.page",
-            "command.eventtrail.purge",
             "command.eventtrail.status",
             "command.eventtrail.teleport");
 

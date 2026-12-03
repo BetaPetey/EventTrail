@@ -49,8 +49,7 @@ public final class EventTrailConfigFormatter {
             new Section("Permissions", List.of("permissions.source"), true),
 
             new Section("Operator Check", List.of(
-                    "permissions.operatorLevel",
-                    "permissions.purgeOperatorLevel"
+                    "permissions.operatorLevel"
             )),
 
             new Section("Recording - Blocks", List.of(
@@ -97,6 +96,20 @@ public final class EventTrailConfigFormatter {
                     "database.postgresql.sslCaFile"
             ))
     );
+
+    /**
+     * Comment lines earlier builds wrote and this one no longer writes: the removed permissions.purgeOperatorLevel
+     * setting's comments and the lines that named purge as an operator permission. A file written by an earlier
+     * build drops them on its next rewrite instead of keeping them as administrator comments.
+     */
+    private static final List<String> RETIRED_GENERATED_COMMENTS = List.of(
+            "# Operators: /eventtrail purge [days] cleans up now; /eventtrail purge shrink gives space back.",
+            "# (default 3, range 1-4). Applies to every EventTrail permission except purge. A command",
+            "# Operator level a player needs for /eventtrail purge when the operator check decides",
+            "# (default 4, range 1-4). It may not be lower than permissions.operatorLevel.",
+            "# A value outside 1-4, or a purge level below the general level, stops the server from",
+            "# starting with a message naming the setting. A level below the default is accepted",
+            "# with a warning at start. Read at server start.");
 
     private EventTrailConfigFormatter() {}
 
@@ -281,6 +294,7 @@ public final class EventTrailConfigFormatter {
                 "# Used only when database.backend=mysql.",
                 "# Used only when database.backend=postgresql.",
                 "# Other / Unrecognized Settings"));
+        comments.addAll(RETIRED_GENERATED_COMMENTS);
         StringWriter buffer = new StringWriter();
         try (BufferedWriter writer = new BufferedWriter(buffer)) {
             for (Section section : SECTIONS) {
@@ -307,7 +321,7 @@ public final class EventTrailConfigFormatter {
                 writer.newLine();
                 writer.write("# Deleting rows does not guarantee immediate filesystem shrinkage.");
                 writer.newLine();
-                writer.write("# Operators: /eventtrail purge [days] cleans up now; /eventtrail purge shrink gives space back.");
+                writer.write("# Server console or RCON: /eventtrail purge [days] cleans up now; /eventtrail purge shrink gives space back.");
                 writer.newLine();
             }
             case "retention.reclaim.enabled" -> {
@@ -553,7 +567,7 @@ public final class EventTrailConfigFormatter {
             case "permissions.operatorLevel" -> {
                 writer.write("# Operator level a player needs to use EventTrail when the operator check decides");
                 writer.newLine();
-                writer.write("# (default 3, range 1-4). Applies to every EventTrail permission except purge. A command");
+                writer.write("# (default 3, range 1-4). Applies to every EventTrail permission. A command");
                 writer.newLine();
                 writer.write("# run as a player, such as /execute as or a sign's command, also needs this level from");
                 writer.newLine();
@@ -565,17 +579,9 @@ public final class EventTrailConfigFormatter {
                 writer.newLine();
                 writer.write("# allowed. A level below the default is accepted with a warning at start.");
                 writer.newLine();
-            }
-            case "permissions.purgeOperatorLevel" -> {
-                writer.write("# Operator level a player needs for /eventtrail purge when the operator check decides");
+                writer.write("# A value outside 1-4 stops the server from starting with a message naming the setting.");
                 writer.newLine();
-                writer.write("# (default 4, range 1-4). It may not be lower than permissions.operatorLevel.");
-                writer.newLine();
-                writer.write("# A value outside 1-4, or a purge level below the general level, stops the server from");
-                writer.newLine();
-                writer.write("# starting with a message naming the setting. A level below the default is accepted");
-                writer.newLine();
-                writer.write("# with a warning at start. Read at server start.");
+                writer.write("# /eventtrail purge is not a permission: it runs only from the server console or RCON.");
                 writer.newLine();
             }
             default -> {

@@ -5,7 +5,6 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.core.EventTrailMaintenance;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
-import io.github.betapetey.eventtrail.permissions.EventTrailPermissions;
 import io.github.betapetey.eventtrail.storage.ILogStorage;
 import io.github.betapetey.eventtrail.storage.RetentionResult;
 import io.github.betapetey.eventtrail.storage.TableShrink;
@@ -13,36 +12,42 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerPlayer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * {@code /eventtrail purge [days]}, {@code /eventtrail purge confirm}, {@code /eventtrail purge shrink},
  * {@code /eventtrail purge shrink confirm} and {@code /eventtrail purge shrink confirm-space}.
  *
- * <p>The command thread only checks permission, keeps the confirm step and hands the work to the retention worker;
+ * <p>Only the dedicated server's console and RCON can run them ({@link PurgeSource}); there is no permission node for
+ * them. They are not in the server's command tree at all: {@link PurgeConsoleRoute} keeps them in EventTrail's own
+ * dispatcher and routes only the console's and RCON's input to it, so no player sees them in any command list, tab
+ * completion or {@code /help}, whatever a permission mod grants. The requirement and each step's own source check
+ * stay as defence in depth.</p>
+ *
+ * <p>The command thread only checks the source, keeps the confirm step and hands the work to the retention worker;
  * the reply comes back on the server thread. Nothing the command does is recorded as an EventTrail event: it writes
  * no rows, only server log lines.</p>
  */
 final class PurgeCommand {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
-    static final String PURGE_PERMISSION = EventTrailPermissions.PURGE_PERMISSION;
     static final PurgeConfirmations CONFIRMATIONS = new PurgeConfirmations(System::nanoTime);
     private static final String YELLOW = "§e";
     private static final String GRAY = "§7";
     private static final String RED = "§c";
     private static final String GREEN = "§a";
     private static final String WHITE = "§f";
+    static final String CONSOLE_ONLY_TEXT = "EventTrail purge and shrink run only from the server console or RCON.";
 
     private PurgeCommand() {}
 
     static void attach(LiteralArgumentBuilder<CommandSourceStack> root) {
         root.then(Commands.literal("purge")
-                .requires(source -> EventTrailPermissions.hasExactPermission(source, PURGE_PERMISSION))
+                .requires(PurgeSource::allowed)
                 .executes(context -> askPurge(context.getSource(), EventTrailConfig.LOG_RETENTION_DAYS.get()))
                 .then(Commands.literal("confirm").executes(context -> confirmPurge(context.getSource())))
                 .then(Commands.argument("days", IntegerArgumentType.integer(1, 36500))
@@ -305,9 +310,14 @@ final class PurgeCommand {
 
     // ---- plumbing ---------------------------------------------------------------------------------------------------
 
-    /** The node is checked again when the command runs, as the other EventTrail commands do. */
+    /**
+     * The source is checked again when each step runs. Only code that runs EventTrail's own purge dispatcher directly
+     * could bring another source here, so it is told why nothing happens.
+     */
     private static boolean allowed(CommandSourceStack source) {
-        return EventTrailPermissions.hasExactPermission(source, PURGE_PERMISSION);
+        if (PurgeSource.allowed(source)) return true;
+        fail(source, CONSOLE_ONLY_TEXT);
+        return false;
     }
 
     private static ILogStorage storage() {
@@ -328,10 +338,14 @@ final class PurgeCommand {
         };
     }
 
-    /** One pending step per player, or per named non-player source (the console). */
+    /**
+     * One pending step per source kind: {@code "console"} or {@code "rcon"}, so a step asked at the console is
+     * confirmed only at the console and one asked over RCON only over RCON. Null for any other source, which never
+     * gets past {@link #allowed}.
+     */
     static String key(CommandSourceStack source) {
-        ServerPlayer player = source.getPlayer();
-        return player != null ? "player:" + player.getUUID() : "source:" + source.getTextName();
+        PurgeSource.Kind kind = PurgeSource.of(source);
+        return kind == null ? null : kind.name().toLowerCase(Locale.ROOT);
     }
 
     private static void deliver(MinecraftServer server, CommandSourceStack source, List<String> lines) {

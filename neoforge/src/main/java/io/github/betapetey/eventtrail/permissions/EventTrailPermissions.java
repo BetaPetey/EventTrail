@@ -46,11 +46,13 @@ import java.util.function.Supplier;
  * EventTrail uses Minecraft's operator permissions so the mod remains usable
  * on servers without a permissions plugin. The operator check needs both the
  * player's own operator level and the command source's own permission level to
- * be at least the configured level: by default 3 for every node and 4 for purge
- * ({@code permissions.operatorLevel} and {@code permissions.purgeOperatorLevel}),
+ * be at least the configured level, 3 by default ({@code permissions.operatorLevel}),
  * so a command run as a player by someone else gains no level. Non-player
  * fallback is limited to positively identified server-console and RCON
  * sources, whichever source is chosen.</p>
+ *
+ * <p>{@code /eventtrail purge} has no permission node: it runs only from the
+ * server console or RCON, and no source chosen here can grant it.</p>
  *
  * <p>Before a source is chosen for the server run, player checks fail closed.
  * A LuckPerms or NeoForge-handler query that fails is denied. An FTB Ranks
@@ -61,14 +63,12 @@ import java.util.function.Supplier;
  */
 public final class EventTrailPermissions {
     public static final String STATUS_PERMISSION = "command.eventtrail.status";
-    public static final String PURGE_PERMISSION = "command.eventtrail.purge";
     private static final Logger LOGGER = LogManager.getLogger(EventTrailIds.MOD_ID);
     private static final String[] ROOT_NODES = {
             "command.eventtrail.inspect",
             "command.eventtrail.lookup",
             "command.eventtrail.status",
-            "command.eventtrail.page",
-            PURGE_PERMISSION
+            "command.eventtrail.page"
     };
     private static final String LUCKPERMS_PROVIDER = "net.luckperms.api.LuckPermsProvider";
 

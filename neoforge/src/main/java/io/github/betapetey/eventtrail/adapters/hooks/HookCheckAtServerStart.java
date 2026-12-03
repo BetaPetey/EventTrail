@@ -2,6 +2,7 @@ package io.github.betapetey.eventtrail.adapters.hooks;
 
 import io.github.betapetey.eventtrail.EventTrailIds;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModList;
@@ -21,9 +22,9 @@ import java.util.StringJoiner;
  * recomputing the same pure check here puts every family stop into the runtime's {@link HookVerdicts}; a stop the
  * hook loader had not recorded writes one warning. The recomputation uses its own class source and drops it when
  * done. The summary line ends with the Integrated Terminals hook variant in force ({@code NONE}, {@code LEGACY} or
- * {@code CURRENT}), so the first launch log names it.
+ * {@code CURRENT}), so the first launch log names it. Dedicated servers only ({@link DedicatedServerGate}).
  */
-@EventBusSubscriber(modid = EventTrailIds.MOD_ID)
+@EventBusSubscriber(modid = EventTrailIds.MOD_ID, value = Dist.DEDICATED_SERVER)
 public final class HookCheckAtServerStart {
     private static final Logger LOGGER = LogManager.getLogger(EventTrailIds.MOD_ID);
     static final String ASYNC_MOD_ID = "async";

@@ -26,6 +26,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
+import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent.RightClickBlock;
@@ -38,7 +39,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 /** NeoForge adapter and use-case boundary for block-history inspection. */
-@EventBusSubscriber(modid = EventTrailIds.MOD_ID)
+@EventBusSubscriber(modid = EventTrailIds.MOD_ID, value = Dist.DEDICATED_SERVER)
 public final class InspectCommand {
     private static final Logger LOGGER = LogManager.getLogger(EventTrailIds.MOD_ID);
     private static final String INSPECT_PERMISSION = "command.eventtrail.inspect";

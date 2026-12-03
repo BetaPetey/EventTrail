@@ -28,13 +28,16 @@ public class EventTrailConfig {
      * unless an administrator adds it; an absent key means {@code auto}.
      */
     public static final String PERMISSIONS_SOURCE_KEY = "permissions.source";
-    /** Operator level the operator check needs for every EventTrail permission except purge. */
+    /** Operator level the operator check needs for every EventTrail permission. */
     public static final String OPERATOR_LEVEL_SETTING = "permissions.operatorLevel";
-    /** Operator level the operator check needs for purge; never lower than the general level. */
-    public static final String PURGE_OPERATOR_LEVEL_SETTING = "permissions.purgeOperatorLevel";
     public static final int DEFAULT_OPERATOR_LEVEL = 3;
-    public static final int DEFAULT_PURGE_OPERATOR_LEVEL = 4;
-    /** The lowest operator level either setting accepts: level 0 would let every player in. */
+    /**
+     * A setting earlier builds read, the operator level for purge. Purge now runs only from the server console or
+     * RCON, so the setting does nothing: it is never read, any value is accepted, a file that has it keeps it as an
+     * unrecognized setting, and each start with it logs one warning.
+     */
+    static final String REMOVED_PURGE_OPERATOR_LEVEL_SETTING = "permissions.purgeOperatorLevel";
+    /** The lowest operator level the setting accepts: level 0 would let every player in. */
     public static final int MIN_OPERATOR_LEVEL = 1;
     /** Minecraft's highest operator level. */
     public static final int MAX_OPERATOR_LEVEL = 4;
@@ -67,8 +70,6 @@ public class EventTrailConfig {
      */
     public static final ValidatedIntValue OPERATOR_LEVEL = new ValidatedIntValue(
             OPERATOR_LEVEL_SETTING, DEFAULT_OPERATOR_LEVEL, MIN_OPERATOR_LEVEL, MAX_OPERATOR_LEVEL);
-    public static final ValidatedIntValue PURGE_OPERATOR_LEVEL = new ValidatedIntValue(
-            PURGE_OPERATOR_LEVEL_SETTING, DEFAULT_PURGE_OPERATOR_LEVEL, MIN_OPERATOR_LEVEL, MAX_OPERATOR_LEVEL);
 
     public static final BooleanValue TRACK_MULTI_BLOCK_PLACE = new BooleanValue("recording.blocks.multiPlace.enabled", true);
     public static final BooleanValue TRACK_EXPLOSIONS = new BooleanValue("recording.blocks.explosions.enabled", true);
@@ -155,11 +156,6 @@ public class EventTrailConfig {
                 props.getProperty(SQLITE_SYNCHRONOUS_KEY, SQLiteSynchronousMode.FULL.name()));
         ValidatedTlsFiles tlsFiles = validateActiveTlsSettings(configPath, props, selectedBackend);
         int operatorLevel = OPERATOR_LEVEL.parse(props);
-        int purgeOperatorLevel = PURGE_OPERATOR_LEVEL.parse(props);
-        if (purgeOperatorLevel < operatorLevel) {
-            throw new EventTrailConfigException(PURGE_OPERATOR_LEVEL_SETTING + " must not be lower than "
-                    + OPERATOR_LEVEL_SETTING + ".");
-        }
 
         LOOKUP_MAX_DAYS_WITHOUT_EXTENDED_PERMISSION.load(props);
         for (IntValue value : INT_VALUES) value.load(props);
@@ -172,33 +168,40 @@ public class EventTrailConfig {
         sqliteSynchronous = selectedSynchronous;
         permissionsSource = props.getProperty(PERMISSIONS_SOURCE_KEY);
         OPERATOR_LEVEL.set(operatorLevel);
-        PURGE_OPERATOR_LEVEL.set(purgeOperatorLevel);
         mysqlSslCaPath = tlsFiles.mysqlCaFile();
         postgresqlSslCaPath = tlsFiles.postgresqlCaFile();
         publish(props, mover);
-        for (String warning : operatorLevelWarnings(operatorLevel, purgeOperatorLevel)) {
+        for (String warning : operatorLevelWarnings(operatorLevel)) {
+            LOGGER.warn("{}", warning);
+        }
+        for (String warning : removedSettingWarnings(props)) {
             LOGGER.warn("{}", warning);
         }
     }
 
     /**
-     * The start-up warnings for operator levels set below their defaults (general 3, purge 4), one per such
-     * level, in that order; empty when neither is. Such a level is accepted, but the operator check then lets
-     * in operators the default would keep out.
+     * The start-up warning for an operator level set below its default of 3, or none. Such a level is accepted,
+     * but the operator check then lets in operators the default would keep out.
      */
-    static List<String> operatorLevelWarnings(int operatorLevel, int purgeOperatorLevel) {
-        List<String> warnings = new ArrayList<>(2);
+    static List<String> operatorLevelWarnings(int operatorLevel) {
+        List<String> warnings = new ArrayList<>(1);
         if (operatorLevel < DEFAULT_OPERATOR_LEVEL) {
             warnings.add(OPERATOR_LEVEL_SETTING + " is " + operatorLevel + ", below its default of "
                     + DEFAULT_OPERATOR_LEVEL + ": when the operator check decides, operators of level "
                     + operatorLevel + " or higher can use EventTrail.");
         }
-        if (purgeOperatorLevel < DEFAULT_PURGE_OPERATOR_LEVEL) {
-            warnings.add(PURGE_OPERATOR_LEVEL_SETTING + " is " + purgeOperatorLevel + ", below its default of "
-                    + DEFAULT_PURGE_OPERATOR_LEVEL + ": when the operator check decides, operators of level "
-                    + purgeOperatorLevel + " or higher can purge EventTrail history.");
-        }
         return List.copyOf(warnings);
+    }
+
+    /**
+     * One start-up warning for each removed setting the file still has, whatever its value; empty when it has
+     * none. The setting itself stays in the file, unread, with the other unrecognized settings.
+     */
+    static List<String> removedSettingWarnings(Properties props) {
+        if (props == null || props.getProperty(REMOVED_PURGE_OPERATOR_LEVEL_SETTING) == null) return List.of();
+        return List.of(REMOVED_PURGE_OPERATOR_LEVEL_SETTING + " no longer does anything: /eventtrail purge and "
+                + "/eventtrail purge shrink run only from the server console or RCON, never for a player. You can "
+                + "delete the line from " + CONFIG_FILE_NAME + ".");
     }
 
     public static String mysqlSslCaFileForConnection() {
@@ -324,7 +327,6 @@ public class EventTrailConfig {
         props.setProperty(SQLITE_SYNCHRONOUS_KEY, sqliteSynchronous.name());
         LOOKUP_MAX_DAYS_WITHOUT_EXTENDED_PERMISSION.write(props);
         OPERATOR_LEVEL.write(props);
-        PURGE_OPERATOR_LEVEL.write(props);
         for (IntValue value : INT_VALUES) value.write(props);
         for (BooleanValue value : BOOL_VALUES) value.write(props);
         for (StringValue value : STRING_VALUES) value.write(props);

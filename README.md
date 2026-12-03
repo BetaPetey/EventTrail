@@ -3,6 +3,9 @@
 EventTrail is a server-side audit, logging and investigation mod for Minecraft servers. It records player and world
 activity, keeps the history in a database, and gives staff inspect and lookup tools.
 
+EventTrail is for dedicated servers only. It does nothing in single-player or on a LAN world: there it stays off and
+writes one line to the log saying so.
+
 EventTrail records and investigates history. It does not roll back or restore the world; use normal server and world
 backups for that.
 
@@ -38,13 +41,15 @@ To report a security problem, see [SECURITY.md](SECURITY.md). Please do not post
 - Java 21
 - Mod ID `eventtrail`
 
-EventTrail runs on the server only; players do not install it. Other Minecraft versions and loaders are future work.
+EventTrail runs on a dedicated server only; players do not install it. In single-player, on a LAN world or in a game
+client it stays off and does nothing. Other Minecraft versions and loaders are future work.
 
 ## Installation
 
 1. Stop the server and back up the world (and your database, if EventTrail will use MySQL or PostgreSQL).
 2. Put the EventTrail jar in the dedicated server's `mods` folder. Use only the main jar, named
-   `EventTrail-1.21.1-NeoForge-<version>.jar`; do not install development helper or test jars.
+   `EventTrail-1.21.1-NeoForge-<version>.jar`; do not install development helper or test jars. EventTrail works only
+   on a dedicated server: in a game's own `mods` folder, for single-player or LAN, it stays off.
 3. Start the server once. EventTrail creates its configuration file, `config/eventtrail-server.properties`, and, with
    the default SQLite database, `world/eventtrail/eventtrail.db`. The log shows which permission source EventTrail
    uses.
@@ -78,11 +83,11 @@ tested; it is not a claim of compatibility with every storage mod.
 /eventtrail page <num>
 /eventtrail status
 /eventtrail maintenance status
-/eventtrail purge [days]
-/eventtrail purge confirm
-/eventtrail purge shrink
-/eventtrail purge shrink confirm
-/eventtrail purge shrink confirm-space
+/eventtrail purge [days]                 (server console or RCON only)
+/eventtrail purge confirm                (server console or RCON only)
+/eventtrail purge shrink                 (server console or RCON only)
+/eventtrail purge shrink confirm         (server console or RCON only)
+/eventtrail purge shrink confirm-space   (server console or RCON only)
 ```
 
 `/et` is a convenience alias for the same commands when no other mod has registered it. There is no rollback, undo,
@@ -96,10 +101,30 @@ player-search or teleport command.
 
 ### Purge and shrink
 
-These commands delete data, so they have their own permission, `command.eventtrail.purge`, which no other EventTrail
-permission includes. A LuckPerms wildcard such as `command.eventtrail.*`, `command.*` or `*` does include it. Every
-step asks for a confirm, which must be typed within 60 seconds by the same player (or the console); a confirm is void
-after a restart.
+These commands delete data, so they run only from the server console or RCON. They do not appear in any player's
+command list, tab completion or `/help`, whatever a permission mod such as LuckPerms or FTB Ranks grants, and no
+player can run them, at any operator level. A player who types one gets the same error as for a subcommand that does
+not exist. Command blocks, signs, datapack functions and fake players cannot run them either, and neither can a
+console or RCON command run as an entity with `/execute as`, or any `/execute ... run` command. There is no
+permission node for them. Refused tries are noted in the server log: the first refused try from each source each
+minute is logged with who made it; later ones are counted in that source's next line. Past 64 sources, the rest are
+counted together in one line a minute. A try through `/execute ... run` or a datapack function fails when Minecraft
+reads the command and is not noted. The console's own `help` and tab completion do not list them either; type them as
+shown below.
+
+Every step asks for a confirm, typed within 60 seconds where the step was asked: a purge or shrink asked at the
+console is confirmed at the console, one asked over RCON is confirmed over RCON, from any RCON connection (all RCON
+connections share one confirm). A confirm is void after a restart.
+For example, at the console (no leading `/` is needed there):
+
+```text
+eventtrail purge 30
+eventtrail purge confirm
+```
+
+Over RCON only the immediate reply to each command comes back. The shrink's measurement and the message when a purge
+or shrink ends arrive later and usually do not reach the RCON client (the end of each purge and shrink is in the server log),
+so run a shrink from the server console to see its measurement before you confirm.
 
 - `/eventtrail purge` deletes every record on this server older than `retention.days`; `/eventtrail purge <days>`
   uses that number of days instead (1 to 36500). It shows what it will delete and waits for
@@ -177,14 +202,13 @@ command.eventtrail.lookup.world
 command.eventtrail.lookup.global
 command.eventtrail.lookup.extended
 command.eventtrail.teleport
-command.eventtrail.purge
 ```
 
 `command.eventtrail` only makes the command root visible; it grants nothing else. `command.eventtrail.status` also
 covers `/eventtrail maintenance status`. `command.eventtrail.lookup.extended` matters only when
 `lookup.maxDaysWithoutExtendedPermission` is set above 0: it then allows longer time windows, and grants nothing
-else. `command.eventtrail.purge` allows `/eventtrail purge`, which deletes old history on request and can give the
-freed space back.
+else. `/eventtrail purge` has no permission: it runs only from the server console or RCON (see
+[Purge and shrink](#purge-and-shrink)), and an existing grant of `command.eventtrail.purge` does nothing.
 
 EventTrail uses one permission source for players, chosen at server start. By default (`permissions.source=auto`)
 it uses the first that applies:
@@ -194,20 +218,20 @@ it uses the first that applies:
    default one (`neoforge:default_handler`). That handler decides through NeoForge's permission API.
 3. FTB Ranks, when neither of the above applies and FTB Ranks is installed. Only a value set on exactly the node
    being checked counts; other nodes fall back to the operator check.
-4. The operator check: by default, operators need level 3, and level 4 to purge; other players are not allowed.
+4. The operator check: by default, operators need level 3; other players are not allowed.
 
 The operator check looks at the player's operator level, the level they have in the server's `ops.json`. `/op`
 gives the level set by `op-permission-level` in `server.properties`, which is 4 unless changed. By default a player
-needs level 3 for every EventTrail permission and level 4 for `command.eventtrail.purge`. A command run as a player
-by someone or something else, such as `/execute as` or a command on a sign, also needs that level from whoever or
-whatever ran it, so it never gains the player's level. Datapack functions cannot run EventTrail commands, at any
-level; run them from the console or RCON instead. Two settings change the levels: `permissions.operatorLevel`
-(default 3) for every permission except purge, and `permissions.purgeOperatorLevel` (default 4) for purge. Each is
-a whole number from 1 to 4. The purge level cannot be lower than the other one. A value that breaks these rules
-stops the server from starting, with a message naming the setting; a level below its default is accepted with a
-warning in the server log at start. The same levels apply when FTB Ranks has no value for a permission, and when
-another permission handler leaves a permission unset. A value set in LuckPerms or FTB Ranks decides exactly as
-before. With LuckPerms, operator levels play no part.
+needs level 3 for every EventTrail permission. A command run as a player by someone or something else, such as
+`/execute as` or a command on a sign, also needs that level from whoever or whatever ran it, so it never gains the
+player's level. Datapack functions cannot run EventTrail commands, at any level; run them from the console or RCON
+instead. The setting `permissions.operatorLevel` (default 3) changes the level for every permission. It is a whole
+number from 1 to 4; any other value stops the server from starting, with a message naming the setting, and a level
+below 3 is accepted with a warning in the server log at start. The setting `permissions.purgeOperatorLevel` was
+removed: purge runs only from the server console or RCON. A file that still has it starts normally, keeps the line
+unused under "Other / Unrecognized Settings" and logs a warning at each start until you delete it. The same level
+applies when FTB Ranks has no value for a permission, and when another permission handler leaves a permission unset.
+A value set in LuckPerms or FTB Ranks decides exactly as before. With LuckPerms, operator levels play no part.
 
 `permissions.source` can also be `luckperms`, `neoforge`, `ftbranks` or `operator` to use only that source. If the
 chosen source is not installed, or the value is not known, EventTrail uses the operator check and logs a warning; it
@@ -224,7 +248,8 @@ FTB Ranks also gates commands by itself, under names built from the command path
 `command.eventtrail.lookup`). A value an FTB Ranks rank sets on such a name, or on a parent name, allows or denies
 that command for that player whatever EventTrail's source says. To keep LuckPerms in charge on a server with both,
 leave every `command.eventtrail` name, and broad entries such as `command` or `command.*`, out of the FTB Ranks rank
-files.
+files. No rank value shows or runs purge or shrink for a player: they are not part of any player's commands and run
+only from the server console or RCON.
 
 ## Database setup
 
@@ -367,11 +392,10 @@ what is wrong:
 - an unknown `database.backend` or `database.sqlite.synchronous` value;
 - a `retention.days` value that is not a whole number EventTrail can read (for example `365d`, `1 year` or
   `99999999999`); the error names the bad value, and your file is left unchanged;
-- a bad `lookup.maxDaysWithoutExtendedPermission`, `permissions.operatorLevel` or `permissions.purgeOperatorLevel`
-  (see [Permissions](#permissions));
+- a bad `lookup.maxDaysWithoutExtendedPermission` or `permissions.operatorLevel` (see [Permissions](#permissions));
 - the same setting written twice with values that mean different things, for `retention.days`, `inspect.pageSize`,
-  `lookup.maxRadiusBlocks`, a `recording.*.enabled` switch or a `permissions.*` setting (for other settings the last
-  line wins);
+  `lookup.maxRadiusBlocks`, a `recording.*.enabled` switch, `permissions.source` or `permissions.operatorLevel` (for
+  other settings the last line wins);
 - with MySQL or PostgreSQL chosen: a blank or too long `database.serverId`; an `ssl` value other than `true` or
   `false`; an `sslCaFile` set while `ssl=false`; a certificate file that cannot be read; and, for MySQL,
   `ssl=true` with no `database.mysql.sslCaFile`.
@@ -383,14 +407,13 @@ Main settings:
 - `retention.days` (90; 0 turns off clean-up of old entries). Old entries are deleted automatically in the
   background, quickly when no players are online and gently when they are; deleting them does not shrink the
   database file (see [Purge and shrink](#purge-and-shrink)). If the server clock looks wrong, automatic clean-up
-  pauses until an operator's `/eventtrail purge` finishes, even one that deletes nothing, or the server restarts, so
-  fix the server clock before any purge or restart;
+  pauses until a `/eventtrail purge` run from the server console or RCON finishes, even one that deletes nothing, or
+  the server restarts, so fix the server clock before any purge or restart;
 - `lookup.maxRadiusBlocks` (500);
 - `lookup.maxDaysWithoutExtendedPermission` (0: no limit);
 - `inspect.pageSize` (5);
 - `permissions.source` (not written by default; `auto` when absent);
-- `permissions.operatorLevel` (3) and `permissions.purgeOperatorLevel` (4), the operator levels the operator check
-  needs (1 to 4);
+- `permissions.operatorLevel` (3), the operator level the operator check needs (1 to 4);
 - `database.backend` (`sqlite`, `mysql` or `postgresql`), `database.serverId`, and each backend's connection and
   TLS settings (see [Database setup](#database-setup)); and
 - the `recording.*.enabled` switches, all on by default, which turn off single kinds of entry:

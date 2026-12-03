@@ -1,7 +1,9 @@
 package io.github.betapetey.eventtrail;
 
+import io.github.betapetey.eventtrail.adapters.hooks.DedicatedServerGate;
 import io.github.betapetey.eventtrail.commands.EventTrailCommands;
 import io.github.betapetey.eventtrail.commands.InspectCommand;
+import io.github.betapetey.eventtrail.commands.PurgeConsoleRoute;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.core.EventTrailRuntimeCoordinator;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
@@ -23,10 +25,12 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.storage.LevelResource;
+import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.CommandEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
@@ -48,11 +52,22 @@ public final class EventTrailMod {
     public static final String MOD_ID = EventTrailIds.MOD_ID;
     private static final Logger LOGGER = LogManager.getLogger(MOD_ID);
 
-    public EventTrailMod() {
+    /**
+     * Dedicated servers only (Owner 5:51 PM 12-02, Part B): FML hands the constructor the side it launched. On a game
+     * client, which is also where a single-player or LAN world runs, EventTrail writes one log line and does nothing
+     * else: no configuration, storage, listeners or commands. On a dedicated server, {@link #start()} runs as before.
+     */
+    public EventTrailMod(Dist dist) {
+        DedicatedServerGate.startOnDedicatedServer(dist, EventTrailMod::start, LOGGER::info);
+    }
+
+    private static void start() {
         io.github.betapetey.eventtrail.events.platform.NeoForgeAuditLocations.initialize();
         JdbcShutdownDiagnostics.initialize();
         EventTrailConfig.register(FMLPaths.CONFIGDIR.get().resolve(EventTrailConfig.CONFIG_FILE_NAME));
         NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, EventTrailMod::onRegisterCommands);
+        // Purge and shrink are in no player's command tree; the console's and RCON's input reaches them here.
+        NeoForge.EVENT_BUS.addListener(EventPriority.HIGHEST, false, CommandEvent.class, PurgeConsoleRoute::onCommand);
         NeoForge.EVENT_BUS.addListener(EventTrailPermissions::onGatherPermissionNodes);
         NeoForge.EVENT_BUS.addListener(EventTrailMod::onPlayerLogout);
         NeoForge.EVENT_BUS.addListener(EventTrailMod::onPlayerLogin);

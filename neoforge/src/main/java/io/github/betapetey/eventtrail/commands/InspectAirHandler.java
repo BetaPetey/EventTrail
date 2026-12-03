@@ -8,6 +8,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
+import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -24,7 +25,7 @@ import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
  * empty-handed player right-clicks completely empty space, so the adjacent
  * block face supplies the exact coordinate of the air position to inspect.
  */
-@EventBusSubscriber(modid = EventTrailIds.MOD_ID)
+@EventBusSubscriber(modid = EventTrailIds.MOD_ID, value = Dist.DEDICATED_SERVER)
 public final class InspectAirHandler {
     private InspectAirHandler() {}
 

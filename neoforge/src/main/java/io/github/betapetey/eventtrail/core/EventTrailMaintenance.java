@@ -333,8 +333,8 @@ public final class EventTrailMaintenance {
                 commandOutcome = lifecycle.storage.shrink(command.confirmed());
             } else if (command != null) {
                 cutoff = lifecycle.wallClock.getAsLong() - command.days() * 24L * 60L * 60L * 1000L;
-                LOGGER.info("Running the EventTrail purge an operator confirmed, for history older than {} days",
-                        command.days());
+                LOGGER.info("Running the EventTrail purge confirmed at the server console or RCON, for history "
+                        + "older than {} days", command.days());
                 result = purge(lifecycle, cutoff);
                 commandOutcome = result;
                 logResult(lifecycle, result);
@@ -347,7 +347,7 @@ public final class EventTrailMaintenance {
                 long now = lifecycle.wallClock.getAsLong();
                 cutoff = automaticCutoff(lifecycle.retentionDays, now);
                 // A skipped pass deletes nothing and is recorded as a failed pass, so status shows it as not run.
-                // An operator purge is not checked and stays the way to delete old history on purpose.
+                // A console or RCON purge is not checked and stays the way to delete old history on purpose.
                 if (!clockStopsAutomaticPass(lifecycle, kind, now, cutoff, newest)) {
                     LOGGER.info("Running bounded EventTrail {} retention maintenance for history older than {} days",
                             kind.name().toLowerCase(java.util.Locale.ROOT), lifecycle.retentionDays);
@@ -408,7 +408,7 @@ public final class EventTrailMaintenance {
                             lifecycle.completedCommandPasses++;
                             if (retentionPass && result.outcome() == RetentionResult.Outcome.EXHAUSTED
                                     && lifecycle.clockSkipLatched) {
-                                // A finished operator purge, even one that deleted nothing, ends a clock pause; the
+                                // A finished console or RCON purge, even one that deleted nothing, ends a clock pause; the
                                 // jump check then counts from now. With no pause latched the baseline stays, so a
                                 // jump during a long purge is still caught by the next automatic pass.
                                 lifecycle.clockSkipLatched = false;
@@ -457,7 +457,8 @@ public final class EventTrailMaintenance {
 
     /**
      * True when this automatic pass must be skipped. A skip latches: every later automatic pass of this run is
-     * skipped too, until an operator purge finishes (even one that deletes nothing); a restart starts unpaused.
+     * skipped too, until a purge run from the server console or RCON finishes (even one that deletes nothing); a
+     * restart starts unpaused.
      * Each reason is warned once per run; repeats log at INFO.
      */
     private static boolean clockStopsAutomaticPass(Lifecycle lifecycle, PassKind kind, long now, long cutoff,
@@ -488,8 +489,9 @@ public final class EventTrailMaintenance {
             return false;
         }
         LOGGER.log(level, "EventTrail skipped its automatic {} history cleanup (retention.days={}): {}. Nothing was "
-                + "deleted. Automatic cleanup stays paused until an operator's /eventtrail purge finishes, even one "
-                + "that deletes nothing, or the server restarts. Fix the server clock before any purge or restart: "
+                + "deleted. Automatic cleanup stays paused until a /eventtrail purge run from the server console or "
+                + "RCON finishes, even one that deletes nothing, or the server restarts. Fix the server clock before "
+                + "any purge or restart: "
                 + "on a wrong clock, either can delete history that should be kept.", pass, lifecycle.retentionDays,
                 unsafe);
         return true;

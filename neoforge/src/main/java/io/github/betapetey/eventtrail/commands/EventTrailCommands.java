@@ -14,7 +14,10 @@ import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
-/** Owns EventTrail's one canonical Brigadier tree and best-effort short alias. */
+/**
+ * Owns EventTrail's one canonical Brigadier tree and best-effort short alias, and rebuilds the purge commands'
+ * own dispatcher ({@link PurgeConsoleRoute}) with each tree.
+ */
 public final class EventTrailCommands {
     public static final String CANONICAL_ROOT = "eventtrail";
     public static final String ALIAS_ROOT = "et";
@@ -39,20 +42,23 @@ public final class EventTrailCommands {
         Objects.requireNonNull(aliasCollisionWarning, "aliasCollisionWarning");
 
         if (dispatcher.getRoot().getChild(CANONICAL_ROOT) != null) {
+            PurgeConsoleRoute.clear();
             String message = "Cannot register /eventtrail because its canonical command root is already occupied.";
             LOGGER.error(message);
             throw new IllegalStateException(message);
         }
 
+        // Purge and shrink are not part of this tree: they live in PurgeConsoleRoute's own dispatcher, so no player
+        // can see them whatever a permission mod grants.
         LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal(CANONICAL_ROOT)
                 .requires(ROOT_REQUIREMENT);
         InspectCommand.attach(root);
         ExtendedLookup.attach(root);
-        PurgeCommand.attach(root);
 
         LiteralCommandNode<CommandSourceStack> canonical = dispatcher.register(root);
 
-        if (dispatcher.getRoot().getChild(ALIAS_ROOT) == null) {
+        boolean aliasRegistered = dispatcher.getRoot().getChild(ALIAS_ROOT) == null;
+        if (aliasRegistered) {
             dispatcher.register(Commands.literal(ALIAS_ROOT)
                     .requires(ROOT_REQUIREMENT)
                     .redirect(canonical));
@@ -60,6 +66,7 @@ public final class EventTrailCommands {
             aliasCollisionWarning.accept(
                     "EventTrail did not register /et because that command is already occupied; /eventtrail remains available.");
         }
+        PurgeConsoleRoute.rebuild(aliasRegistered);
 
         return canonical;
     }

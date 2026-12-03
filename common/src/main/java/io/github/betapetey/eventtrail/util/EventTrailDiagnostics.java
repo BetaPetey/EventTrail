@@ -17,9 +17,13 @@ import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 
 /** Safe, message-free classification and summaries for operational failures. */
 public final class EventTrailDiagnostics {
+    /** Control (U+0085 included), format, line-separator and paragraph-separator characters. */
+    private static final Pattern LOG_VALUE_UNSAFE = Pattern.compile("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\u0085]");
+
     public enum DatabaseFailureKind {
         CONNECTION_FAILED,
         TIMEOUT,
@@ -125,10 +129,16 @@ public final class EventTrailDiagnostics {
                 : "exception=" + sanitizeLogValue(type, 96) + ", SQLState=" + state;
     }
 
+    /**
+     * One log value on one line, at most {@code maxLength} characters: every control character (ASCII and C1, U+0085
+     * included), every format character (zero-width characters and direction overrides such as U+202E) and the
+     * Unicode line and paragraph separators (U+2028, U+2029) become a space, so a value can neither start a new log
+     * line nor make a line read differently from what it holds.
+     */
     public static String sanitizeLogValue(String value, int maxLength) {
         if (value == null || value.isBlank()) return "unknown";
         int limit = Math.max(1, maxLength);
-        String sanitized = value.replaceAll("[\\r\\n\\t\\p{Cntrl}]", " ").trim();
+        String sanitized = LOG_VALUE_UNSAFE.matcher(value).replaceAll(" ").trim();
         return sanitized.length() <= limit ? sanitized : sanitized.substring(0, limit);
     }
 
