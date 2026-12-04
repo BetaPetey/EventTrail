@@ -128,6 +128,20 @@ public interface MenuTransactionAdapter {
     }
 
     /**
+     * GF-WORLDGRID (the Owner, Q-P2-WORLDGRID, 2026-11-15): true only for the result slot of a crafting grid whose
+     * ingredients the session's block keeps in the world (saved in the block, not in the menu). A take from it that
+     * used up grid ingredients is one withdrawal of the crafted item from that block, of what reached the crafter;
+     * the ingredients write nothing. Asked only for a slot this adapter classifies CRAFTING_OUTPUT. Default false:
+     * adapters opt in per exact slot. Declare the result cell outside the device capture (CRAFTING_OUTPUT with no
+     * access, as BumblezoneMenuAdapter does): the craft gets its row either way (the Owner, 2026-12-03), but with a
+     * tracked result cell a grid deposit or take that changes the shown result gets today's refusal and a recording
+     * gap. A take the tracker cannot read as a craft gets today's refusal (normally a recording gap).
+     */
+    default boolean isWorldGridCraftOutput(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
+        return false;
+    }
+
+    /**
      * Supplies an exact backing reader when a custom menu slot is neither a
      * normal Container slot nor NeoForge SlotItemHandler.
      */

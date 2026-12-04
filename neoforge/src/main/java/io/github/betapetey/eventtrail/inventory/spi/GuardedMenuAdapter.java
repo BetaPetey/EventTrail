@@ -470,6 +470,12 @@ public final class GuardedMenuAdapter implements MenuTransactionAdapter {
     }
 
     @Override
+    public boolean isWorldGridCraftOutput(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
+        return guarded("menu isWorldGridCraftOutput",
+                delegate -> delegate.isWorldGridCraftOutput(context, menuSlotIndex, slot), Boolean.FALSE);
+    }
+
+    @Override
     public Optional<MenuSlotAccess> resolveSlotAccess(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
         String site = "menu resolveSlotAccess";
         Optional<MenuSlotAccess> access =

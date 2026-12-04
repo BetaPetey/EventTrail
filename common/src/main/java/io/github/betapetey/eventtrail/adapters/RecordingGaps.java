@@ -106,7 +106,15 @@ public final class RecordingGaps {
          * only when nothing else counted that action on its thread.
          */
         MENU_ACTION_FAILED("menu action failure", "menu-action-failed",
-                "the container action failed or was not accepted by its adapter before it completed");
+                "the container action failed or was not accepted by its adapter before it completed"),
+        /**
+         * r5g (MAJOR-A, Owner 5:59 PM 12-03): a click that started with items on a cursor whose provenance was
+         * lost records nothing until a click starts with an empty cursor.
+         */
+        CURSOR_PROVENANCE_LOST("menu action capture", "cursor-provenance-lost",
+                "items on the cursor at the start of a click could not be traced to where they came from (an earlier"
+                        + " action in the same container was not recorded, or they were on the cursor when the"
+                        + " container was opened), so nothing is recorded until a click starts with an empty cursor");
 
         private final String site;
         private final String code;

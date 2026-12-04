@@ -20,6 +20,7 @@ import io.github.betapetey.eventtrail.inventory.action.HeldBackingStacks;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionRolePolicy;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryRoleResolver;
+import io.github.betapetey.eventtrail.inventory.action.WorldGridCraft;
 import io.github.betapetey.eventtrail.inventory.access.AccessPointTargets;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessPayloadCodec;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessTargetSnapshot;
@@ -37,6 +38,8 @@ import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBi
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
 import io.github.betapetey.eventtrail.inventory.moving.MovingStorageEpoch;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
@@ -124,6 +127,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -1881,10 +1885,10 @@ public final class UniversalContainerTracker {
                 if (!before.custody().cursor().isEmpty()) {
                     // R2-menu (review-01 MAJOR-1): an earlier action of this session was not recorded, so the items
                     // on the cursor may have come from the device; returning them would read as a deposit. This
-                    // action records nothing (a counted drop with a warning) until a click starts with an empty
-                    // cursor, which proves the cursor's provenance again.
+                    // action records nothing (a counted recording gap with a warning; r5g) until a click starts with
+                    // an empty cursor, which proves the cursor's provenance again.
                     session.clearUnresolvedActionEvidence();
-                    cursorProvenanceDrop(session);
+                    markedCursorDrop(session);
                     return null;
                 }
                 session.cursorProvenanceLost = false;
@@ -1896,6 +1900,8 @@ public final class UniversalContainerTracker {
             // a probe failure counted by the fail-safe skips this action like any other capture failure.
             Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles =
                     probeDepositRolesBeforeClick(player, session, clickedSlotIndex, clickType, clickedRole);
+            WorldGridCraft.Probe worldGridCraft =
+                    probeWorldGridCraft(player, session, clickedSlotIndex, clickType, clickedRole);
             if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
                 session.clearActionState();
                 SESSIONS.remove(player.getUUID(), session);
@@ -1919,7 +1925,8 @@ public final class UniversalContainerTracker {
                     session.cursorRoleEscrow,
                     actionTarget,
                     actionGuard,
-                    beforeAcceptingDepositRoles);
+                    beforeAcceptingDepositRoles,
+                    worldGridCraft);
         } catch (RuntimeException | LinkageError failure) {
             endActionOrSession(player, session, adapterFailures, "pre-action");
             LOGGER.warn("Container action capture failed for {}; no transaction was attributed ({})",
@@ -2005,6 +2012,36 @@ public final class UniversalContainerTracker {
         } catch (RuntimeException | LinkageError failure) {
             adapterFailed(session.adapter, SITE_ACTION_ROLE, failure);
             return Map.of();
+        }
+    }
+
+    private static WorldGridCraft.Probe probeWorldGridCraft(
+            ServerPlayer player, Session session, int clickedSlotIndex, ClickType clickType,
+            InventorySlotRole clickedRole) {
+        try {
+            if (clickedRole != InventorySlotRole.CRAFTING_OUTPUT
+                    || (clickType != ClickType.PICKUP && clickType != ClickType.QUICK_MOVE
+                            && clickType != ClickType.SWAP)
+                    || clickedSlotIndex < 0 || clickedSlotIndex >= session.menu.slots.size()) {
+                return null;
+            }
+            MenuAdapterContext context = new MenuAdapterContext(
+                    session.menu, player, session.physicalContainer != null);
+            Slot slot = session.menu.slots.get(clickedSlotIndex);
+            if (!session.adapter.isWorldGridCraftOutput(context, clickedSlotIndex, slot)) return null;
+            ItemStack stack = slot.getItem();
+            if (stack.isEmpty()) return null;
+
+            InventoryItemIdentity item;
+            try {
+                item = InventoryItemIdentity.of(stack);
+            } catch (IllegalArgumentException unidentified) {
+                return null; // no audit identity, so no transfer of it can be proven: nothing to probe
+            }
+            return new WorldGridCraft.Probe(item, stack.getCount(), clickType != ClickType.QUICK_MOVE);
+        } catch (RuntimeException | LinkageError failure) {
+            adapterFailed(session.adapter, SITE_ACTION_ROLE, failure);
+            return null;
         }
     }
 
@@ -2273,6 +2310,27 @@ public final class UniversalContainerTracker {
                         LOGGER.debug("A creative clone by {} put a copy on the cursor; nothing was moved",
                                 EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
                         return;
+                    }
+                    if (token.worldGridCraft != null && overrideProof.isEmpty()
+                            && !adapterFailedSince(adapterFailures)) {
+                        OptionalLong crafted = worldGridCraft(player, session, token, after, result,
+                                currentTarget.orElseThrow(), adapterFailures);
+                        if (crafted.isPresent()) {
+                            // GF-WORLDGRID (Owner, 2026-11-15): record what reached the crafter as one withdrawal
+                            // from the block. The ingredients write nothing. The result on the cursor is now the
+                            // crafter's own, so the next click starts without device escrow.
+                            var transfer = new PhysicalInventoryRoleResolver.RoleTransfer(
+                                    TransactionDirection.WITHDRAWAL, token.worldGridCraft.result(),
+                                    crafted.getAsLong(), InventorySlotRole.STORAGE);
+                            session.clearUnresolvedActionEvidence();
+                            session.lastPlayerTotals = after.custody().player();
+                            publishTransfers(player, List.of(physicalTransferEvidence(
+                                    player, session, token.actionSequence, transfer, currentTarget.orElseThrow())));
+                            LOGGER.debug("A world-grid craft by {} withdrew {} crafted item(s)",
+                                    EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64),
+                                    crafted.getAsLong());
+                            return;
+                        }
                     }
                     // GF-NESTED (apotheosis#8): read before the escrow is cleared below.
                     Optional<PhysicalInventoryRoleResolver.RoleTransfer> escrowWithdrawal =
@@ -2643,6 +2701,19 @@ public final class UniversalContainerTracker {
     }
 
     /**
+     * r5g (MAJOR-A): a click that starts with items on a marked cursor records nothing. It is counted as the
+     * recording gap CURSOR_PROVENANCE_LOST: under the session adapter's key (its one fail-safe skip, with the
+     * same site and reason as before, and one counted guard failure, as adapterInvalid counted them) or,
+     * without a key, with the recording gaps' own rate-limited warning. A close inside a click keeps
+     * {@link #cursorProvenanceDrop}.
+     */
+    private static void markedCursorDrop(Session session) {
+        AdapterKey key = adapterKey(session.adapter);
+        if (key != null) GuardedMenuAdapter.countFailureOnThisThread();
+        RecordingGaps.drop(key, RecordingGaps.Gap.CURSOR_PROVENANCE_LOST, null);
+    }
+
+    /**
      * GF-WARNINGS (GF-QUICKMOVE carry): a close that could not prove where the device's items held on the cursor went.
      * It records nothing, as before; the drop is counted under the session adapter's key (never OFF) or, without a
      * key, under the vanilla limiter, with {@code detail} naming the failed check. F-1 (Advisor NIT-2): the same gap
@@ -2868,6 +2939,29 @@ public final class UniversalContainerTracker {
                 && session.cursorRoleEscrow.isEmpty()
                 && result.failureReason() == PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION
                 && cloneOnlyChange(token.before.custody(), after.custody());
+    }
+
+    private static OptionalLong worldGridCraft(
+            ServerPlayer player, Session session, ActionToken token, CapturedActionState after,
+            PhysicalInventoryActionCorrelator.Result result, ContainerTarget currentTarget, long adapterFailures) {
+        if (CommandEntryCount.count() != token.commandEntriesMark || CommandPresence.inCommand()
+                || result.failureReason() != PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION
+                || player.isSpectator() || EventTrailEventHandler.isFakePlayer(player)
+                || !session.cursorEscrow.isEmpty() || !session.cursorRoleEscrow.isEmpty()) {
+            return OptionalLong.empty();
+        }
+        BackingContextKind kind = currentTarget.backingContextKind();
+        if (kind != BackingContextKind.WORLD_BLOCK && kind != BackingContextKind.COMPOUND_BLOCK) {
+            return OptionalLong.empty();
+        }
+        WorldGridCraft.Probe probe = token.worldGridCraft;
+        WorldGridCraft.Result craft = WorldGridCraft.classify(probe, token.before.custody(), after.custody(),
+                roleSnapshot(token.before.device()), roleSnapshot(after.device()));
+        if (!craft.craft()) return OptionalLong.empty();
+        var transfer = new PhysicalInventoryRoleResolver.RoleTransfer(
+                TransactionDirection.WITHDRAWAL, probe.result(), craft.crafted(), InventorySlotRole.STORAGE);
+        return isTransferCompatibleWithAction(player, token, transfer) && !adapterFailedSince(adapterFailures)
+                ? OptionalLong.of(craft.crafted()) : OptionalLong.empty();
     }
 
     /**
@@ -4242,6 +4336,8 @@ public final class UniversalContainerTracker {
         private final Optional<BooleanSupplier> actionGuard;
         /** GF-QUICKMOVE: per exact item, the device roles with a slot that accepted it before the click. */
         private final Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles;
+        /** Null unless the click is a take from a declared world-grid output. */
+        private final WorldGridCraft.Probe worldGridCraft;
         private boolean authoritativeOverflowReported;
         /**
          * GF-WARNINGS r3 (MINOR-3): the thread that made this token and what it had counted then, read again by
@@ -4253,6 +4349,7 @@ public final class UniversalContainerTracker {
         private final AdapterKey countedKey;
         private final long countedMark;
         private final long guardFailureMark = GuardedMenuAdapter.failuresOnThisThread();
+        private final long commandEntriesMark = CommandEntryCount.count();
 
         private ActionToken(
                 ServerPlayer player,
@@ -4265,7 +4362,8 @@ public final class UniversalContainerTracker {
                 Optional<PhysicalInventoryRoleResolver.RoleEscrow> priorRoleEscrow,
                 ContainerTarget physicalTarget,
                 Optional<BooleanSupplier> actionGuard,
-                Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles) {
+                Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles,
+                WorldGridCraft.Probe worldGridCraft) {
             this.playerId = player.getUUID();
             this.player = player;
             this.session = session;
@@ -4281,6 +4379,7 @@ public final class UniversalContainerTracker {
             this.actionGuard = Objects.requireNonNull(actionGuard, "actionGuard");
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
+            this.worldGridCraft = worldGridCraft;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -4305,6 +4404,7 @@ public final class UniversalContainerTracker {
             this.physicalTarget = null;
             this.actionGuard = Optional.empty();
             this.beforeAcceptingDepositRoles = Map.of();
+            this.worldGridCraft = null;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
