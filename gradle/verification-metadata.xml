@@ -480,7 +480,10 @@
       </component>
       <component group="curse.maven" name="gravestone-mod-238551" version="8671622">
          <artifact name="gravestone-mod-238551-8671622.jar">
-            <sha256 value="204be9ccb8632a56a87aee9aab4c7874d0f6749f566c07f5dd420d24e24dc8b0" origin="EventTrail pin (internal-testing real-jar registration GRAVESTONE); equals the hash-checked grave-jars-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="204be9ccb8632a56a87aee9aab4c7874d0f6749f566c07f5dd420d24e24dc8b0" origin="EventTrail pin (internal-testing real-jar registration GRAVESTONE); equals the hash-checked grave-jars-01 copy"/>
+         </artifact>
+         <artifact name="gravestone-mod-238551-8671622.pom">
+            <sha256 value="9104e5337c813529328681d308911f15bc957d15e074941b24600b6611ee8492" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="integrated-dynamics-236307" version="8786970">
