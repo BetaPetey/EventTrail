@@ -1823,12 +1823,18 @@ public final class UniversalContainerTracker {
             // throwable. The AE2, Sophisticated Backpacks and Refined Storage brackets do the same (P-1 MINOR-3).
             return null;
         }
-        if (!EventTrailManager.getInstance().admitCapture()
-                || session.ownedSlotRole(clickedSlotIndex) == InventorySlotRole.GHOST_FILTER) {
+        boolean admitted = EventTrailManager.getInstance().admitCapture();
+        boolean ghost = admitted && session.ownedSlotRole(clickedSlotIndex) == InventorySlotRole.GHOST_FILTER;
+        if (!admitted || ghost) {
             // R2-menu (lead r3, Q2 site 1): the Owner's counted not-ready skip (admitCapture counts it) is unchanged.
             // Neither that skip nor a click on a non-custody control observes the cursor, so it may move device
             // items onto or off the cursor; the escrow is cleared and the session is marked, so no later click turns
             // those items into a deposit or a withdrawal.
+            // F-1 (b): a take held from the device when the click lands on a non-custody control is dropped here, so
+            // it is counted; the not-ready skip is counted by the capture gate.
+            if (ghost && (session.cursorEscrow.isPresent() || session.cursorRoleEscrow.isPresent())) {
+                closeCursorUntraced(session, "ghost-filter-click");
+            }
             session.clearUnresolvedActionEvidence();
             session.cursorProvenanceLost = true;
             return null;
@@ -2639,7 +2645,10 @@ public final class UniversalContainerTracker {
     /**
      * GF-WARNINGS (GF-QUICKMOVE carry): a close that could not prove where the device's items held on the cursor went.
      * It records nothing, as before; the drop is counted under the session adapter's key (never OFF) or, without a
-     * key, under the vanilla limiter, with {@code detail} naming the failed check.
+     * key, under the vanilla limiter, with {@code detail} naming the failed check. F-1 (Advisor NIT-2): the same gap
+     * counts a held take dropped before any close: a resync that could not keep it (details resync-in-click,
+     * escrow-incomplete, escrow-mismatch, cursor-unreadable, not-on-cursor, keep-failed) and a click on a non-custody
+     * control (ghost-filter-click). The gap's text names all three causes; its site and code stay as pinned.
      */
     private static void closeCursorUntraced(Session session, String detail) {
         RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.CLOSE_CURSOR_UNTRACED, detail);
@@ -3299,8 +3308,9 @@ public final class UniversalContainerTracker {
             // here (onCrafted, onSmelted, onItemToss, onItemPickup, onCommittedPlayerInventoryMutation); for
             // each, an event inside the click is inside that click's before/after pair. A click that does not
             // conserve (a THROW, a result that consumes ingredients, a listener that adds or removes items) is
-            // still rejected by the correlator, which then clears the escrow. Outside a click, or with another
-            // menu open, nothing changes: a pickup or a toss between two clicks still clears the escrow below.
+            // still rejected by the correlator, which then clears the escrow. Outside this session's click, or with
+            // another menu open, the F-1 block below decides: between two clicks a take still held on the cursor
+            // is kept with fresh totals; any other held take is counted, then cleared and the session marked.
             // r2 (review-01 MINOR-1): the previous click's player totals are still dropped. The click does not
             // need them (its after capture rewrites them, and every refusal clears them), but a close inside this
             // click must not use them; resolvePhysicalClose also refuses any close inside a click.
@@ -3308,16 +3318,57 @@ public final class UniversalContainerTracker {
                 session.lastPlayerTotals = null; // a close inside this click must not use the previous click's totals
                 return;
             }
-            // An independently observed inventory mutation destroys cursor
-            // provenance. Keep the menu session, but discard the unresolved fact.
-            // R2-menu (review-01 MAJOR-1, pre-existing): device items held on the cursor are no longer known as
+            // F-1: a mutation between two clicks (an item pickup, a toss, a mod's craft) changes the inventory, not
+            // the cursor. While the take is still held on the cursor the escrow stays and the close-retention
+            // totals are taken again after the change, so the placing click, the put-back or Esc writes the true row
+            // (or none). A refused keep marks the session and discards the unresolved fact (the session is kept); the
+            // refusal is counted last (Advisor C1: after the mark and the clear, so a throw in the count cannot skip
+            // them).
+            // R2-menu (review-01 MAJOR-1, pre-existing): device items held on the cursor are then no longer known as
             // such, so the next click that starts with items on the cursor records nothing.
+            String refused = null;
             if (session.cursorEscrow.isPresent() || session.cursorRoleEscrow.isPresent()) {
+                refused = keepHeldTakeAcrossResync(player, session);
+                if (refused == null) return;
                 session.cursorProvenanceLost = true;
             }
             session.cursorEscrow = Optional.empty();
             session.cursorRoleEscrow = Optional.empty();
             session.lastPlayerTotals = null;
+            if (refused != null) closeCursorUntraced(session, refused);
+        }
+    }
+
+    /**
+     * F-1: null when a resync between two clicks keeps the held take: the escrow is complete and consistent and the
+     * take is still held on the cursor (the checks of the forced-close take). The close-retention totals are then
+     * taken again after the change (null when the inventory cannot be read, so a close counts "no-earlier-totals").
+     * Otherwise the refusal detail, which the caller counts. Nothing here throws short of a
+     * {@link VirtualMachineError}, which propagates unchanged (Advisor C1): the snapshots catch their own failures, and
+     * any other throw (a mod's item component comparison reached through the item identity) is the refusal
+     * "keep-failed". Like the placing click with no resync, the keep cannot tell the device's items from identical
+     * items a mod swapped onto the cursor (Advisor N5; inherent to the escrow, no vanilla reach).
+     */
+    private static String keepHeldTakeAcrossResync(ServerPlayer player, Session session) {
+        // Another menu is open mid-click; a mutation inside this session's own click returned in resync.
+        if (session.actionInProgress) return "resync-in-click";
+        if (session.cursorEscrow.isEmpty() || session.cursorRoleEscrow.isEmpty()) return "escrow-incomplete";
+        try {
+            PhysicalInventoryActionCorrelator.CursorEscrow escrow = session.cursorEscrow.orElseThrow();
+            PhysicalInventoryRoleResolver.RoleEscrow roleEscrow = session.cursorRoleEscrow.orElseThrow();
+            if (!roleEscrow.item().equals(escrow.item()) || roleEscrow.quantity() != escrow.quantity()) {
+                return "escrow-mismatch";
+            }
+            Snapshot cursor = snapshotCursor(session.menu);
+            if (!cursor.complete) return "cursor-unreadable";
+            if (!isHeldOnCursor(cursor.totals, escrow.item(), escrow.quantity())) return "not-on-cursor";
+            Snapshot inventory = snapshotPlayerInventory(player);
+            session.lastPlayerTotals = inventory.complete ? inventory.totals : null;
+            return null;
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            return "keep-failed";
         }
     }
 

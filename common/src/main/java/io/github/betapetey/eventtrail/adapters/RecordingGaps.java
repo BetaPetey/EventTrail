@@ -87,9 +87,15 @@ public final class RecordingGaps {
         ACTION_CONTEXT_CHANGED("menu action completion", "action-context-changed",
                 "the player, the open menu, the storage behind it or the tracking session changed before the container"
                         + " action completed"),
-        /** GF-QUICKMOVE carry: items picked up from the device were on the cursor at the close and are untraced. */
+        /**
+         * GF-QUICKMOVE carry: items picked up from the device were on the cursor at the close and are untraced. F-1
+         * (Advisor NIT-2): also such items dropped before the close, by a change to the player's inventory that the
+         * tracker could not keep them across, or by a click on a filter slot; the reason's detail names the check. The
+         * site and the code are unchanged (the warning and status tests pin them).
+         */
         CLOSE_CURSOR_UNTRACED("menu close", "close-cursor-untraced",
-                "items picked up from a container were on the cursor when the menu closed, and where they went could"
+                "items picked up from a container were on the cursor when the menu closed, when the player's inventory"
+                        + " changed while they were held, or when a filter slot was clicked, and where they went could"
                         + " not be proven"),
         /** B48: a menu its adapter answered SUPPORTED for did not pass the binding shape check. */
         BINDING_SHAPE("menu binding shape", "binding-shape", BINDING_SHAPE_REASON),
