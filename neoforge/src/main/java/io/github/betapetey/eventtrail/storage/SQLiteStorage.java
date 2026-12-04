@@ -40,15 +40,26 @@ public class SQLiteStorage extends AbstractJdbcStorage {
             "table:logs:logs", "table:eventtrail_schema_version:eventtrail_schema_version",
             "table:sqlite_sequence:sqlite_sequence", "table:sqlite_stat1:sqlite_stat1", "table:sqlite_stat4:sqlite_stat4",
             "index:sqlite_autoindex_eventtrail_schema_version_1:eventtrail_schema_version",
-            "index:idx_pos:logs", "index:idx_player:logs", "index:idx_time:logs", "index:idx_world_time:logs",
-            "index:idx_action_time:logs", "index:idx_player_name_time:logs");
+            "index:idx_pos:logs", "index:idx_player_time:logs", "index:idx_time:logs", "index:idx_world_time:logs",
+            "index:idx_action_time:logs",
+            // Schema version 2: the names dictionary and its unique key, the per-row key table (WITHOUT ROWID) and
+            // its lookup index.
+            "table:thing_names:thing_names", "index:sqlite_autoindex_thing_names_1:thing_names",
+            "table:thing_keys:thing_keys", "index:sqlite_autoindex_thing_keys_1:thing_keys",
+            "index:idx_thing_keys_name_time:thing_keys",
+            // DB size A: the four lists and their unique keys.
+            "table:actions:actions", "index:sqlite_autoindex_actions_1:actions",
+            "table:players:players", "index:sqlite_autoindex_players_1:players",
+            "table:worlds:worlds", "index:sqlite_autoindex_worlds_1:worlds",
+            "table:blocks:blocks", "index:sqlite_autoindex_blocks_1:blocks");
+    /** DB size A: the log row's list ids; one player index serves both the UUID and the name lookups. */
     private static final List<IndexSpec> REQUIRED_INDEXES = List.of(
-            indexSpec("idx_pos", "world", "pos_x", "pos_y", "pos_z"),
-            indexSpec("idx_player", "player_uuid"),
+            indexSpec("idx_pos", "world_ref", "pos_x", "pos_y", "pos_z"),
+            indexSpec("idx_player_time", "player_ref", "timestamp"),
             indexSpec("idx_time", "timestamp"),
-            indexSpec("idx_world_time", "world", "timestamp"),
-            indexSpec("idx_action_time", "action_type", "timestamp"),
-            indexSpec("idx_player_name_time", "player_name", "timestamp"));
+            indexSpec("idx_world_time", "world_ref", "timestamp"),
+            indexSpec("idx_action_time", "action_ref", "timestamp"));
+    private static final String LIST_TABLE_SQL = "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ?";
     private final Path dbFile;
     private final boolean coordinateMutations;
     private final boolean initializeNewFileReclamation;
@@ -723,16 +734,142 @@ public class SQLiteStorage extends AbstractJdbcStorage {
                 CREATE TABLE IF NOT EXISTS logs (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp   INTEGER NOT NULL,
-                    action_type TEXT    NOT NULL,
-                    player_uuid TEXT    NOT NULL,
-                    player_name TEXT    NOT NULL,
-                    world       TEXT    NOT NULL,
+                    action_ref  INTEGER NOT NULL,
+                    player_ref  INTEGER NOT NULL,
+                    world_ref   INTEGER NOT NULL,
                     pos_x       INTEGER NOT NULL,
                     pos_y       INTEGER NOT NULL,
                     pos_z       INTEGER NOT NULL,
-                    block_state TEXT,
+                    block_ref   INTEGER,
                     extra_data  TEXT
                 )
+                """;
+    }
+
+    /** DB size A: the lists have no prefix here, like the other SQLite tables. */
+    @Override
+    protected String listTablePrefix() {
+        return "";
+    }
+
+    /**
+     * DB size A: a list's text columns compare BINARY (SQLite's default: byte for byte). The table is created without
+     * any COLLATE clause, so one found in its definition means it was changed outside EventTrail: refused.
+     */
+    @Override
+    protected void validateListColumnCollation(Connection connection, String schema, String table, String column)
+            throws SQLException {
+        String definition = listDefinition(connection, table);
+        if (definition == null) throw new SQLException(listCollationMessage(table, column, null, "BINARY"));
+        if (!definition.toUpperCase(java.util.Locale.ROOT).contains("COLLATE")) return;
+        // Refused: the message names the text column whose own definition has the clause (else this column).
+        String named = column;
+        for (LogList list : activeLists()) {
+            if (!listTableName(list).equals(table)) continue;
+            for (String text : list.textColumns) {
+                if (java.util.regex.Pattern.compile("(?i)(^|[(,])\\s*[\"`\\[]?" + text + "[\"`\\]]?\\s[^,]*(?<!\\w)COLLATE(?!\\w)")
+                        .matcher(definition).find()) {
+                    named = text;
+                    break;
+                }
+            }
+        }
+        throw new SQLException(listCollationMessage(table, named, "not BINARY", "BINARY"));
+    }
+
+    /**
+     * DB size A: a list's ids come from AUTOINCREMENT, so SQLite never hands out a removed entry's id again (a plain
+     * INTEGER PRIMARY KEY may reuse the largest one after the list cleanup, and an old row would then name the new
+     * entry). A list whose id column lacks it was made by an earlier test build of this format or changed outside
+     * EventTrail: refused, never changed.
+     */
+    @Override
+    protected void validateListIdsNeverReused(Connection connection, String table, LogList list) throws SQLException {
+        String definition = listDefinition(connection, table);
+        if (definition == null || !java.util.regex.Pattern.compile("(?i)(^|[(,])\\s*[\"`\\[]?" + list.idColumn
+                + "[\"`\\]]?\\s+INTEGER\\b[^,]*(?<!\\w)AUTOINCREMENT(?!\\w)").matcher(definition).find()) {
+            throw new SQLException(listIdReuseMessage(table));
+        }
+    }
+
+    /** The plain refusal of a SQLite list made without AUTOINCREMENT. */
+    static String listIdReuseMessage(String table) {
+        return "EventTrail cannot use this database: its name list '" + table + "' was made without AUTOINCREMENT,"
+                + " so SQLite could give a removed entry's number to a new one and old rows would then show the wrong"
+                + " name. It was made by an earlier test build or changed outside EventTrail. EventTrail storage stays"
+                + " off: start EventTrail with a new, empty database.";
+    }
+
+    /** A SQLite list's CREATE TABLE text, as stored (null when SQLite keeps none). */
+    private static String listDefinition(Connection connection, String table) throws SQLException {
+        try (java.sql.PreparedStatement statement = connection.prepareStatement(LIST_TABLE_SQL)) {
+            statement.setString(1, table);
+            try (java.sql.ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("EventTrail SQLite name list definition is unavailable.");
+                }
+                return result.getString(1);
+            }
+        }
+    }
+
+    @Override
+    protected String thingNameTableName() {
+        return "thing_names";
+    }
+
+    @Override
+    protected String thingKeyTableName() {
+        return "thing_keys";
+    }
+
+    /**
+     * The names dictionary (schema version 2, ids addendum A): BINARY collation by default, so exact by code. Its ids
+     * come from AUTOINCREMENT (Advisor condition C1, like the lists), so a removed name's id is never handed out again.
+     */
+    @Override
+    protected String createThingNameTableSql() {
+        return """
+                CREATE TABLE IF NOT EXISTS thing_names (
+                    name_id   INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                    thing_key TEXT    NOT NULL UNIQUE
+                )
+                """;
+    }
+
+    /**
+     * Advisor condition C1: the dictionary's {@code name_id} must be AUTOINCREMENT, or SQLite could give a removed
+     * name's id to a new one and old rows' searchable names would then point at the wrong name. Read-only: a
+     * dictionary made without it is refused with {@link #thingNameIdReuseMessage}, never changed.
+     */
+    @Override
+    protected void validateThingNameIdsNeverReused(Connection connection, String table) throws SQLException {
+        String definition = listDefinition(connection, table);
+        if (definition == null || !java.util.regex.Pattern.compile(
+                "(?i)(^|[(,])\\s*[\"`\\[]?name_id[\"`\\]]?\\s+INTEGER\\b[^,]*(?<!\\w)AUTOINCREMENT(?!\\w)")
+                .matcher(definition).find()) {
+            throw new SQLException(thingNameIdReuseMessage(table));
+        }
+    }
+
+    /** The plain refusal of a SQLite searchable-name table made without AUTOINCREMENT. */
+    static String thingNameIdReuseMessage(String table) {
+        return "EventTrail cannot use this database: its searchable-name table '" + table + "' was made without"
+                + " AUTOINCREMENT, so SQLite could give a removed name's number to a new one and old rows would then"
+                + " be found under the wrong name. It was made by an earlier test build or changed outside EventTrail."
+                + " EventTrail storage stays off: start EventTrail with a new, empty database.";
+    }
+
+    /** The per-row key table: WITHOUT ROWID, clustered by (log_id, name_id). */
+    @Override
+    protected String createThingKeyTableSql() {
+        return """
+                CREATE TABLE IF NOT EXISTS thing_keys (
+                    log_id    INTEGER NOT NULL,
+                    name_id   INTEGER NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    PRIMARY KEY (log_id, name_id)
+                ) WITHOUT ROWID
                 """;
     }
 

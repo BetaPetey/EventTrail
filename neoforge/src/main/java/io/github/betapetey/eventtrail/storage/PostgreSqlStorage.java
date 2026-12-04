@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.storage;
 import com.zaxxer.hikari.HikariConfig;
 import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.audit.ProductionAuditPayloadCodec;
+import io.github.betapetey.eventtrail.audit.StoredListText;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -78,15 +79,55 @@ public final class PostgreSqlStorage extends AbstractJdbcStorage {
               AND table_class.relname = ?
               AND table_class.relkind = 'r'
             """;
+    /** The dictionary key column's collation name ({@code null} for none), in the given schema or the current one. */
+    static final String THING_KEY_COLLATION_SQL = """
+            SELECT key_collation.collname AS collation_name
+            FROM pg_catalog.pg_class table_class
+            JOIN pg_catalog.pg_namespace table_namespace
+              ON table_namespace.oid = table_class.relnamespace
+            JOIN pg_catalog.pg_attribute key_attribute
+              ON key_attribute.attrelid = table_class.oid
+             AND key_attribute.attname = 'thing_key'
+             AND key_attribute.attnum > 0
+             AND NOT key_attribute.attisdropped
+            LEFT JOIN pg_catalog.pg_collation key_collation
+              ON key_collation.oid = key_attribute.attcollation
+            WHERE table_namespace.nspname = COALESCE(CAST(? AS TEXT), current_schema())
+              AND table_class.relname = ?
+              AND table_class.relkind = 'r'
+            """;
+    static final String THING_KEY_COLLATION = "C";
     static final String EXACT_CASE_PROBE_SQL =
             "SELECT CAST(? AS VARCHAR(64)) = CAST(? AS VARCHAR(64))";
+    /** A list text column's collation name ({@code null} for none): schema, table, column. */
+    static final String LIST_COLUMN_COLLATION_SQL = """
+            SELECT text_collation.collname AS collation_name
+            FROM pg_catalog.pg_class table_class
+            JOIN pg_catalog.pg_namespace table_namespace
+              ON table_namespace.oid = table_class.relnamespace
+            JOIN pg_catalog.pg_attribute text_attribute
+              ON text_attribute.attrelid = table_class.oid
+             AND text_attribute.attnum > 0
+             AND NOT text_attribute.attisdropped
+            LEFT JOIN pg_catalog.pg_collation text_collation
+              ON text_collation.oid = text_attribute.attcollation
+            WHERE table_namespace.nspname = COALESCE(CAST(? AS TEXT), current_schema())
+              AND table_class.relname = ?
+              AND text_attribute.attname = ?
+              AND table_class.relkind = 'r'
+            """;
+    /** Every list text column's collation (DB size A, Owner 1:04 AM 12-03): code point order, byte-exact. */
+    static final String LIST_TEXT_COLLATION = THING_KEY_COLLATION;
+    /**
+     * DB size A: the log row's list ids. One player index serves both the UUID and the name lookups (a player's
+     * entries are found in the player list first).
+     */
     static final List<IndexSpec> REQUIRED_INDEXES = List.of(
-            indexSpec("idx_eventtrail_server_time", "server_id", "timestamp"),
-            indexSpec("idx_eventtrail_server_world_time", "server_id", "world", "timestamp"),
-            indexSpec("idx_eventtrail_server_pos", "server_id", "world", "pos_x", "pos_y", "pos_z"),
-            indexSpec("idx_eventtrail_server_player_uuid", "server_id", "player_uuid"),
-            indexSpec("idx_eventtrail_server_player_name_time", "server_id", "player_name", "timestamp"),
-            indexSpec("idx_eventtrail_server_action_time", "server_id", "action_type", "timestamp"));
+            indexSpec("idx_eventtrail_server_time", "server_ref", "timestamp"),
+            indexSpec("idx_eventtrail_server_world_time", "server_ref", "world_ref", "timestamp"),
+            indexSpec("idx_eventtrail_server_pos", "server_ref", "world_ref", "pos_x", "pos_y", "pos_z"),
+            indexSpec("idx_eventtrail_server_player_time", "server_ref", "player_ref", "timestamp"),
+            indexSpec("idx_eventtrail_server_action_time", "server_ref", "action_ref", "timestamp"));
     private final String host;
     private final int port;
     private final String database;
@@ -252,17 +293,117 @@ public final class PostgreSqlStorage extends AbstractJdbcStorage {
         return """
                 CREATE TABLE IF NOT EXISTS eventtrail_logs (
                     id BIGSERIAL PRIMARY KEY,
-                    server_id VARCHAR(64) NOT NULL,
+                    server_ref INTEGER NOT NULL,
                     timestamp BIGINT NOT NULL,
-                    action_type VARCHAR(64) NOT NULL,
-                    player_uuid VARCHAR(64) NOT NULL,
-                    player_name VARCHAR(255) NOT NULL,
-                    world VARCHAR(255) NOT NULL,
+                    action_ref SMALLINT NOT NULL,
+                    player_ref INTEGER NOT NULL,
+                    world_ref INTEGER NOT NULL,
                     pos_x INTEGER NOT NULL,
                     pos_y INTEGER NOT NULL,
                     pos_z INTEGER NOT NULL,
-                    block_state TEXT NULL,
+                    block_ref INTEGER NULL,
                     extra_data TEXT NULL
+                )
+                """;
+    }
+
+    /**
+     * DB size A: each list's exact form. Every text column is in the "C" collation ({@link #LIST_TEXT_COLLATION}:
+     * code point order, byte-exact), as long as {@link StoredListText}'s caps (Owner C4 B; a longer text is stored
+     * shortened and marked, never refused). A btree entry holds at most about 2704 bytes; the widest keys at 4 UTF-8
+     * bytes per character are players (4 + 64x4 + 512x4 + headers, about 2330 bytes) and worlds (4 + 512x4 +
+     * headers, about 2070 bytes). The block list is unique on the SHA-256 of its text, so block_state (TEXT, no
+     * length limit) is in no key and holds the 1 MiB cap, which is a backstop only: the 256 KiB single-entry limit at
+     * admission is reached first (own check M3).
+     */
+    @Override
+    protected String createListTableSql(LogList list) {
+        String text = " COLLATE \"" + LIST_TEXT_COLLATION + "\" NOT NULL";
+        String server = "server_ref INTEGER NOT NULL, ";
+        String body = switch (list) {
+            case SERVER -> "server_ref SERIAL PRIMARY KEY, server_id VARCHAR(" + StoredListText.SERVER_ID_CHARS
+                    + ")" + text + ", CONSTRAINT uq_eventtrail_servers UNIQUE (server_id)";
+            case ACTION -> "action_ref SMALLSERIAL PRIMARY KEY, action_type VARCHAR(" + StoredListText.ACTION_CHARS
+                    + ")" + text + ", CONSTRAINT uq_eventtrail_actions UNIQUE (action_type)";
+            case PLAYER -> "player_ref SERIAL PRIMARY KEY, " + server + "player_uuid VARCHAR("
+                    + StoredListText.PLAYER_UUID_CHARS + ")" + text
+                    + ", player_name VARCHAR(" + StoredListText.PLAYER_NAME_CHARS + ")" + text
+                    + ", CONSTRAINT uq_eventtrail_players UNIQUE (server_ref, player_uuid, player_name)";
+            case WORLD -> "world_ref SERIAL PRIMARY KEY, " + server + "world VARCHAR(" + StoredListText.WORLD_CHARS
+                    + ")" + text + ", CONSTRAINT uq_eventtrail_worlds UNIQUE (server_ref, world)";
+            case BLOCK -> "block_ref SERIAL PRIMARY KEY, " + server + "block_hash BYTEA NOT NULL, block_state TEXT"
+                    + text + ", CONSTRAINT uq_eventtrail_blocks UNIQUE (server_ref, block_hash)";
+        };
+        return "CREATE TABLE IF NOT EXISTS " + listTableName(list) + " (" + body + ")";
+    }
+
+    /** DB size A: a list text column must be in the "C" collation; anything else is refused, never changed. */
+    @Override
+    protected void validateListColumnCollation(Connection connection, String schema, String table, String column)
+            throws SQLException {
+        String collation;
+        try (PreparedStatement statement = connection.prepareStatement(LIST_COLUMN_COLLATION_SQL)) {
+            statement.setString(1, schema);
+            statement.setString(2, table);
+            statement.setString(3, column);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("EventTrail PostgreSQL name list column metadata is unavailable.");
+                }
+                collation = result.getString("COLLATION_NAME");
+                if (result.next()) {
+                    throw new SQLException("EventTrail PostgreSQL name list column metadata is ambiguous.");
+                }
+            }
+        }
+        if (!LIST_TEXT_COLLATION.equals(collation)) {
+            throw new SQLException(listCollationMessage(table, column, collation, LIST_TEXT_COLLATION));
+        }
+    }
+
+    /**
+     * Name-column design 3: the log rows go in as one batch; with the column name given, pgjdbc adds
+     * {@code RETURNING "id"} and getGeneratedKeys gives every new ID in row order.
+     */
+    @Override
+    protected boolean logIdsFromGeneratedKeys() {
+        return true;
+    }
+
+    @Override
+    protected PreparedStatement prepareLogInsert(Connection connection) throws SQLException {
+        return connection.prepareStatement(insertSql(), new String[]{"id"});
+    }
+
+    /**
+     * The names dictionary (schema version 2, ids addendum A): {@code thing_key} in the "C" collation, so equality
+     * and ranges go by code point; one ID per (server, key). Advisor condition C2: {@code server_id} is in "C" too,
+     * like the six list columns, whatever the database's default collation.
+     */
+    @Override
+    protected String createThingNameTableSql() {
+        return """
+                CREATE TABLE IF NOT EXISTS eventtrail_thing_names (
+                    name_id BIGSERIAL PRIMARY KEY,
+                    server_id VARCHAR(64) COLLATE "C" NOT NULL,
+                    thing_key VARCHAR(515) COLLATE "C" NOT NULL,
+                    CONSTRAINT uq_eventtrail_thing_names_server_key UNIQUE (server_id, thing_key)
+                )
+                """;
+    }
+
+    /**
+     * The per-row key table. The lookup index carries {@code log_id} as a plain last key column (an {@code INCLUDE
+     * (log_id)} cannot be written through the shared index check; the index is used the same way).
+     */
+    @Override
+    protected String createThingKeyTableSql() {
+        return """
+                CREATE TABLE IF NOT EXISTS eventtrail_thing_keys (
+                    log_id BIGINT NOT NULL,
+                    name_id BIGINT NOT NULL,
+                    timestamp BIGINT NOT NULL,
+                    PRIMARY KEY (log_id, name_id)
                 )
                 """;
     }
@@ -285,6 +426,60 @@ public final class PostgreSqlStorage extends AbstractJdbcStorage {
                             "EventTrail PostgreSQL schema requires exact-case server identity comparisons.");
                 }
             }
+        }
+    }
+
+    /** Own check MINOR-2: the dictionary's thing_key must be in the "C" collation (code point order). */
+    @Override
+    protected void validateThingKeyCollation(Connection connection, String schema, String table) throws SQLException {
+        String collation;
+        try (PreparedStatement statement = connection.prepareStatement(THING_KEY_COLLATION_SQL)) {
+            statement.setString(1, schema);
+            statement.setString(2, table);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("EventTrail PostgreSQL searchable-name column metadata is unavailable.");
+                }
+                collation = result.getString("COLLATION_NAME");
+                if (result.next()) {
+                    throw new SQLException("EventTrail PostgreSQL searchable-name column metadata is ambiguous.");
+                }
+            }
+        }
+        if (!isExactThingKeyCollation(collation)) {
+            throw new SQLException(thingKeyCollationMessage(table, collation, THING_KEY_COLLATION));
+        }
+    }
+
+    static boolean isExactThingKeyCollation(String collation) {
+        return THING_KEY_COLLATION.equals(collation);
+    }
+
+    /**
+     * Advisor condition C2: the dictionary's server_id must be in the "C" collation, like the six list columns;
+     * anything else (the database default of the builds before C2 included) is refused, never changed. Read-only.
+     */
+    @Override
+    protected void validateThingNameServerCollation(Connection connection, String schema, String table)
+            throws SQLException {
+        String collation;
+        try (PreparedStatement statement = connection.prepareStatement(LIST_COLUMN_COLLATION_SQL)) {
+            statement.setString(1, schema);
+            statement.setString(2, table);
+            statement.setString(3, "server_id");
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException(
+                            "EventTrail PostgreSQL searchable-name server column metadata is unavailable.");
+                }
+                collation = result.getString("COLLATION_NAME");
+                if (result.next()) {
+                    throw new SQLException("EventTrail PostgreSQL searchable-name server column metadata is ambiguous.");
+                }
+            }
+        }
+        if (!isExactThingKeyCollation(collation)) {
+            throw new SQLException(thingNameServerCollationMessage(table, collation, THING_KEY_COLLATION));
         }
     }
 
@@ -338,7 +533,8 @@ public final class PostgreSqlStorage extends AbstractJdbcStorage {
 
     private static void validateServerIdDefinition(Connection connection) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(SERVER_ID_METADATA_SQL)) {
-            statement.setString(1, "eventtrail_logs");
+            // DB size A: the server id is kept once, in the server list.
+            statement.setString(1, "eventtrail_servers");
             statement.setString(2, "server_id");
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next() || !isExactServerIdColumn(

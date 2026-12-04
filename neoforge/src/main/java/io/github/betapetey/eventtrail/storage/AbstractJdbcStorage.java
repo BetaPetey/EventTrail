@@ -9,6 +9,7 @@ import io.github.betapetey.eventtrail.audit.AuditPayloadCodec;
 import io.github.betapetey.eventtrail.audit.AuditRecord;
 import io.github.betapetey.eventtrail.audit.SchemaV1Row;
 import io.github.betapetey.eventtrail.audit.SchemaV1RowCodec;
+import io.github.betapetey.eventtrail.audit.StoredListText;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessPayloadCodec;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessPhase;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
@@ -31,18 +32,26 @@ import java.sql.SQLTransientException;
 import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Types;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -71,9 +80,33 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
-    static final int CURRENT_SCHEMA_VERSION = 1;
+    /**
+     * Schema version 2: the searchable-name key table (name-column design, Owner 9:47 PM 12-02 Q2 A) and, in the same
+     * format change, the compact lists (DB size A, Owner 1:04 AM 12-03).
+     */
+    static final int CURRENT_SCHEMA_VERSION = 2;
     static final String SCHEMA_VERSION_TABLE = "eventtrail_schema_version";
     static final String SCHEMA_COMPONENT = "logs";
+    /** The version table's row for the rules {@link ThingKeys} writes keys by; frozen with the format. */
+    static final String THING_KEYS_COMPONENT = "thing_keys";
+    static final int THING_KEY_RULES_VERSION = 1;
+    /** Owner 10:02 PM 12-02: a version 1 database is refused, never converted. */
+    static final String OLD_FORMAT_MESSAGE = "EventTrail database is in the old format (schema version 1, made before"
+            + " searchable names were added) and must be recreated. This build uses schema version 2 and does not"
+            + " convert old databases. EventTrail storage stays off: keep a copy of the old database if you need its"
+            + " rows, then start EventTrail with a new, empty database.";
+    /**
+     * DB size A: a schema version 2 database made by a build before the compact lists (every text still in the log
+     * row) is refused like a version 1 database, never converted.
+     */
+    static final String EARLIER_LAYOUT_MESSAGE = "EventTrail database is in an earlier format (schema version 2, made"
+            + " before the compact name lists were added) and must be recreated. This build does not convert old"
+            + " databases. EventTrail storage stays off: keep a copy of the old database if you need its rows, then"
+            + " start EventTrail with a new, empty database.";
+    static final String MISSING_KEY_TABLE_MESSAGE =
+            "EventTrail database is missing its searchable-name table; it is incomplete and must be recreated.";
+    static final String MISSING_LIST_TABLE_MESSAGE =
+            "EventTrail database is missing one of its name lists; it is incomplete and must be recreated.";
     private static final AtomicInteger THREAD_ID = new AtomicInteger();
     private static final long DATABASE_OUTAGE_LOG_INTERVAL_MS = 60_000L;
     static final int WRITE_BUFFER_CAPACITY = 4096;
@@ -365,6 +398,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     private void initScoped() throws Exception {
         // Resolve the virtual backend label before writer/cancellation ownership.
         failureBackend = EventTrailFailure.Backend.fromLabel(getBackendName());
+        // Advisor condition C3: every (re)initialization starts with no remembered list, server or name id.
+        forgetCachedIds();
         synchronized (writeLifecycleLock) {
             if (initializationStarted || closeStarted) {
                 throw new IllegalStateException("EventTrail storage cannot be initialized twice or after close");
@@ -532,6 +567,775 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     protected abstract String tableName();
 
     protected abstract boolean usesServerIdColumn();
+
+    // ------------------------------------------------------------------ searchable-name keys (schema version 2)
+
+    /*
+     * Name-column design, ids addendum (Owner 11:39 PM 12-02): each key text ({@link ThingKeys}) is stored once per
+     * server in the names dictionary; the per-row key table holds (log_id, name_id, timestamp). Dictionary rows are
+     * never deleted or changed, so a name ID, once read, stays valid for the life of the database.
+     */
+
+    /** The names dictionary: one row per distinct key text of this server. */
+    protected String thingNameTableName() {
+        return "eventtrail_thing_names";
+    }
+
+    /** The per-row key table: one row per key of a log row, by the key's name ID. */
+    protected String thingKeyTableName() {
+        return "eventtrail_thing_keys";
+    }
+
+    /**
+     * The dictionary's DDL. This portable form (SQLite syntax: {@code INTEGER PRIMARY KEY} hands out the IDs) is for
+     * test backends; each production backend gives its exact form (a binary collation on {@code thing_key}, so
+     * equality and order go by code point).
+     */
+    protected String createThingNameTableSql() {
+        String server = usesServerIdColumn() ? "server_id VARCHAR(64) NOT NULL, " : "";
+        return "CREATE TABLE IF NOT EXISTS " + thingNameTableName() + " (name_id INTEGER NOT NULL PRIMARY KEY, " + server
+                + "thing_key VARCHAR(515) NOT NULL, UNIQUE (" + String.join(", ", thingNameUniqueKey()) + "))";
+    }
+
+    /** The per-row key table's DDL (portable form; production backends give their own). */
+    protected String createThingKeyTableSql() {
+        return "CREATE TABLE IF NOT EXISTS " + thingKeyTableName() + " (log_id BIGINT NOT NULL, name_id BIGINT NOT NULL,"
+                + " timestamp BIGINT NOT NULL, PRIMARY KEY (log_id, name_id))";
+    }
+
+    /** The per-row key table's lookup index: by name ID, then time (carrying the log ID). */
+    protected List<IndexSpec> thingKeyIndexes() {
+        return usesServerIdColumn()
+                ? List.of(indexSpec("idx_eventtrail_thing_keys_name_time", "name_id", "timestamp", "log_id"))
+                : List.of(indexSpec("idx_thing_keys_name_time", "name_id", "timestamp"));
+    }
+
+    /** The per-row key table's primary key columns, in order. */
+    final List<String> thingKeyPrimaryKey() {
+        return List.of("log_id", "name_id");
+    }
+
+    /** The dictionary's unique key columns, in order. */
+    final List<String> thingNameUniqueKey() {
+        return usesServerIdColumn() ? List.of("server_id", "thing_key") : List.of("thing_key");
+    }
+
+    /**
+     * Inserts {@code count} new names ({@code [server_id, ]thing_key} each) unless already present; never fails on
+     * a name another writer added first. This default ({@code ON CONFLICT DO NOTHING}) serves SQLite and PostgreSQL;
+     * MySQL overrides it.
+     */
+    protected String insertThingNamesSql(int count) {
+        String row = usesServerIdColumn() ? "(?, ?)" : "(?)";
+        return "INSERT INTO " + thingNameTableName() + " (" + (usesServerIdColumn() ? "server_id, " : "")
+                + "thing_key) VALUES " + String.join(", ", Collections.nCopies(count, row)) + " ON CONFLICT DO NOTHING";
+    }
+
+    // ------------------------------------------------------------------ compact lists (schema version 2, DB size A)
+
+    /*
+     * DB size A (Owner 1:04 AM 12-03): a log row holds small number ids for its server, its action, its player with the
+     * name they had at the time, its world and its block state; each text is kept once, in its list. List rows are
+     * never deleted or changed (their cleanup comes after alpha), so an id, once read, stays valid for the life of the
+     * database; and no backend ever hands out an id again once its entry is removed (MySQL AUTO_INCREMENT, PostgreSQL
+     * sequences, SQLite AUTOINCREMENT, checked at start), so that cleanup can never make an old row name a new entry.
+     * Every list text column compares byte for byte (MySQL utf8mb4_0900_bin, PostgreSQL "C", SQLite BINARY, checked at
+     * start), so "Steve", "steve" and "Steve " are three entries, each kept exactly. Rows are read through LEFT JOINs
+     * that give the list texts their old column names, so every lookup filter, the Java checks and the row mapping read
+     * the same texts as before: a world and a player's UUID match exactly, while the player: name filter and the
+     * block:/item: text searches still ignore letter case, by design (T31-R4), as before; the player: filter still
+     * tells accents and a trailing space apart.
+     */
+
+    /** One list: its table (after the backend's prefix), its id column, its text columns and its alias in row reads. */
+    enum LogList {
+        SERVER("servers", "server_ref", false, List.of("server_id"), "s"),
+        ACTION("actions", "action_ref", false, List.of("action_type"), "a"),
+        PLAYER("players", "player_ref", true, List.of("player_uuid", "player_name"), "p"),
+        WORLD("worlds", "world_ref", true, List.of("world"), "w"),
+        BLOCK("blocks", "block_ref", true, List.of("block_state"), "b");
+
+        final String baseName;
+        final String idColumn;
+        /** True when each server has its own entries (a server column on MySQL and PostgreSQL). */
+        final boolean perServer;
+        final List<String> textColumns;
+        final String alias;
+        private final java.util.regex.Pattern named;
+
+        LogList(String baseName, String idColumn, boolean perServer, List<String> textColumns, String alias) {
+            this.baseName = baseName;
+            this.idColumn = idColumn;
+            this.perServer = perServer;
+            this.textColumns = textColumns;
+            this.alias = alias;
+            this.named = java.util.regex.Pattern.compile("\\b(" + String.join("|", textColumns) + ")\\b");
+        }
+
+        /** The block list is keyed by the SHA-256 of its text: a block state may be longer than any unique key. */
+        boolean hashed() {
+            return this == BLOCK;
+        }
+
+        /** True when {@code sql} names one of this list's text columns. */
+        boolean namedIn(String sql) {
+            return named.matcher(sql).find();
+        }
+    }
+
+    /** The lists a row refers to, in the order the write step resolves them (after the server). */
+    private static final List<LogList> ROW_LISTS = List.of(LogList.ACTION, LogList.PLAYER, LogList.WORLD,
+            LogList.BLOCK);
+
+    /** The list tables' name prefix: {@code eventtrail_} on MySQL and PostgreSQL; SQLite overrides it. */
+    protected String listTablePrefix() {
+        return "eventtrail_";
+    }
+
+    final String listTableName(LogList list) {
+        return listTablePrefix() + list.baseName;
+    }
+
+    /** The lists this backend has: SQLite holds one server's rows and has no server list. */
+    final List<LogList> activeLists() {
+        return usesServerIdColumn() ? List.of(LogList.values()) : ROW_LISTS;
+    }
+
+    /** True when the list has a server column on this backend. */
+    final boolean listHasServer(LogList list) {
+        return list.perServer && usesServerIdColumn();
+    }
+
+    /** The list's unique key columns, in order: [server_ref,] then its texts (the block list: the text's hash). */
+    final List<String> listUniqueKey(LogList list) {
+        List<String> key = new ArrayList<>(3);
+        if (listHasServer(list)) key.add("server_ref");
+        if (list.hashed()) key.add("block_hash");
+        else key.addAll(list.textColumns);
+        return List.copyOf(key);
+    }
+
+    /**
+     * The list's DDL. This form is SQLite's: {@code INTEGER PRIMARY KEY AUTOINCREMENT} hands out the ids and never
+     * hands out a removed entry's id again (a plain {@code INTEGER PRIMARY KEY} may reuse the largest one), and TEXT
+     * compares BINARY. MySQL and PostgreSQL give their own forms.
+     */
+    protected String createListTableSql(LogList list) {
+        StringBuilder sql = new StringBuilder("CREATE TABLE IF NOT EXISTS ").append(listTableName(list)).append(" (")
+                .append(list.idColumn).append(" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT");
+        if (listHasServer(list)) sql.append(", server_ref INTEGER NOT NULL");
+        if (list.hashed()) sql.append(", block_hash BLOB NOT NULL");
+        for (String column : list.textColumns) sql.append(", ").append(column).append(" TEXT NOT NULL");
+        return sql.append(", UNIQUE (").append(String.join(", ", listUniqueKey(list))).append("))").toString();
+    }
+
+    /** How a list text is bound in SQL (MySQL converts it to the list column's character set and collation). */
+    protected String listTextParameterSql() {
+        return "?";
+    }
+
+    /** The insert-if-absent clause: {@code ON CONFLICT DO NOTHING} (SQLite, PostgreSQL); MySQL overrides it. */
+    protected String listInsertConflictSql(LogList list) {
+        return " ON CONFLICT DO NOTHING";
+    }
+
+    /** Inserts {@code count} new entries ({@code [server_ref, ][block_hash, ]texts} each) unless already present. */
+    final String insertListEntriesSql(LogList list, int count) {
+        List<String> columns = new ArrayList<>();
+        List<String> values = new ArrayList<>();
+        if (listHasServer(list)) {
+            columns.add("server_ref");
+            values.add("?");
+        }
+        if (list.hashed()) {
+            columns.add("block_hash");
+            values.add("?");
+        }
+        for (String column : list.textColumns) {
+            columns.add(column);
+            values.add(listTextParameterSql());
+        }
+        String row = "(" + String.join(", ", values) + ")";
+        return "INSERT INTO " + listTableName(list) + " (" + String.join(", ", columns) + ") VALUES "
+                + String.join(", ", Collections.nCopies(count, row)) + listInsertConflictSql(list);
+    }
+
+    /**
+     * A list text column's collation, checked at start like {@link #validateThingKeyCollation}: only the byte-exact
+     * collation EventTrail creates is accepted (MySQL utf8mb4_0900_bin, PostgreSQL "C"; SQLite overrides this to
+     * refuse any COLLATE clause), anything else is refused with {@link #listCollationMessage}, never changed. This
+     * default (test backends) checks nothing.
+     */
+    protected void validateListColumnCollation(Connection connection, String schema, String table, String column)
+            throws SQLException {
+    }
+
+    /** The plain refusal of a list text column whose collation is not {@code required}. */
+    static String listCollationMessage(String table, String column, String found, String required) {
+        return "EventTrail cannot use this database: its name list '" + table + "' compares " + column + " with the"
+                + " collation " + (found == null ? "(none)" : "'" + found + "'") + ", but EventTrail needs '" + required
+                + "' there, so that every name is kept exactly, letter for letter (\"Steve\", \"steve\" and"
+                + " \"Steve \" are three different names). The list was changed outside EventTrail. EventTrail storage"
+                + " stays off: set that column back to '" + required + "', or start EventTrail with a new, empty"
+                + " database.";
+    }
+
+    /**
+     * A list's ids must never be handed out again once an entry is removed (the list cleanup after alpha), or an old
+     * row would name the new entry. MySQL (AUTO_INCREMENT; its counter is kept across restarts since 8.0) and
+     * PostgreSQL (SERIAL sequences) never reuse one, so this default checks nothing; SQLite overrides it to refuse a
+     * list made without AUTOINCREMENT, never changing it.
+     */
+    protected void validateListIdsNeverReused(Connection connection, String table, LogList list)
+            throws SQLException {
+    }
+
+    /**
+     * Every list (DB size A): present, with its columns, primary key, unique key, byte-exact text collation and ids
+     * that are never reused.
+     */
+    private void validateListTables(Connection connection) throws SQLException {
+        for (LogList list : activeLists()) {
+            TableIdentity table = findTable(connection, listTableName(list));
+            if (table == null) throw new SQLException(MISSING_LIST_TABLE_MESSAGE);
+            Map<String, SchemaColumn> columns = readSchemaColumns(connection, table);
+            requireListColumn(columns, list, list.idColumn, ColumnFamily.NUMERIC);
+            if (listHasServer(list)) requireListColumn(columns, list, "server_ref", ColumnFamily.NUMERIC);
+            if (list.hashed()) requireListColumn(columns, list, "block_hash", ColumnFamily.BINARY);
+            for (String column : list.textColumns) requireListColumn(columns, list, column, ColumnFamily.TEXT);
+            if (!readPrimaryKey(connection, table).equals(List.of(list.idColumn))) {
+                throw new SQLException("EventTrail database name list '" + listTableName(list) + "' has the wrong"
+                        + " primary key; it is incomplete and must be recreated.");
+            }
+            if (!hasOrderedUniqueKey(connection, table, listUniqueKey(list))) {
+                throw new SQLException("EventTrail database name list '" + listTableName(list) + "' is missing its"
+                        + " unique key; it is incomplete and must be recreated.");
+            }
+            for (String column : list.textColumns) {
+                validateListColumnCollation(connection, table.schema(), table.name(), column);
+            }
+            if (usesServerIdColumn()) {
+                // Owner C4 B: each text column holds this build's cap (SQLite TEXT has no limit).
+                for (String column : list.textColumns) {
+                    long size = columns.get(column).columnSize();
+                    if (size > 0 && size < listColumnCap(column)) {
+                        throw new SQLException(listColumnSizeMessage(listTableName(list), column, size,
+                                listColumnCap(column)));
+                    }
+                }
+            }
+            validateListIdsNeverReused(connection, table.name(), list);
+        }
+    }
+
+    /** The plain refusal of a list text column narrower than this build's cap (a database from an earlier build). */
+    static String listColumnSizeMessage(String table, String column, long found, long required) {
+        String unit = "block_state".equals(column) ? " bytes" : " characters";
+        return "EventTrail cannot use this database: its name list '" + table + "' column '" + column + "' holds at"
+                + " most " + found + unit + ", but this build stores up to " + required + unit + " there. The database"
+                + " was made by an earlier build. EventTrail storage stays off: start EventTrail with a new, empty"
+                + " database.";
+    }
+
+    private void requireListColumn(Map<String, SchemaColumn> columns, LogList list, String name,
+                                   ColumnFamily family) throws SQLException {
+        SchemaColumn column = columns.get(name);
+        // The SQLite driver does not report a BLOB column as a binary JDBC type; its declared type names it exactly.
+        boolean sqliteBlob = family == ColumnFamily.BINARY && column != null
+                && "BLOB".equalsIgnoreCase(column.typeName());
+        if (column == null || !(family.accepts(column.jdbcType()) || sqliteBlob)
+                || column.nullability() != DatabaseMetaData.columnNoNulls) {
+            throw new SQLException("EventTrail database name list '" + listTableName(list) + "' column '" + name
+                    + "' is missing or has the wrong type; the database is incomplete and must be recreated.");
+        }
+    }
+
+    /**
+     * One list entry: its text (a player's UUID) and, for a player, the name they had. Texts are kept as the database
+     * stores them: a lone UTF-16 surrogate, which UTF-8 cannot hold, becomes '?' as the JDBC drivers send it, so the
+     * exact-text check after a read compares like with like. A text over its column's cap is kept as the column
+     * stores it: shortened and marked ({@link StoredListText}, Owner C4 B), so a write, a cached id and a lookup all
+     * name the same entry.
+     */
+    record ListKey(LogList list, String text, String name) {
+        ListKey {
+            text = fitListText(list, storedText(text));
+            name = name == null ? null
+                    : StoredListText.fitCharacters(storedText(name), StoredListText.PLAYER_NAME_CHARS);
+        }
+    }
+
+    /**
+     * A list text as its column stores it (Owner C4 B): kept exactly at or under the column's cap, otherwise shortened
+     * and marked by {@link StoredListText}; never refused. The server id is checked at config load and is also the
+     * names dictionary's server id, so it is never shortened here.
+     */
+    static String fitListText(LogList list, String text) {
+        if (text == null) return null;
+        return switch (list) {
+            case SERVER -> text;
+            case ACTION -> StoredListText.fitCharacters(text, StoredListText.ACTION_CHARS);
+            case PLAYER -> StoredListText.fitCharacters(text, StoredListText.PLAYER_UUID_CHARS);
+            case WORLD -> StoredListText.fitCharacters(text, StoredListText.WORLD_CHARS);
+            case BLOCK -> StoredListText.fitUtf8Bytes(text, StoredListText.BLOCK_STATE_UTF8_BYTES);
+        };
+    }
+
+    /** The cap of a list text column: characters, or (block_state) UTF-8 bytes; MySQL and PostgreSQL check it. */
+    static long listColumnCap(String column) {
+        return switch (column) {
+            case "server_id" -> StoredListText.SERVER_ID_CHARS;
+            case "action_type" -> StoredListText.ACTION_CHARS;
+            case "player_uuid" -> StoredListText.PLAYER_UUID_CHARS;
+            case "player_name" -> StoredListText.PLAYER_NAME_CHARS;
+            case "world" -> StoredListText.WORLD_CHARS;
+            case "block_state" -> StoredListText.BLOCK_STATE_UTF8_BYTES;
+            default -> throw new IllegalArgumentException("not a list text column: " + column);
+        };
+    }
+
+    /**
+     * Tests only (own check M4): a lower block_state cap in UTF-8 bytes, so a storage test reaches the shortening path
+     * with an entry under the 256 KiB single-entry limit; 0, as always outside tests, keeps the column's own cap.
+     */
+    volatile int blockStateCapForTest;
+
+    /** A row's block state, shortened to the tests' lower cap when one is set ({@link ListKey} applies the column's). */
+    private String blockStateText(String subjectIdentity) {
+        int cap = blockStateCapForTest;
+        return cap > 0 ? StoredListText.fitUtf8Bytes(storedText(subjectIdentity), cap) : subjectIdentity;
+    }
+
+    /** The cap a shortening warning names: the column's own, or the tests' lower block_state cap. */
+    private long warnedCap(String column) {
+        int cap = blockStateCapForTest;
+        return "block_state".equals(column) && cap > 0 ? cap : listColumnCap(column);
+    }
+
+    /** The shortened texts already warned about (column + stored text), so each is warned about once, not per row. */
+    private final Map<String, Boolean> shortenedTextsWarned = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+            return size() > 256;
+        }
+    };
+
+    /**
+     * Owner C4 B: a text over its column's cap is logged anyway, shortened and marked; one warning names the column
+     * and the full length (once per text while it stays among the last 256 warned).
+     */
+    private void warnIfShortened(String column, String original, String stored) {
+        if (original == null || stored == null || stored.equals(storedText(original))) return;
+        synchronized (shortenedTextsWarned) {
+            if (shortenedTextsWarned.put(column + '\u0000' + stored, Boolean.TRUE) != null) return;
+        }
+        String clean = storedText(original);
+        // The stored text's beginning (made safe for the log) and its whole mark, which is plain ASCII.
+        String beginning = stored.substring(0, stored.offsetByCodePoints(0,
+                Math.min(stored.codePointCount(0, stored.length() - StoredListText.MARK_LENGTH), 100)));
+        String preview = EventTrailDiagnostics.sanitizeLogValue(beginning, 120) + "..."
+                + stored.substring(stored.length() - StoredListText.MARK_LENGTH);
+        LOGGER.warn("EventTrail logged an entry whose {} is longer than the database column allows ({} characters,"
+                        + " {} UTF-8 bytes; the limit is {} {}). The entry is kept, with the {} shortened to fit and"
+                        + " marked: it ends in \"{}\" and a short hash of the whole text, so it stays apart from"
+                        + " every other text. Stored as: {}",
+                column, clean.codePointCount(0, clean.length()), StoredListText.utf8Length(clean),
+                warnedCap(column), "block_state".equals(column) ? "UTF-8 bytes" : "characters", column,
+                StoredListText.MARK, preview);
+    }
+
+    static String storedText(String text) {
+        if (text == null) return null;
+        for (int index = 0; index < text.length(); index++) {
+            if (Character.isSurrogate(text.charAt(index))) {
+                return new String(text.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+            }
+        }
+        return text;
+    }
+
+    /** SHA-256 of a block state's UTF-8 bytes: the block list's unique key. */
+    static byte[] blockHash(String text) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException missing) {
+            throw new IllegalStateException("SHA-256 is unavailable", missing);
+        }
+    }
+
+    /** The insert order of new entries: the same for every writer, so they take the unique-key locks in one order. */
+    private static final Comparator<ListKey> LIST_KEY_ORDER = Comparator
+            .comparing(ListKey::text, Comparator.nullsFirst(Comparator.<String>naturalOrder()))
+            .thenComparing(ListKey::name, Comparator.nullsFirst(Comparator.<String>naturalOrder()));
+
+    /** List ids kept in memory: read from committed list rows only, which are never deleted or changed. */
+    private static final int LIST_ID_CACHE_SIZE = 100_000;
+
+    private final Map<ListKey, Long> listIdCache = new LinkedHashMap<>(1_024, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<ListKey, Long> eldest) {
+            return size() > LIST_ID_CACHE_SIZE;
+        }
+    };
+
+    /** This server's id in the server list, once read (MySQL and PostgreSQL). */
+    private volatile Long cachedServerRef;
+
+    /**
+     * Advisor condition C3: raised (first) by every {@link #forgetCachedIds}. An id read under an older value is
+     * never put in a cache, so a read that raced a forget cannot bring back an id of the database before it.
+     */
+    private final java.util.concurrent.atomic.AtomicLong cachedIdsEpoch = new java.util.concurrent.atomic.AtomicLong();
+
+    /** The physical connections already seen by {@link #connection} (identity of the pool's delegate; weak). */
+    private final Set<Connection> seenPhysicalConnections =
+            Collections.synchronizedSet(Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+
+    /**
+     * Advisor condition C3: forgets every remembered list id, this server's server-list id and every name id. Called
+     * on every storage (re)initialization, on a lost connection (outage) and on the first use of a new physical
+     * connection (the pool replaces a dead one silently, so a database restored or replaced under a running storage
+     * is seen there first): ids are read again from the database as it is now, so a row is never credited to an id
+     * that names another player, world, block, name or server in it.
+     */
+    final void forgetCachedIds() {
+        cachedIdsEpoch.incrementAndGet();
+        synchronized (listIdCache) {
+            cachedServerRef = null;
+            listIdCache.clear();
+        }
+        synchronized (nameIdCache) {
+            nameIdCache.clear();
+        }
+    }
+
+    /** The first time a physical connection is lent, every remembered id is forgotten (see {@link #forgetCachedIds}). */
+    private void forgetCachedIdsOnNewPhysicalConnection(Connection connection) {
+        Connection physical;
+        try {
+            physical = connection.unwrap(Connection.class);
+        } catch (SQLException | RuntimeException unavailable) {
+            // No delegate to tell apart: the outage paths still forget.
+            return;
+        }
+        if (physical != null && seenPhysicalConnections.add(physical)) forgetCachedIds();
+    }
+
+    /** Test seam (own check M5): how many times every remembered id was forgotten since this storage was made. */
+    final long cachedIdsForgottenForTest() {
+        return cachedIdsEpoch.get();
+    }
+
+    /** Test seam: forgets every cached list id (a test that rebuilds the lists under a running storage). */
+    final void clearListIdCacheForTest() {
+        cachedServerRef = null;
+        synchronized (listIdCache) {
+            listIdCache.clear();
+        }
+    }
+
+    private Long cachedListId(ListKey key) {
+        if (key.text() == null) return null;
+        synchronized (listIdCache) {
+            return listIdCache.get(key);
+        }
+    }
+
+    /** A batch's list ids in row order; {@code server} is 0 on SQLite, a block id is -1 for a row without one. */
+    record RowRefs(long server, long[] action, long[] player, long[] world, long[] block) {
+        RowRefs slice(int from, int to) {
+            return new RowRefs(server, java.util.Arrays.copyOfRange(action, from, to),
+                    java.util.Arrays.copyOfRange(player, from, to), java.util.Arrays.copyOfRange(world, from, to),
+                    java.util.Arrays.copyOfRange(block, from, to));
+        }
+    }
+
+    /**
+     * The list step of a write (DB size A), like the names step and right after it: on {@code connection} in
+     * auto-commit mode BEFORE the row transaction, every server, action, player (with name), world and block state of
+     * {@code rows} gets its list id. Entries not cached are read; those still missing are inserted if absent (sorted,
+     * so concurrent writers take the unique-key locks in one order), committed by auto-commit, and read again by a new
+     * statement, which sees an entry another writer committed in the meantime. An entry without exactly one id after
+     * that fails the write before any row is written; a lock wait or deadlock here is retried like any write. A text
+     * over its column's cap is never refused: it is stored shortened and marked, with one warning (Owner C4 B). Any
+     * other database refusal of an entry fails the write as the log INSERT did before.
+     */
+    final RowRefs resolveRowRefs(Connection connection, List<SchemaV1Row> rows, NameStatements seam,
+                                 int timeoutSeconds) throws SQLException {
+        long server = usesServerIdColumn() ? resolveServerRef(connection, seam, timeoutSeconds) : 0L;
+        Map<LogList, Set<ListKey>> wanted = new EnumMap<>(LogList.class);
+        for (SchemaV1Row row : rows) {
+            ListKey action = new ListKey(LogList.ACTION, row.actionCode(), null);
+            ListKey player = new ListKey(LogList.PLAYER, row.indexedUuid(), row.indexedName());
+            ListKey world = new ListKey(LogList.WORLD, row.dimensionId(), null);
+            // Owner C4 B: a text over its cap is stored shortened and marked, never refused; one warning says so.
+            warnIfShortened("action_type", row.actionCode(), action.text());
+            warnIfShortened("player_uuid", row.indexedUuid(), player.text());
+            warnIfShortened("player_name", row.indexedName(), player.name());
+            warnIfShortened("world", row.dimensionId(), world.text());
+            wanted.computeIfAbsent(LogList.ACTION, ignored -> new HashSet<>()).add(action);
+            wanted.computeIfAbsent(LogList.PLAYER, ignored -> new HashSet<>()).add(player);
+            wanted.computeIfAbsent(LogList.WORLD, ignored -> new HashSet<>()).add(world);
+            if (row.subjectIdentity() != null) {
+                ListKey block = new ListKey(LogList.BLOCK, blockStateText(row.subjectIdentity()), null);
+                warnIfShortened("block_state", row.subjectIdentity(), block.text());
+                wanted.computeIfAbsent(LogList.BLOCK, ignored -> new HashSet<>()).add(block);
+            }
+        }
+        Map<ListKey, Long> ids = new HashMap<>();
+        for (LogList list : ROW_LISTS) {
+            Set<ListKey> keys = wanted.get(list);
+            if (keys != null) ids.putAll(resolveListIds(connection, list, server, keys, seam, timeoutSeconds));
+        }
+        int count = rows.size();
+        long[] action = new long[count];
+        long[] player = new long[count];
+        long[] world = new long[count];
+        long[] block = new long[count];
+        for (int index = 0; index < count; index++) {
+            SchemaV1Row row = rows.get(index);
+            action[index] = requireListId(ids, new ListKey(LogList.ACTION, row.actionCode(), null));
+            player[index] = requireListId(ids, new ListKey(LogList.PLAYER, row.indexedUuid(), row.indexedName()));
+            world[index] = requireListId(ids, new ListKey(LogList.WORLD, row.dimensionId(), null));
+            block[index] = row.subjectIdentity() == null ? -1L
+                    : requireListId(ids, new ListKey(LogList.BLOCK, blockStateText(row.subjectIdentity()), null));
+        }
+        return new RowRefs(server, action, player, world, block);
+    }
+
+    private static long requireListId(Map<ListKey, Long> ids, ListKey key) throws SQLException {
+        Long id = ids.get(key);
+        if (id == null) throw new SQLException("EventTrail write is missing a name list id");
+        return id;
+    }
+
+    private long resolveServerRef(Connection connection, NameStatements seam, int timeoutSeconds)
+            throws SQLException {
+        Long cached = cachedServerRef;
+        if (cached != null) return cached;
+        long epoch = cachedIdsEpoch.get();
+        ListKey key = new ListKey(LogList.SERVER, serverId, null);
+        long id = requireListId(resolveListIds(connection, LogList.SERVER, 0L, Set.of(key), seam, timeoutSeconds),
+                key);
+        synchronized (listIdCache) {
+            // C3: kept only when no forget came in between.
+            if (cachedIdsEpoch.get() == epoch) cachedServerRef = id;
+        }
+        return id;
+    }
+
+    /** One list's ids of {@code keys} (see {@link #resolveRowRefs}); {@code server} scopes a per-server list. */
+    final Map<ListKey, Long> resolveListIds(Connection connection, LogList list, long server, Collection<ListKey> keys,
+                                            NameStatements seam, int timeoutSeconds) throws SQLException {
+        Map<ListKey, Long> ids = new HashMap<>();
+        List<ListKey> missing = new ArrayList<>();
+        long epoch = cachedIdsEpoch.get();
+        synchronized (listIdCache) {
+            for (ListKey key : keys) {
+                Long cached = list == LogList.SERVER || key.text() == null ? null : listIdCache.get(key);
+                if (cached != null) ids.put(key, cached);
+                else missing.add(key);
+            }
+        }
+        if (missing.isEmpty()) return ids;
+        if (!connection.getAutoCommit()) {
+            throw new SQLException("EventTrail list step needs an auto-commit connection");
+        }
+        missing.sort(LIST_KEY_ORDER);
+        readListIds(connection, list, server, missing, ids, seam, timeoutSeconds);
+        List<ListKey> absent = new ArrayList<>();
+        for (ListKey key : missing) {
+            if (!ids.containsKey(key)) absent.add(key);
+        }
+        if (!absent.isEmpty()) {
+            for (int from = 0; from < absent.size(); from += NAME_STATEMENT_KEYS) {
+                List<ListKey> part = absent.subList(from, Math.min(absent.size(), from + NAME_STATEMENT_KEYS));
+                PreparedStatement insert = connection.prepareStatement(insertListEntriesSql(list, part.size()));
+                try (insert) {
+                    seam.register(insert);
+                    insert.setQueryTimeout(timeoutSeconds);
+                    int i = 1;
+                    for (ListKey key : part) {
+                        if (listHasServer(list)) insert.setLong(i++, server);
+                        if (list.hashed()) insert.setBytes(i++, key.text() == null ? null : blockHash(key.text()));
+                        insert.setString(i++, key.text());
+                        if (list == LogList.PLAYER) insert.setString(i++, key.name());
+                    }
+                    insert.executeUpdate();
+                } finally {
+                    seam.clear(insert);
+                }
+            }
+            readListIds(connection, list, server, absent, ids, seam, timeoutSeconds);
+        }
+        for (ListKey key : missing) {
+            if (!ids.containsKey(key)) {
+                throw new SQLException("EventTrail could not read the " + list.baseName + " list id of a write, so"
+                        + " the write was not made");
+            }
+        }
+        if (list != LogList.SERVER) {
+            synchronized (listIdCache) {
+                // C3: kept only when no forget came in between.
+                if (cachedIdsEpoch.get() == epoch) {
+                    for (ListKey key : missing) listIdCache.put(key, ids.get(key));
+                }
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * Reads the list ids of {@code keys} (those present) into {@code ids}, by the list's first text column (a player:
+     * the UUID, then the name is checked here; a block: the text's hash). Exact text only; an entry read twice fails.
+     */
+    private void readListIds(Connection connection, LogList list, long server, List<ListKey> keys,
+                             Map<ListKey, Long> ids, NameStatements seam, int timeoutSeconds) throws SQLException {
+        Set<ListKey> wanted = new HashSet<>(keys);
+        List<String> lookups = new ArrayList<>(new LinkedHashSet<>(keys.stream()
+                .map(ListKey::text).filter(java.util.Objects::nonNull).toList()));
+        String lookupColumn = list.hashed() ? "block_hash" : list.textColumns.getFirst();
+        String parameter = list.hashed() ? "?" : listTextParameterSql();
+        for (int from = 0; from < lookups.size(); from += NAME_STATEMENT_KEYS) {
+            List<String> part = lookups.subList(from, Math.min(lookups.size(), from + NAME_STATEMENT_KEYS));
+            StringBuilder sql = new StringBuilder("SELECT ").append(list.idColumn);
+            for (String column : list.textColumns) sql.append(", ").append(column);
+            sql.append(" FROM ").append(listTableName(list)).append(" WHERE ");
+            if (listHasServer(list)) sql.append("server_ref = ? AND ");
+            sql.append(lookupColumn).append(" IN (");
+            for (int index = 0; index < part.size(); index++) sql.append(index == 0 ? "" : ", ").append(parameter);
+            sql.append(')');
+            PreparedStatement select = connection.prepareStatement(sql.toString());
+            try (select) {
+                seam.register(select);
+                select.setQueryTimeout(timeoutSeconds);
+                int i = 1;
+                if (listHasServer(list)) select.setLong(i++, server);
+                for (String text : part) {
+                    if (list.hashed()) select.setBytes(i++, blockHash(text));
+                    else select.setString(i++, text);
+                }
+                try (ResultSet result = select.executeQuery()) {
+                    while (result.next()) {
+                        long id = result.getLong(1);
+                        ListKey found = new ListKey(list, result.getString(2),
+                                list == LogList.PLAYER ? result.getString(3) : null);
+                        // Exact text only: a collation that matched another spelling would be a wrong id.
+                        if (!wanted.contains(found)) continue;
+                        if (ids.put(found, id) != null) {
+                            throw new SQLException("EventTrail name list '" + listTableName(list)
+                                    + "' holds an entry twice");
+                        }
+                    }
+                }
+            } finally {
+                seam.clear(select);
+            }
+        }
+    }
+
+    // ---- reading through the lists
+
+    /** {@code <log table> lg} and every list's LEFT JOIN: the source of a full row read. */
+    final String allListsSource() {
+        StringBuilder from = new StringBuilder(tableName()).append(" lg");
+        for (LogList list : ROW_LISTS) appendListJoin(from, list);
+        return from.toString();
+    }
+
+    /**
+     * {@code <log table> lg} with the LEFT JOINs of the lists whose text columns {@code sqlParts} name (a COUNT or a
+     * probe that names none reads the log table alone). Every list id a row holds is in its list, so each LEFT JOIN
+     * finds exactly one entry (none for a row without a block state, which then reads NULL as before); a join left
+     * out wrongly fails loudly with an unknown column, never with other rows.
+     */
+    final String logSource(String... sqlParts) {
+        String text = String.join(" ", sqlParts);
+        StringBuilder from = new StringBuilder(tableName()).append(" lg");
+        for (LogList list : ROW_LISTS) {
+            if (list.namedIn(text)) appendListJoin(from, list);
+        }
+        return from.toString();
+    }
+
+    private void appendListJoin(StringBuilder from, LogList list) {
+        from.append(" LEFT JOIN ").append(listTableName(list)).append(' ').append(list.alias).append(" ON ")
+                .append(list.alias).append('.').append(list.idColumn).append(" = lg.").append(list.idColumn);
+    }
+
+    /** This server's list id: bound when known, otherwise the server list's subquery (no entry: NULL, no row). */
+    private void appendServerRefValue(StringBuilder sql, List<Object> params) {
+        Long cached = cachedServerRef;
+        if (cached != null) {
+            sql.append('?');
+            params.add(cached);
+            return;
+        }
+        sql.append("(SELECT s2.server_ref FROM ").append(listTableName(LogList.SERVER))
+                .append(" s2 WHERE s2.server_id = ").append(listTextParameterSql()).append(')');
+        params.add(serverId);
+    }
+
+    /** {@code lg.world_ref = <the world's id>}: bound when cached, otherwise the world list's subquery. */
+    private void appendWorldRef(StringBuilder sql, List<Object> params, String requestedWorld) {
+        sql.append("lg.world_ref = ");
+        // Owner C4 B: a dimension id over its cap is searched as it is stored (shortened and marked).
+        String world = requestedWorld == null ? null : new ListKey(LogList.WORLD, requestedWorld, null).text();
+        Long cached = world == null ? null : cachedListId(new ListKey(LogList.WORLD, world, null));
+        if (cached != null) {
+            sql.append('?');
+            params.add(cached);
+            return;
+        }
+        sql.append("(SELECT w2.world_ref FROM ").append(listTableName(LogList.WORLD)).append(" w2 WHERE ");
+        if (listHasServer(LogList.WORLD)) {
+            sql.append("w2.server_ref = ");
+            appendServerRefValue(sql, params);
+            sql.append(" AND ");
+        }
+        sql.append("w2.world = ").append(listTextParameterSql()).append(')');
+        params.add(world);
+    }
+
+    /**
+     * {@code lg.action_ref = v} for one stored action code, {@code lg.action_ref IN (v, ...)} for more: each v the
+     * cached id, or the action list's subquery (an action never stored gives NULL, which matches no row).
+     */
+    private void appendActionRefs(StringBuilder sql, List<Object> params, List<String> codes) {
+        if (codes.isEmpty()) throw new IllegalArgumentException("no action");
+        sql.append(codes.size() == 1 ? "lg.action_ref = " : "lg.action_ref IN (");
+        for (int index = 0; index < codes.size(); index++) {
+            if (index > 0) sql.append(", ");
+            String code = codes.get(index);
+            Long cached = cachedListId(new ListKey(LogList.ACTION, code, null));
+            if (cached != null) {
+                sql.append('?');
+                params.add(cached);
+            } else {
+                sql.append("(SELECT a2.action_ref FROM ").append(listTableName(LogList.ACTION))
+                        .append(" a2 WHERE a2.action_type = ").append(listTextParameterSql()).append(')');
+                params.add(code);
+            }
+        }
+        if (codes.size() != 1) sql.append(')');
+    }
+
+    private void appendActions(StringBuilder sql, List<Object> params, List<AuditAction> actions) {
+        appendActionRefs(sql, params, actions.stream().map(AuditAction::storageCode).toList());
+    }
+
+    /** {@code lg.player_ref IN (<this server's entries of the UUID, under every name>)}. */
+    private void appendPlayerUuidRefs(StringBuilder sql, List<Object> params, String playerUuid) {
+        sql.append("lg.player_ref IN (SELECT p2.player_ref FROM ").append(listTableName(LogList.PLAYER))
+                .append(" p2 WHERE ");
+        if (listHasServer(LogList.PLAYER)) {
+            sql.append("p2.server_ref = ");
+            appendServerRefValue(sql, params);
+            sql.append(" AND ");
+        }
+        sql.append("p2.player_uuid = ").append(listTextParameterSql()).append(')');
+        params.add(playerUuid);
+    }
 
     /** Two bound values: canonical prefix character count, then the exact ASCII prefix. */
     protected String containerAccessPhaseComparisonSql() {
@@ -852,26 +1656,63 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
             if (versionTableExists != logTableExists) {
                 throw new SQLException(
-                        "EventTrail database schema is partial: its schema-version and log tables must either both exist or both be absent.");
+                        "EventTrail database schema is partial: its schema-version and log tables must either both exist or both be absent."
+                                + partialSchemaAdvice());
+            }
+
+            // A key or names table left without its log and version tables would be adopted by the fresh path with
+            // keys for rows that are gone; it is a partial schema too (never repaired).
+            if (!versionTableExists && (findTable(connection, thingKeyTableName()) != null
+                    || findTable(connection, thingNameTableName()) != null)) {
+                throw new SQLException(
+                        "EventTrail database schema is partial: its searchable-name table exists without the schema-version and log tables."
+                                + partialSchemaAdvice());
+            }
+            if (!versionTableExists) {
+                for (LogList list : activeLists()) {
+                    if (findTable(connection, listTableName(list)) != null) {
+                        throw new SQLException("EventTrail database schema is partial: its name list '"
+                                + listTableName(list) + "' exists without the schema-version and log tables."
+                                + partialSchemaAdvice());
+                    }
+                }
             }
 
             SchemaState state;
             if (!versionTableExists) {
+                // Advisor MINOR-2: whatever the backend must have to create every table is checked before the first
+                // CREATE, so a server that lacks it is refused with nothing made (MySQL cannot roll DDL back).
+                checkBeforeFreshSchema(connection);
                 createSchemaVersionTable(connection);
                 try (Statement statement = connection.createStatement()) {
                     statement.execute(createLogTableSql());
+                    statement.execute(createThingNameTableSql());
+                    statement.execute(createThingKeyTableSql());
+                    for (LogList list : activeLists()) statement.execute(createListTableSql(list));
                 }
                 validateSchemaVersionTable(connection);
                 validateCurrentSchema(connection);
                 ensureSchemaIndexes(connection);
+                ensureIndexes(connection, thingKeyTableName(), thingKeyIndexes());
                 validateSchemaIndexes(connection);
+                validateThingKeyIndexes(connection);
                 recordSchemaVersion(connection, CURRENT_SCHEMA_VERSION);
+                recordThingKeyRulesVersion(connection);
                 state = SchemaState.FRESH;
             } else {
+                // Read-only until the version is known: a version 1 database is refused before any DDL.
                 validateSchemaVersionTable(connection);
-                validateRecordedSchemaVersion(readSchemaVersion(connection));
+                Integer recordedVersion = readSchemaVersion(connection);
+                // Own check M1: a version table without the 'logs' marker is never repaired either; the refusal
+                // says the same next step as a partial schema.
+                if (recordedVersion == null) {
+                    throw new SQLException(MISSING_SCHEMA_MARKER_MESSAGE + partialSchemaAdvice());
+                }
+                validateRecordedSchemaVersion(recordedVersion);
                 validateCurrentSchema(connection);
                 validateSchemaIndexes(connection);
+                validateThingKeyIndexes(connection);
+                validateThingKeyRulesVersion(readComponentVersion(connection, THING_KEYS_COMPONENT));
                 state = SchemaState.CURRENT;
             }
 
@@ -920,6 +1761,22 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         // MySQL releases its session advisory lock here.
     }
 
+    /**
+     * Advisor MINOR-2: a read-only check, on a database with no EventTrail tables, that the server has what every
+     * table needs, run before the first CREATE. A refusal here leaves the database untouched. Default: nothing.
+     */
+    protected void checkBeforeFreshSchema(Connection connection) throws SQLException {
+        // MySQL checks for the utf8mb4_0900_bin collation; SQLite and PostgreSQL ("C") always have theirs.
+    }
+
+    /**
+     * Advisor MINOR-2: the plain next step after a partial-schema refusal, appended to its message. EventTrail never
+     * repairs a partial schema; the admin starts it with a new, empty database.
+     */
+    protected String partialSchemaAdvice() {
+        return " EventTrail storage stays off: start EventTrail with a new, empty database.";
+    }
+
     private void createSchemaVersionTable(Connection connection) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute(schemaVersionTableSql());
@@ -963,9 +1820,13 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     private Integer readSchemaVersion(Connection connection) throws SQLException {
+        return readComponentVersion(connection, SCHEMA_COMPONENT);
+    }
+
+    private Integer readComponentVersion(Connection connection, String component) throws SQLException {
         String sql = "SELECT version FROM " + SCHEMA_VERSION_TABLE + " WHERE component = ?";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, SCHEMA_COMPONENT);
+            statement.setString(1, component);
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next()) return null;
                 int version = result.getInt(1);
@@ -973,16 +1834,24 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     throw new SQLException("EventTrail database schema version is NULL.");
                 }
                 if (result.next()) {
-                    throw new SQLException("EventTrail database contains duplicate log schema version rows.");
+                    throw new SQLException("EventTrail database contains duplicate "
+                            + (SCHEMA_COMPONENT.equals(component) ? "log" : component) + " schema version rows.");
                 }
                 return version;
             }
         }
     }
 
+    /** The refusal of a schema-version table without the 'logs' row (startup adds the partial-schema advice). */
+    static final String MISSING_SCHEMA_MARKER_MESSAGE =
+            "EventTrail database schema marker for component 'logs' is missing.";
+
     static void validateRecordedSchemaVersion(Integer version) throws SQLException {
         if (version == null) {
-            throw new SQLException("EventTrail database schema marker for component 'logs' is missing.");
+            throw new SQLException(MISSING_SCHEMA_MARKER_MESSAGE);
+        }
+        if (version == 1) {
+            throw new SQLException(OLD_FORMAT_MESSAGE);
         }
         if (version < CURRENT_SCHEMA_VERSION) {
             throw new SQLException("EventTrail database schema version " + version + " is invalid.");
@@ -992,6 +1861,168 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     "EventTrail database schema version " + version
                             + " is newer than this build supports (" + CURRENT_SCHEMA_VERSION
                             + "). Update EventTrail before using this database.");
+        }
+    }
+
+    /** The key-rule version row on a database with a key table: exactly {@link #THING_KEY_RULES_VERSION}. */
+    static void validateThingKeyRulesVersion(Integer version) throws SQLException {
+        if (version == null) {
+            throw new SQLException("EventTrail database is missing its searchable-name rules version; it is"
+                    + " incomplete and must be recreated.");
+        }
+        if (version > THING_KEY_RULES_VERSION) {
+            throw new SQLException("EventTrail database searchable-name rules version " + version
+                    + " is newer than this build supports (" + THING_KEY_RULES_VERSION
+                    + "). Update EventTrail before using this database.");
+        }
+        if (version != THING_KEY_RULES_VERSION) {
+            throw new SQLException("EventTrail database searchable-name rules version " + version + " is invalid.");
+        }
+    }
+
+    private void recordThingKeyRulesVersion(Connection connection) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(schemaVersionUpsertSql())) {
+            statement.setString(1, THING_KEYS_COMPONENT);
+            statement.setInt(2, THING_KEY_RULES_VERSION);
+            statement.setLong(3, System.currentTimeMillis());
+            statement.executeUpdate();
+        }
+        validateThingKeyRulesVersion(readComponentVersion(connection, THING_KEYS_COMPONENT));
+    }
+
+    /**
+     * The key table (schema version 2): present, with its columns' families and nullability and its primary key.
+     * Any difference is an incomplete database, refused with {@link #MISSING_KEY_TABLE_MESSAGE} or a column
+     * message; it is never repaired.
+     */
+    private void validateThingKeyTable(Connection connection) throws SQLException {
+        TableIdentity names = findTable(connection, thingNameTableName());
+        if (names == null) throw new SQLException(MISSING_KEY_TABLE_MESSAGE);
+        Map<String, SchemaColumn> nameColumns = readSchemaColumns(connection, names);
+        requireKeyColumn(nameColumns, "name_id", ColumnFamily.NUMERIC);
+        requireKeyColumn(nameColumns, "thing_key", ColumnFamily.TEXT);
+        if (usesServerIdColumn()) requireKeyColumn(nameColumns, "server_id", ColumnFamily.TEXT);
+        if (!readPrimaryKey(connection, names).equals(List.of("name_id"))) {
+            throw new SQLException("EventTrail database searchable-name table has the wrong primary key; it is"
+                    + " incomplete and must be recreated.");
+        }
+        if (!hasOrderedUniqueKey(connection, names, thingNameUniqueKey())) {
+            throw new SQLException("EventTrail database searchable-name table is missing its unique key; it is"
+                    + " incomplete and must be recreated.");
+        }
+        validateThingKeyCollation(connection, names.schema(), names.name());
+        if (usesServerIdColumn()) validateThingNameServerCollation(connection, names.schema(), names.name());
+        validateThingNameIdsNeverReused(connection, names.name());
+
+        TableIdentity table = findTable(connection, thingKeyTableName());
+        if (table == null) throw new SQLException(MISSING_KEY_TABLE_MESSAGE);
+        Map<String, SchemaColumn> columns = readSchemaColumns(connection, table);
+        requireKeyColumn(columns, "log_id", ColumnFamily.NUMERIC);
+        requireKeyColumn(columns, "name_id", ColumnFamily.NUMERIC);
+        requireKeyColumn(columns, "timestamp", ColumnFamily.NUMERIC);
+        if (!readPrimaryKey(connection, table).equals(thingKeyPrimaryKey())) {
+            throw new SQLException("EventTrail database searchable-name table has the wrong primary key; it is"
+                    + " incomplete and must be recreated.");
+        }
+    }
+
+    /**
+     * Own check MINOR-2: the dictionary's {@code thing_key} collation, checked at start like the log table's
+     * {@code server_id}. Equality, the key ranges and the unique key go by code point, with case, accents and
+     * trailing spaces all counting, only under the collation EventTrail creates (MySQL utf8mb4_0900_bin, which is
+     * NO PAD, Owner 1:05 AM 12-03; PostgreSQL "C"); any other one is refused with
+     * {@link #thingKeyCollationMessage}, never changed. This default checks nothing: SQLite's {@code thing_key} is
+     * created without a collation clause (BINARY), and the test backends use the portable form.
+     */
+    protected void validateThingKeyCollation(Connection connection, String schema, String table) throws SQLException {
+    }
+
+    /**
+     * Advisor condition C2: the dictionary's {@code server_id} compares byte for byte like the six list columns
+     * (MySQL utf8mb4_0900_bin, NO PAD; PostgreSQL "C"), so "Survival", "survival" and "Survival " are three servers'
+     * names, never one; any other collation is refused with {@link #thingNameServerCollationMessage}, never changed.
+     * Read-only. This default (test backends) checks nothing.
+     */
+    protected void validateThingNameServerCollation(Connection connection, String schema, String table)
+            throws SQLException {
+    }
+
+    /** The plain refusal of a dictionary whose {@code server_id} collation is not {@code required}. */
+    static String thingNameServerCollationMessage(String table, String found, String required) {
+        return "EventTrail cannot use this database: its searchable-name table '" + table + "' compares server ids"
+                + " with the collation " + (found == null ? "(none)" : "'" + found + "'") + ", but EventTrail needs '"
+                + required + "' there, so that every server id is compared exactly, letter for letter (\"Survival\","
+                + " \"survival\" and \"Survival \" are three different servers). The table was changed outside"
+                + " EventTrail or made by an earlier build. EventTrail storage stays off: start EventTrail with a new,"
+                + " empty database.";
+    }
+
+    /**
+     * Advisor condition C1: a dictionary id must never be handed out again once a name is removed, like a list id
+     * ({@link #validateListIdsNeverReused}). MySQL AUTO_INCREMENT and PostgreSQL SERIAL never reuse one, so this
+     * default checks nothing; SQLite overrides it to refuse a dictionary made without AUTOINCREMENT (read-only).
+     */
+    protected void validateThingNameIdsNeverReused(Connection connection, String table) throws SQLException {
+    }
+
+    /** The plain refusal of a dictionary whose {@code thing_key} collation is not {@code required}. */
+    static String thingKeyCollationMessage(String table, String found, String required) {
+        return "EventTrail cannot use this database: its searchable-name table '" + table + "' compares names with"
+                + " the collation " + (found == null ? "(none)" : "'" + found + "'") + ", but EventTrail needs '"
+                + required + "' there, so that every name is compared exactly, letter for letter. The table was"
+                + " changed outside EventTrail. EventTrail storage stays off: set that table's thing_key column back"
+                + " to '" + required + "', or start EventTrail with a new, empty database.";
+    }
+
+    private static List<String> readPrimaryKey(Connection connection, TableIdentity table) throws SQLException {
+        TreeMap<Short, String> primary = new TreeMap<>();
+        try (ResultSet result = connection.getMetaData().getPrimaryKeys(
+                table.catalog(), table.schema(), table.name())) {
+            while (result.next()) {
+                String column = result.getString("COLUMN_NAME");
+                if (column != null) primary.put(result.getShort("KEY_SEQ"), column.toLowerCase(Locale.ROOT));
+            }
+        }
+        return List.copyOf(primary.values());
+    }
+
+    /** True when some unique index of {@code table} has exactly {@code columns}, in that order. */
+    private static boolean hasOrderedUniqueKey(Connection connection, TableIdentity table, List<String> columns)
+            throws SQLException {
+        Map<String, TreeMap<Short, String>> unique = new HashMap<>();
+        try (ResultSet result = connection.getMetaData().getIndexInfo(
+                table.catalog(), table.schema(), table.name(), true, false)) {
+            while (result.next()) {
+                String index = result.getString("INDEX_NAME");
+                String column = result.getString("COLUMN_NAME");
+                if (index == null || column == null || result.getBoolean("NON_UNIQUE")) continue;
+                unique.computeIfAbsent(index.toLowerCase(Locale.ROOT), ignored -> new TreeMap<>())
+                        .put(result.getShort("ORDINAL_POSITION"), column.toLowerCase(Locale.ROOT));
+            }
+        }
+        for (TreeMap<Short, String> index : unique.values()) {
+            if (List.copyOf(index.values()).equals(columns)) return true;
+        }
+        return false;
+    }
+
+    private static void requireKeyColumn(Map<String, SchemaColumn> columns, String name, ColumnFamily family)
+            throws SQLException {
+        SchemaColumn column = columns.get(name);
+        if (column == null || !family.accepts(column.jdbcType())
+                || column.nullability() != DatabaseMetaData.columnNoNulls) {
+            throw new SQLException("EventTrail database searchable-name table column '" + name
+                    + "' is missing or has the wrong type; the database is incomplete and must be recreated.");
+        }
+    }
+
+    /** The key table's lookup index, required on every start. */
+    private void validateThingKeyIndexes(Connection connection) throws SQLException {
+        try {
+            requireIndexes(connection, thingKeyTableName(), thingKeyIndexes());
+        } catch (SQLException missing) {
+            throw new SQLException("EventTrail database searchable-name index is missing or wrong ("
+                    + missing.getMessage() + "); the database is incomplete and must be recreated.", missing);
         }
     }
 
@@ -1022,6 +2053,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         Map<String, Integer> columns = readColumnTypes(connection, tableName());
         Set<String> missing = new LinkedHashSet<>(requiredSchemaColumns(usesServerIdColumn()));
         missing.removeAll(columns.keySet());
+        if (missing.contains("action_ref") && columns.containsKey("action_type")) {
+            // The text-in-the-row layout of the builds before DB size A: refused plainly, never changed.
+            throw new SQLException(EARLIER_LAYOUT_MESSAGE);
+        }
         if (!missing.isEmpty()) {
             throw new SQLException(
                     "EventTrail database schema is incompatible: table '" + tableName()
@@ -1037,14 +2072,18 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             throw new SQLException(
                     "EventTrail database schema is incompatible: column 'id' must be a single-column primary or unique key.");
         }
+        // DB size A: the lists first, so a backend's contract check may read the server list.
+        validateListTables(connection);
         validateStorageSchemaContract(connection);
+        validateThingKeyTable(connection);
     }
 
+    /** The log table's columns (DB size A: list ids in place of the texts). */
     static Set<String> requiredSchemaColumns(boolean external) {
         LinkedHashSet<String> columns = new LinkedHashSet<>(List.of(
-                "id", "timestamp", "action_type", "player_uuid", "player_name",
-                "world", "pos_x", "pos_y", "pos_z", "block_state", "extra_data"));
-        if (external) columns.add("server_id");
+                "id", "timestamp", "action_ref", "player_ref",
+                "world_ref", "pos_x", "pos_y", "pos_z", "block_ref", "extra_data"));
+        if (external) columns.add("server_ref");
         return Collections.unmodifiableSet(columns);
     }
 
@@ -1093,16 +2132,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
 
         requireColumn(columns, "id", ColumnFamily.NUMERIC, false);
-        requireColumn(columns, "server_id", ColumnFamily.TEXT, false);
+        requireColumn(columns, "server_ref", ColumnFamily.NUMERIC, false);
         requireColumn(columns, "timestamp", ColumnFamily.NUMERIC, false);
-        requireColumn(columns, "action_type", ColumnFamily.TEXT, false);
-        requireColumn(columns, "player_uuid", ColumnFamily.TEXT, false);
-        requireColumn(columns, "player_name", ColumnFamily.TEXT, false);
-        requireColumn(columns, "world", ColumnFamily.TEXT, false);
+        requireColumn(columns, "action_ref", ColumnFamily.NUMERIC, false);
+        requireColumn(columns, "player_ref", ColumnFamily.NUMERIC, false);
+        requireColumn(columns, "world_ref", ColumnFamily.NUMERIC, false);
         requireColumn(columns, "pos_x", ColumnFamily.NUMERIC, false);
         requireColumn(columns, "pos_y", ColumnFamily.NUMERIC, false);
         requireColumn(columns, "pos_z", ColumnFamily.NUMERIC, false);
-        requireColumn(columns, "block_state", ColumnFamily.TEXT, true);
+        requireColumn(columns, "block_ref", ColumnFamily.NUMERIC, true);
         requireColumn(columns, "extra_data", ColumnFamily.TEXT, true);
     }
 
@@ -1142,7 +2180,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                         result.getString("TYPE_NAME"),
                         result.getString("COLUMN_DEF"),
                         result.getString("IS_AUTOINCREMENT"),
-                        result.getString("IS_GENERATEDCOLUMN")));
+                        result.getString("IS_GENERATEDCOLUMN"),
+                        result.getLong("COLUMN_SIZE")));
             }
         }
         return columns;
@@ -1249,7 +2288,14 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             String typeName,
             String defaultValue,
             String autoIncrement,
-            String generated) {}
+            String generated,
+            /** The driver's COLUMN_SIZE: characters for VARCHAR, bytes for MySQL TEXT types; 0 when not reported. */
+            long columnSize) {
+        SchemaColumn(int jdbcType, int nullability, String typeName, String defaultValue, String autoIncrement,
+                     String generated) {
+            this(jdbcType, nullability, typeName, defaultValue, autoIncrement, generated, 0L);
+        }
+    }
 
     protected record IndexSpec(String name, List<String> columns) {
         protected IndexSpec {
@@ -1278,6 +2324,16 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR,
                             Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR,
                             Types.CLOB, Types.NCLOB -> true;
+                    default -> false;
+                };
+            }
+        },
+        /** The block list's hash (MySQL BINARY, PostgreSQL bytea, SQLite BLOB). */
+        BINARY {
+            @Override
+            boolean accepts(int jdbcType) {
+                return switch (jdbcType) {
+                    case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> true;
                     default -> false;
                 };
             }
@@ -1322,6 +2378,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             if (connection.isClosed()) {
                 throw new SQLException("EventTrail connection closed during configuration", "08003");
             }
+            forgetCachedIdsOnNewPhysicalConnection(connection);
             return connection;
         } catch (SQLException | RuntimeException | Error setupFailure) {
             // Ownership transfers only after setup and the open-handle check.
@@ -1368,9 +2425,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * sqlite-timeout-01: runs one read statement's work (execute and read its rows) under {@code seconds}, the time
      * limit its caller just set with setQueryTimeout. MySQL and PostgreSQL leave the limit to the driver's query
      * timeout; SQLite overrides this, because its driver's query timeout is a busy timeout only. Lookup and inspect
-     * reads, the explosion-part, high-water and newest-time reads and the status ping pass through here; no write
-     * does. Startup self-tests, schema, index and maintenance reads and the writer's own rereads do not (they are
-     * small or bounded).
+     * reads, the explosion-part, high-water and newest-time reads and the status ping pass through here, and so do a
+     * keyed search's names-dictionary read ({@code resolveKeyedFamilies}), its marker probe
+     * ({@code probeUnreadableKeys}) and its key count; no write does. Startup self-tests, schema, index and
+     * maintenance reads and the writer's own rereads do not (they are small or bounded).
      */
     protected <T> T runBoundedReadStatement(Statement statement, int seconds, Callable<T> work) throws Exception {
         return work.call();
@@ -2777,6 +3835,13 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     /**
+     * Tests only (own check M5): runs on the writer right after the list step, before the row transaction starts; a
+     * failure thrown here is retry-safe, as a connection lost between the two steps.
+     */
+    void afterWriteListStep() throws SQLException {
+    }
+
+    /**
      * Tests only (r2, the S2 in-doubt active unit): runs once the commit counts as sent, right before it; a failure
      * thrown here is a commit whose outcome is unknown.
      */
@@ -3447,7 +4512,11 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * position commit or roll back together; a spool unit resolves nothing in the memory accounting here.
      */
     private void writeBatchTransaction(List<PendingGroup> batch, SpoolAdvance advance) throws BatchWriteFailure {
-        String sql = insertSql();
+        // Name-column design 3: each row's keys come from the same stored row, made before the transaction opens and
+        // written in it, so a row and its keys commit or roll back together.
+        List<SchemaV1Row> rows = new ArrayList<>(rowCount(batch));
+        for (PendingGroup group : batch) rows.addAll(group.rows());
+        List<List<String>> keys = thingKeysOf(rows);
         Connection connection = null;
         MutationScope mutation = null;
         boolean transactionStarted = false;
@@ -3471,6 +4540,26 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             connection = connection();
             mutation.enterNative();
             activeWriteConnection = connection;
+            Connection writeConnection = connection;
+            NameStatements seam = new NameStatements() {
+                @Override
+                public void register(PreparedStatement statement) throws SQLException {
+                    if (forceWriterStop) activeWriteOperation.cancel();
+                    activeWriteOperation.register(statement, writeConnection);
+                }
+
+                @Override
+                public void clear(PreparedStatement statement) {
+                    activeWriteOperation.clear(statement);
+                }
+            };
+            // Ids addendum B.2: the names step commits on its own, in auto-commit mode, before the row transaction;
+            // a failure here leaves the transaction state untouched (no row was sent), so it is retry-safe.
+            Map<String, Long> nameIds = keys.isEmpty() || !hasThingKeys(keys) ? Map.of()
+                    : resolveNameIds(connection, distinctKeys(keys), seam, writeQueryTimeoutSeconds());
+            // DB size A: the list step, committed on its own the same way, right after the names step.
+            RowRefs refs = rows.isEmpty() ? null : resolveRowRefs(connection, rows, seam, writeQueryTimeoutSeconds());
+            afterWriteListStep();
             // From here the connection's transaction state may have changed.
             transactionStarted = true;
             connection.setAutoCommit(false);
@@ -3526,42 +4615,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 inAdvance = false;
             }
             if (!batch.isEmpty()) {
-            PreparedStatement statement = connection.prepareStatement(sql);
+            int queryTimeoutSeconds = writeQueryTimeoutSeconds();
+            long[] ids;
+            PreparedStatement statement = prepareLogInsert(connection);
             try (statement) {
                 if (forceWriterStop) activeWriteOperation.cancel();
                 activeWriteOperation.register(statement, connection);
-                int queryTimeoutSeconds = writeQueryTimeoutSeconds();
                 statement.setQueryTimeout(queryTimeoutSeconds);
                 // Every row of every group, in admission order: one transaction holds whole groups only.
-                for (PendingGroup group : batch) {
-                    for (SchemaV1Row row : group.rows()) {
-                        int i = 1;
-                        if (usesServerIdColumn()) statement.setString(i++, serverId);
-                        bindEntry(statement, i, row);
-                        statement.addBatch();
-                    }
-                }
-                JdbcShutdownDiagnostics.Execution execution = activeWriteOperation.diagnosticExecution(statement);
-                int[] results;
-                if (execution == null) {
-                    results = statement.executeBatch();
-                } else {
-                    JdbcShutdownDiagnostics.enter(execution, queryTimeoutSeconds);
-                    try {
-                        results = statement.executeBatch();
-                    } catch (SQLException | RuntimeException | Error failure) {
-                        JdbcShutdownDiagnostics.returned(execution, failure);
-                        throw failure;
-                    }
-                    JdbcShutdownDiagnostics.returned(execution, null);
-                }
-                for (int result : results) {
-                    if (result == Statement.EXECUTE_FAILED) {
-                        throw new BatchUpdateException("JDBC driver reported a failed EventTrail batch element", results);
-                    }
-                }
+                ids = insertLogRows(connection, statement, rows, refs,
+                        activeWriteOperation.diagnosticExecution(statement), queryTimeoutSeconds);
             } finally {
                 activeWriteOperation.clear(statement);
+            }
+            if (hasThingKeys(keys)) {
+                insertThingKeys(connection, rows, keys, nameIds, ids, seam, queryTimeoutSeconds);
             }
             }
 
@@ -3602,6 +4670,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             // 70100).
             SQLException connectionLostBy = retrySafe && rollbackFailure != null
                     && EventTrailDiagnostics.isConnectionOutage(rollbackFailure) ? rollbackFailure : null;
+            // Advisor condition C3: after a lost connection the database may come back restored or replaced, so the
+            // retry reads every id again instead of using one read before.
+            if (isConnectionFailure(failure) || connectionLostBy != null) forgetCachedIds();
             throw new BatchWriteFailure(failure, retrySafe, connectionLostBy, commitStarted, inAdvance);
         } finally {
             try {
@@ -3781,9 +4852,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
     String insertSql() {
         return "INSERT INTO " + tableName() + " (" +
-                (usesServerIdColumn() ? "server_id, " : "") +
-                "timestamp, action_type, player_uuid, player_name, world, pos_x, pos_y, pos_z, block_state, extra_data) " +
-                "VALUES (" + placeholders(usesServerIdColumn() ? 11 : 10) + ")";
+                (usesServerIdColumn() ? "server_ref, " : "") +
+                "timestamp, action_ref, player_ref, world_ref, pos_x, pos_y, pos_z, block_ref, extra_data) " +
+                "VALUES (" + placeholders(usesServerIdColumn() ? 10 : 9) + ")";
     }
 
     private void resolvePending(List<PendingGroup> writes, WriteResolution resolution) {
@@ -3944,65 +5015,410 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
     protected final void insertEntriesBatch(List<AuditRecord> entries) throws SQLException {
         if (entries == null || entries.isEmpty()) return;
-        String sql = "INSERT INTO " + tableName() + " (" +
-                (usesServerIdColumn() ? "server_id, " : "") +
-                "timestamp, action_type, player_uuid, player_name, world, pos_x, pos_y, pos_z, block_state, extra_data) " +
-                "VALUES (" + placeholders(usesServerIdColumn() ? 11 : 10) + ")";
+        List<SchemaV1Row> rows = new ArrayList<>(entries.size());
+        for (AuditRecord record : entries) rows.add(SchemaV1RowCodec.encode(record));
+        List<List<String>> keys = thingKeysOf(rows);
 
         try (AuxiliaryMutationOperation operation = admitAuxiliaryMutation();
              MutationScope mutation = beginMutation(MutationKind.DIRECT_INSERT, Long.MAX_VALUE);
              Connection connection = connection()) {
             mutation.enterNative();
+            NameStatements seam = new NameStatements() {
+                @Override
+                public void register(PreparedStatement statement) throws SQLException {
+                    operation.statement.register(statement);
+                }
+
+                @Override
+                public void clear(PreparedStatement statement) {
+                    operation.statement.clear(statement);
+                }
+            };
+            // Ids addendum B.2: the names step, committed on its own before the row transaction.
+            Map<String, Long> nameIds = hasThingKeys(keys)
+                    ? resolveNameIds(connection, distinctKeys(keys), seam, writeQueryTimeoutSeconds()) : Map.of();
+            // DB size A: the list step, committed on its own before the row transaction.
+            RowRefs refs = resolveRowRefs(connection, rows, seam, writeQueryTimeoutSeconds());
             boolean oldAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
-            PreparedStatement ps = connection.prepareStatement(sql);
-            try (ps) {
-                operation.statement.register(ps);
-                ps.setQueryTimeout(writeQueryTimeoutSeconds());
-                int count = 0;
-                for (AuditRecord record : entries) {
-                    int i = 1;
-                    if (usesServerIdColumn()) ps.setString(i++, serverId);
-                    bindEntry(ps, i, SchemaV1RowCodec.encode(record));
-                    ps.addBatch();
-                    if (++count % 500 == 0) ps.executeBatch();
+            try {
+                int timeoutSeconds = writeQueryTimeoutSeconds();
+                for (int from = 0; from < rows.size(); from += DIRECT_INSERT_CHUNK_ROWS) {
+                    int to = Math.min(rows.size(), from + DIRECT_INSERT_CHUNK_ROWS);
+                    List<SchemaV1Row> part = rows.subList(from, to);
+                    List<List<String>> partKeys = keys.subList(from, to);
+                    long[] ids;
+                    PreparedStatement ps = prepareLogInsert(connection);
+                    try (ps) {
+                        operation.statement.register(ps);
+                        ps.setQueryTimeout(timeoutSeconds);
+                        ids = insertLogRows(connection, ps, part, refs.slice(from, to), null, timeoutSeconds);
+                    } finally {
+                        operation.statement.clear(ps);
+                    }
+                    if (!hasThingKeys(partKeys)) continue;
+                    insertThingKeys(connection, part, partKeys, nameIds, ids, seam, timeoutSeconds);
                 }
-                ps.executeBatch();
                 connection.commit();
                 markDatabaseSuccess();
-            } catch (SQLException e) {
-                connection.rollback();
+            } catch (SQLException | RuntimeException e) {
+                // No row may commit without its keys: roll back whatever failed, checked or not.
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackFailure) {
+                    e.addSuppressed(rollbackFailure);
+                }
                 throw e;
             } finally {
-                try {
-                    operation.statement.clear(ps);
-                } finally {
-                    connection.setAutoCommit(oldAutoCommit);
-                }
+                connection.setAutoCommit(oldAutoCommit);
             }
         }
     }
 
-    private static void bindEntry(PreparedStatement ps, int i, SchemaV1Row row) throws SQLException {
-        ps.setLong(i++, row.timestamp());
-        ps.setString(i++, row.actionCode());
-        ps.setString(i++, row.indexedUuid());
-        ps.setString(i++, row.indexedName());
-        ps.setString(i++, row.dimensionId());
-        ps.setInt(i++, row.x());
-        ps.setInt(i++, row.y());
-        ps.setInt(i++, row.z());
-        ps.setString(i++, row.subjectIdentity());
-        ps.setString(i, row.evidencePayload());
+    /** Rows per log INSERT batch of {@link #insertEntriesBatch} (all chunks commit in one transaction). */
+    private static final int DIRECT_INSERT_CHUNK_ROWS = 500;
+
+    // ------------------------------------------------------------------ searchable-name keys: writing
+
+    /**
+     * How the writer learns the IDs of the log rows it inserts, so it can write their keys in the same transaction.
+     * True (PostgreSQL, MySQL): every new ID from getGeneratedKeys of the batch. False, this default (SQLite and the
+     * test backends on SQLite): the batch's rows are the newest of the table, so their IDs are the consecutive run
+     * ending at {@code last_insert_rowid()} ({@link #lastInsertedIds}).
+     */
+    protected boolean logIdsFromGeneratedKeys() {
+        return false;
+    }
+
+    /** Prepares the log INSERT so that the IDs of its new rows can be read ({@link #logIdsFromGeneratedKeys}). */
+    protected PreparedStatement prepareLogInsert(Connection connection) throws SQLException {
+        return connection.prepareStatement(insertSql());
+    }
+
+    /**
+     * SQLite: the IDs of the {@code count} rows the batch just inserted in this transaction. The log table's
+     * AUTOINCREMENT gives each new row one more than the largest ID ever used, and the transaction holds the write
+     * lock from its first INSERT, so no other row can come between: the IDs are {@code last - count + 1 .. last}.
+     * Checked, not assumed: exactly {@code count} rows must hold IDs in that run, or the write is rolled back.
+     */
+    private long[] lastInsertedIds(Connection connection, int count, int timeoutSeconds) throws SQLException {
+        long last;
+        try (Statement statement = connection.createStatement()) {
+            statement.setQueryTimeout(timeoutSeconds);
+            try (ResultSet result = statement.executeQuery("SELECT last_insert_rowid()")) {
+                if (!result.next()) throw newIdCountFailure(0, count);
+                last = result.getLong(1);
+            }
+        }
+        long first = last - count + 1L;
+        if (first < 1L) throw newIdCountFailure(0, count);
+        try (PreparedStatement check = connection.prepareStatement(
+                "SELECT COUNT(*) FROM " + tableName() + " WHERE id >= ? AND id <= ?")) {
+            check.setQueryTimeout(timeoutSeconds);
+            check.setLong(1, first);
+            check.setLong(2, last);
+            try (ResultSet result = check.executeQuery()) {
+                long found = result.next() ? result.getLong(1) : -1L;
+                if (found != count) throw newIdCountFailure((int) Math.max(0L, Math.min(found, count)), count);
+            }
+        }
+        long[] ids = new long[count];
+        for (int index = 0; index < count; index++) ids[index] = first + index;
+        return ids;
+    }
+
+    final String thingKeyInsertSql(int rows) {
+        return "INSERT INTO " + thingKeyTableName() + " (log_id, name_id, timestamp) VALUES "
+                + String.join(", ", Collections.nCopies(rows, "(?, ?, ?)"));
+    }
+
+    /** Keys per names statement (each SELECT or INSERT of the names step binds at most this many keys). */
+    static final int NAME_STATEMENT_KEYS = 500;
+
+    /**
+     * Rows a lookup's dictionary read of one family may return (own check MINOR-1): its at most two marker keys,
+     * {@link #NAME_STATEMENT_KEYS} matching keys, and one more, the key that shows the family overflows.
+     */
+    static final int RESOLVE_ROW_CAP = NAME_STATEMENT_KEYS + 3;
+
+    /** Name IDs kept in memory: read from committed dictionary rows only, which are never deleted or changed. */
+    private static final int NAME_ID_CACHE_SIZE = 100_000;
+
+    private final Map<String, Long> nameIdCache = new LinkedHashMap<>(1_024, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > NAME_ID_CACHE_SIZE;
+        }
+    };
+
+    /** The names step's statement seam: the caller's cancellation registration for each statement. */
+    interface NameStatements {
+        void register(PreparedStatement statement) throws SQLException;
+
+        void clear(PreparedStatement statement);
+    }
+
+    /**
+     * The names step of a write (ids addendum B.2), on {@code connection} in auto-commit mode BEFORE the row
+     * transaction: every key of {@code keys} gets its dictionary ID. Keys not cached are read; those still missing
+     * are inserted if absent (sorted by code point, so concurrent writers take the unique-key locks in one order),
+     * committed by auto-commit, and read again by a new statement, which sees a row another writer committed in the
+     * meantime. A key without exactly one ID after that fails the write before any row is written; a lock wait or
+     * deadlock here is retried like any write (SQLState 40xxx).
+     */
+    final Map<String, Long> resolveNameIds(Connection connection, Collection<String> keys, NameStatements seam,
+                                           int timeoutSeconds) throws SQLException {
+        for (String key : keys) {
+            // Own check NIT-5: a PAD SPACE collation (MySQL's utf8mb4_bin) would make a key ending in U+0020 equal
+            // the same key without it. The dictionary is NO PAD on every backend now (MySQL utf8mb4_0900_bin,
+            // PostgreSQL "C", SQLite BINARY), and no stored key ends in a space (name keys are ThingFilter.keyName,
+            // trimmed; ID keys match a pattern without spaces; markers are fixed text), so this never fires on real
+            // data: it keeps that rule checked instead of assumed, before any statement.
+            if (key.endsWith(" ")) {
+                throw new SQLException("EventTrail refused a write whose searchable name ends in a space, so the"
+                        + " write was not made");
+            }
+        }
+        Map<String, Long> ids = new HashMap<>();
+        List<String> missing = new ArrayList<>();
+        long epoch = cachedIdsEpoch.get();
+        synchronized (nameIdCache) {
+            for (String key : new TreeSet<>(keys)) {
+                Long cached = nameIdCache.get(key);
+                if (cached != null) ids.put(key, cached);
+                else missing.add(key);
+            }
+        }
+        if (missing.isEmpty()) return ids;
+        if (!connection.getAutoCommit()) {
+            throw new SQLException("EventTrail names step needs an auto-commit connection");
+        }
+        readNameIds(connection, missing, ids, seam, timeoutSeconds);
+        List<String> absent = new ArrayList<>();
+        for (String key : missing) {
+            if (!ids.containsKey(key)) absent.add(key);
+        }
+        if (!absent.isEmpty()) {
+            // TreeSet order above: code point order for these keys (no surrogates below U+FFFF reorder them, and
+            // the sort only has to be the same for every writer).
+            for (int from = 0; from < absent.size(); from += NAME_STATEMENT_KEYS) {
+                List<String> part = absent.subList(from, Math.min(absent.size(), from + NAME_STATEMENT_KEYS));
+                PreparedStatement insert = connection.prepareStatement(insertThingNamesSql(part.size()));
+                try (insert) {
+                    seam.register(insert);
+                    insert.setQueryTimeout(timeoutSeconds);
+                    int i = 1;
+                    for (String key : part) {
+                        if (usesServerIdColumn()) insert.setString(i++, serverId);
+                        insert.setString(i++, key);
+                    }
+                    insert.executeUpdate();
+                } finally {
+                    seam.clear(insert);
+                }
+            }
+            readNameIds(connection, absent, ids, seam, timeoutSeconds);
+        }
+        for (String key : missing) {
+            if (!ids.containsKey(key)) {
+                throw new SQLException("EventTrail could not read the searchable-name ID of a write, so the write"
+                        + " was not made");
+            }
+        }
+        synchronized (nameIdCache) {
+            // C3: kept only when no forget came in between.
+            if (cachedIdsEpoch.get() == epoch) {
+                for (String key : missing) nameIdCache.put(key, ids.get(key));
+            }
+        }
+        return ids;
+    }
+
+    /** Test seam: forgets every cached name ID (a test that rebuilds the dictionary under a running storage). */
+    final void clearNameIdCacheForTest() {
+        synchronized (nameIdCache) {
+            nameIdCache.clear();
+        }
+    }
+
+    /** Reads the dictionary IDs of {@code keys} (those present) into {@code ids}; a key read twice fails. */
+    private void readNameIds(Connection connection, List<String> keys, Map<String, Long> ids, NameStatements seam,
+                             int timeoutSeconds) throws SQLException {
+        for (int from = 0; from < keys.size(); from += NAME_STATEMENT_KEYS) {
+            List<String> part = keys.subList(from, Math.min(keys.size(), from + NAME_STATEMENT_KEYS));
+            StringBuilder sql = new StringBuilder("SELECT name_id, thing_key FROM ").append(thingNameTableName())
+                    .append(" WHERE ");
+            // Advisor condition C2: the server id compared byte for byte, like the six list columns.
+            if (usesServerIdColumn()) sql.append("server_id = ").append(listTextParameterSql()).append(" AND ");
+            sql.append("thing_key IN (");
+            for (int index = 0; index < part.size(); index++) {
+                sql.append(index == 0 ? "" : ", ").append(thingKeyParameterSql());
+            }
+            sql.append(')');
+            PreparedStatement select = connection.prepareStatement(sql.toString());
+            try (select) {
+                seam.register(select);
+                select.setQueryTimeout(timeoutSeconds);
+                int i = 1;
+                if (usesServerIdColumn()) select.setString(i++, serverId);
+                for (String key : part) select.setString(i++, key);
+                Set<String> wanted = new HashSet<>(part);
+                try (ResultSet result = select.executeQuery()) {
+                    while (result.next()) {
+                        long id = result.getLong(1);
+                        String key = result.getString(2);
+                        // Exact text only: a collation that matched another spelling would be a wrong ID.
+                        if (!wanted.contains(key)) continue;
+                        if (ids.put(key, id) != null) {
+                            throw new SQLException("EventTrail searchable-name dictionary holds a name twice");
+                        }
+                    }
+                }
+            } finally {
+                seam.clear(select);
+            }
+        }
+    }
+
+    /** Each row's keys ({@link ThingKeys#storedRowKeys}), decoded with the read path's codec, in row order. */
+    private List<List<String>> thingKeysOf(List<SchemaV1Row> rows) {
+        List<List<String>> keys = new ArrayList<>(rows.size());
+        for (SchemaV1Row row : rows) {
+            keys.add(ThingKeys.storedRowKeys(payloadCodec, row.actionCode(), row.subjectIdentity(),
+                    row.evidencePayload()));
+        }
+        return keys;
+    }
+
+    private static boolean hasThingKeys(List<List<String>> keys) {
+        for (List<String> rowKeys : keys) {
+            if (!rowKeys.isEmpty()) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Inserts {@code rows} with {@code statement} (from {@link #prepareLogInsert}, already registered and timed) and
+     * returns their new IDs in row order. Throws, so the transaction rolls back, unless the driver gives exactly one
+     * ID per row.
+     */
+    private long[] insertLogRows(Connection connection, PreparedStatement statement, List<SchemaV1Row> rows,
+                                 RowRefs refs, JdbcShutdownDiagnostics.Execution execution, int timeoutSeconds)
+            throws SQLException {
+        long[] ids = new long[rows.size()];
+        int[] results;
+        JdbcShutdownDiagnostics.enter(execution, timeoutSeconds);
+        try {
+            for (int index = 0; index < rows.size(); index++) {
+                bindLogRow(statement, rows.get(index), refs, index);
+                statement.addBatch();
+            }
+            results = statement.executeBatch();
+        } catch (SQLException | RuntimeException | Error failure) {
+            JdbcShutdownDiagnostics.returned(execution, failure);
+            throw failure;
+        }
+        JdbcShutdownDiagnostics.returned(execution, null);
+        requireNoFailedElement(results);
+        if (!logIdsFromGeneratedKeys()) return lastInsertedIds(connection, rows.size(), timeoutSeconds);
+        int read = 0;
+        try (ResultSet generated = statement.getGeneratedKeys()) {
+            while (generated.next()) {
+                if (read == ids.length) throw newIdCountFailure(read + 1, ids.length);
+                ids[read] = generated.getLong(1);
+                if (generated.wasNull()) throw newIdCountFailure(read, ids.length);
+                read++;
+            }
+        }
+        if (read != ids.length) throw newIdCountFailure(read, ids.length);
+        return ids;
+    }
+
+    private static SQLException newIdCountFailure(int read, int rows) {
+        return new SQLException("EventTrail could not read the new row IDs of a write (" + read + " of " + rows
+                + "), so the write was rolled back");
+    }
+
+    /** One log row: its list ids from the list step ({@link #resolveRowRefs}), its position, time and payload. */
+    private void bindLogRow(PreparedStatement statement, SchemaV1Row row, RowRefs refs, int index)
+            throws SQLException {
+        int i = 1;
+        if (usesServerIdColumn()) statement.setLong(i++, refs.server());
+        statement.setLong(i++, row.timestamp());
+        statement.setInt(i++, Math.toIntExact(refs.action()[index]));
+        statement.setLong(i++, refs.player()[index]);
+        statement.setLong(i++, refs.world()[index]);
+        statement.setInt(i++, row.x());
+        statement.setInt(i++, row.y());
+        statement.setInt(i++, row.z());
+        if (refs.block()[index] < 0L) statement.setNull(i++, Types.INTEGER);
+        else statement.setLong(i++, refs.block()[index]);
+        statement.setString(i, row.evidencePayload());
+    }
+
+    /** Key rows per multi-row INSERT of {@link #insertThingKeys} (3 bound values each). */
+    static final int KEY_INSERT_ROWS = 300;
+
+    /**
+     * Inserts the key rows of {@code rows} (one per key: the row's ID, the key's name ID, the row's timestamp) in the
+     * caller's transaction, as multi-row INSERTs (not a JDBC batch, so a driver's batch reporting stays the log
+     * INSERT's alone). Every statement must report exactly its row count.
+     */
+    private void insertThingKeys(Connection connection, List<SchemaV1Row> rows, List<List<String>> keys,
+                                 Map<String, Long> nameIds, long[] ids, NameStatements seam, int timeoutSeconds)
+            throws SQLException {
+        List<long[]> keyRows = new ArrayList<>();
+        for (int r = 0; r < rows.size(); r++) {
+            for (String key : keys.get(r)) {
+                Long nameId = nameIds.get(key);
+                if (nameId == null) throw new SQLException("EventTrail write is missing a searchable-name ID");
+                keyRows.add(new long[]{ids[r], nameId, rows.get(r).timestamp()});
+            }
+        }
+        for (int from = 0; from < keyRows.size(); from += KEY_INSERT_ROWS) {
+            List<long[]> part = keyRows.subList(from, Math.min(keyRows.size(), from + KEY_INSERT_ROWS));
+            PreparedStatement insert = connection.prepareStatement(thingKeyInsertSql(part.size()));
+            try (insert) {
+                seam.register(insert);
+                insert.setQueryTimeout(timeoutSeconds);
+                int i = 1;
+                for (long[] keyRow : part) {
+                    insert.setLong(i++, keyRow[0]);
+                    insert.setLong(i++, keyRow[1]);
+                    insert.setLong(i++, keyRow[2]);
+                }
+                int inserted = insert.executeUpdate();
+                if (inserted != part.size()) {
+                    throw new SQLException("EventTrail searchable-name write reported " + inserted + " of "
+                            + part.size() + " rows, so the write was rolled back");
+                }
+            } finally {
+                seam.clear(insert);
+            }
+        }
+    }
+
+    private static Set<String> distinctKeys(List<List<String>> keys) {
+        Set<String> distinct = new HashSet<>();
+        for (List<String> rowKeys : keys) distinct.addAll(rowKeys);
+        return distinct;
+    }
+
+    private static void requireNoFailedElement(int[] results) throws BatchUpdateException {
+        for (int result : results) {
+            if (result == Statement.EXECUTE_FAILED) {
+                throw new BatchUpdateException("JDBC driver reported a failed EventTrail batch element", results);
+            }
+        }
     }
 
     @Override
     public final List<AuditRecord> queryPosition(BlockPos pos, String world, int limit) {
         StringBuilder sql = selectBase().append(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params);
-        sql.append("world = ? AND pos_x = ? AND pos_y = ? AND pos_z = ? ORDER BY timestamp DESC, id DESC LIMIT ?");
-        params.add(world);
+        appendServerFilter(sql, params, "lg.");
+        appendWorldRef(sql, params, world);
+        sql.append(" AND pos_x = ? AND pos_y = ? AND pos_z = ? ORDER BY timestamp DESC, id DESC LIMIT ?");
         params.add(pos.getX());
         params.add(pos.getY());
         params.add(pos.getZ());
@@ -4014,10 +5430,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     public final List<AuditRecord> queryRadius(BlockPos pos, String world, int radius, int limit) {
         StringBuilder sql = selectBase().append(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params);
-        sql.append("world = ? AND pos_x BETWEEN ? AND ? AND pos_y BETWEEN ? AND ? AND pos_z BETWEEN ? AND ? ")
+        appendServerFilter(sql, params, "lg.");
+        appendWorldRef(sql, params, world);
+        sql.append(" AND pos_x BETWEEN ? AND ? AND pos_y BETWEEN ? AND ? AND pos_z BETWEEN ? AND ? ")
                 .append("ORDER BY timestamp DESC, id DESC LIMIT ?");
-        params.add(world);
         params.add(pos.getX() - radius);
         params.add(pos.getX() + radius);
         params.add(pos.getY() - radius);
@@ -4032,9 +5448,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     public final List<AuditRecord> queryPlayer(String playerUuid, int limit) {
         StringBuilder sql = selectBase().append(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params);
-        sql.append("player_uuid = ? ORDER BY timestamp DESC, id DESC LIMIT ?");
-        params.add(playerUuid);
+        appendServerFilter(sql, params, "lg.");
+        appendPlayerUuidRefs(sql, params, playerUuid);
+        sql.append(" ORDER BY timestamp DESC, id DESC LIMIT ?");
         params.add(limit);
         return readEntries(sql.toString(), params);
     }
@@ -4043,7 +5459,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     public final List<AuditRecord> queryTimeRange(long startTime, long endTime, int limit) {
         StringBuilder sql = selectBase().append(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params);
+        appendServerFilter(sql, params, "lg.");
         sql.append("timestamp BETWEEN ? AND ? ORDER BY timestamp DESC, id DESC LIMIT ?");
         params.add(startTime);
         params.add(endTime);
@@ -4094,9 +5510,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     ReadParts buildExplosionPartsQuery(long partTimestamp, long maxIdInclusive, int limit) {
         StringBuilder sql = selectBase().append(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params);
-        sql.append("action_type = ? AND timestamp = ? AND block_state = ? AND id <= ? ORDER BY id ASC LIMIT ?");
-        params.add(AuditAction.EXPLOSION.storageCode());
+        appendServerFilter(sql, params, "lg.");
+        appendActions(sql, params, List.of(AuditAction.EXPLOSION));
+        sql.append(" AND timestamp = ? AND block_state = ").append(listTextParameterSql())
+                .append(" AND id <= ? ORDER BY id ASC LIMIT ?");
         params.add(partTimestamp);
         params.add(io.github.betapetey.eventtrail.events.block.ExplosionPartText.TECHNICAL_IDENTITY);
         params.add(maxIdInclusive);
@@ -4147,8 +5564,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         StringBuilder sql = new StringBuilder("SELECT MAX(timestamp) FROM ").append(tableName());
         List<Object> params = new ArrayList<>();
         if (usesServerIdColumn()) {
-            sql.append(" WHERE server_id = ?");
-            params.add(serverId);
+            sql.append(" WHERE server_ref = ");
+            appendServerRefValue(sql, params);
         }
         return new ReadParts(sql.toString(), List.copyOf(params));
     }
@@ -4157,8 +5574,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         StringBuilder sql = new StringBuilder("SELECT COALESCE(MAX(id), 0) FROM ").append(tableName());
         List<Object> params = new ArrayList<>();
         if (usesServerIdColumn()) {
-            sql.append(" WHERE server_id = ?");
-            params.add(serverId);
+            sql.append(" WHERE server_ref = ");
+            appendServerRefValue(sql, params);
         }
         return new HighWaterParts(sql.toString(), List.copyOf(params));
     }
@@ -4176,16 +5593,40 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 }
                 if (originalAutoCommit) connection.setAutoCommit(false);
 
+                if (where.keyedFamilies() != null) {
+                    // Ids design C: the keyed families' name ids, read on the dictionary in this transaction. A
+                    // family with no matching key and no marker key matches no row: 0 rows, no row query.
+                    Map<ThingKeys.Family, ResolvedFamily> resolved =
+                            resolveKeyedFamilies(connection, where.keyedFamilies());
+                    if (resolved.values().stream().anyMatch(ResolvedFamily::matchesNothing)) {
+                        connection.commit();
+                        return new AdvancedQueryResult(0L, List.of(), 1, 1);
+                    }
+                    where = buildAdvancedWhere(query, resolved);
+                }
                 if (where.javaChecked()) {
                     AdvancedQueryResult checked = executeJavaCheckedQuery(connection, where, query);
                     connection.commit();
                     return checked;
                 }
+                // Name-column design 2: a keyed search probes for unreadable parts first, then counts and reads its
+                // page from the keys (driven by them when there is no position or player filter).
+                KeyedThings keyed = where.keyed();
+                if (keyed != null && keyed.probeSql() != null) probeUnreadableKeys(connection, keyed);
+                // DB size A: the COUNT joins only the lists its filters name.
+                String rowSource = keyed != null && keyed.drives()
+                        ? logSource(keyed.driveFromSql(), keyed.driveWhereSql()) + keyed.driveFromSql()
+                                + keyed.driveWhereSql()
+                        : logSource(where.sql) + where.sql;
+                List<Object> rowParams = keyed != null && keyed.drives() ? keyed.driveParams() : where.params;
                 long total;
-                String countSql = "SELECT COUNT(*) FROM " + tableName() + where.sql;
+                String countSql = keyed != null && keyed.keyCountSql() != null ? keyed.keyCountSql()
+                        : "SELECT COUNT(*) FROM " + rowSource;
+                List<Object> countParams = keyed != null && keyed.keyCountSql() != null ? keyed.keyCountParams()
+                        : rowParams;
                 try (PreparedStatement count = connection.prepareStatement(countSql)) {
                     int readLimitSeconds = lookupReadTimeLimit(count);
-                    bind(count, where.params);
+                    bind(count, countParams);
                     total = withActiveReadStatement(count, readLimitSeconds, () -> {
                         try (ResultSet rs = count.executeQuery()) {
                             return rs.next() ? rs.getLong(1) : 0L;
@@ -4201,11 +5642,12 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
                 if (total > 0L) {
                     long offset = (long)(page - 1) * perPage;
-                    String selectSql = selectBase() + where.sql
+                    String selectSql = selectBase() + (keyed != null && keyed.drives()
+                            ? keyed.driveFromSql() + keyed.driveWhereSql() : where.sql)
                             + " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?";
                     try (PreparedStatement select = connection.prepareStatement(selectSql)) {
                         int readLimitSeconds = lookupReadTimeLimit(select);
-                        int i = bind(select, where.params);
+                        int i = bind(select, rowParams);
                         select.setInt(i++, perPage);
                         select.setLong(i, offset);
                         withActiveReadStatement(select, readLimitSeconds, () -> {
@@ -4305,7 +5747,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         int payloadColumn = readColumns.indexOf("extra_data");
         StringBuilder candidates = new StringBuilder("SELECT id, timestamp");
         for (String column : readColumns) candidates.append(", ").append(column);
-        candidates.append(" FROM ").append(tableName()).append(where.sql);
+        candidates.append(" FROM ").append(logSource(where.sql, String.join(" ", readColumns))).append(where.sql);
         String firstChunkSql = candidates + " ORDER BY timestamp DESC, id DESC LIMIT ?";
         String nextChunkSql = candidates + " AND timestamp <= ? AND (timestamp < ? OR id < ?)"
                 + " ORDER BY timestamp DESC, id DESC LIMIT ?";
@@ -4547,17 +5989,28 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     WhereParts buildAdvancedWhere(AdvancedQuery query) {
+        return buildAdvancedWhere(query, null);
+    }
+
+    /**
+     * The lookup's WHERE. {@code resolved} (ids design C): each keyed family's ids on the names dictionary, read in the
+     * lookup's transaction; null before they are read, when every family is the dictionary subquery instead (the same
+     * rows).
+     */
+    WhereParts buildAdvancedWhere(AdvancedQuery query, Map<ThingKeys.Family, ResolvedFamily> resolved) {
         StringBuilder where = new StringBuilder(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(where, params);
+        appendServerFilter(where, params, "lg.");
         where.append("timestamp >= ? AND timestamp <= ? AND id <= ?");
         params.add(query.fromTime());
         params.add(query.throughTime());
         params.add(query.highWaterId());
+        // Name-column design 2: longer than this, the lookup has a filter beyond its time window.
+        int baseLength = where.length();
 
         if (query.world() != null) {
-            where.append(" AND world = ?");
-            params.add(query.world());
+            where.append(" AND ");
+            appendWorldRef(where, params, query.world());
         }
 
         if (query.center() != null && query.radius() > 0) {
@@ -4584,11 +6037,12 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                         .filter(action -> action != AuditAction.CONTAINER_ACCESS).toList();
                 where.append(" AND (");
                 if (!otherActions.isEmpty()) {
-                    where.append("action_type IN (").append(placeholders(otherActions.size())).append(") OR ");
-                    otherActions.forEach(action -> params.add(action.storageCode()));
+                    appendActions(where, params, otherActions);
+                    where.append(" OR ");
                 }
-                where.append("(action_type = ? AND (");
-                params.add(AuditAction.CONTAINER_ACCESS.storageCode());
+                where.append('(');
+                appendActions(where, params, List.of(AuditAction.CONTAINER_ACCESS));
+                where.append(" AND (");
                 for (int index = 0; index < phases.size(); index++) {
                     if (index > 0) where.append(" OR ");
                     String prefix = ContainerAccessPayloadCodec.phasePrefix(phases.get(index));
@@ -4597,14 +6051,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     params.add(prefix);
                 }
                 where.append(")))");
-            } else if (actions.size() == 1) {
-                where.append(" AND action_type = ?");
-                params.add(actions.getFirst().storageCode());
             } else {
-                where.append(" AND action_type IN (")
-                        .append(placeholders(actions.size()))
-                        .append(')');
-                actions.forEach(action -> params.add(action.storageCode()));
+                where.append(" AND ");
+                appendActions(where, params, actions);
             }
         }
         // T31-R4 (dbbugs-01 design-r2, option C): every needle is folded with SearchFold. ASCII needles are
@@ -4618,8 +6067,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
         List<String> blockNeedles = normalizeSearchNeedles(query.block(), query.blockNeedles());
         if (!blockNeedles.isEmpty()) {
-            where.append(" AND action_type IN ('BLOCK_BREAK','BLOCK_PLACE','EXPLOSION')")
-                    .append(" AND ");
+            where.append(" AND ");
+            appendActions(where, params,
+                    List.of(AuditAction.BLOCK_BREAK, AuditAction.BLOCK_PLACE, AuditAction.EXPLOSION));
+            where.append(" AND ");
             appendTextPredicate(where, params, javaChecked, List.of("block_state"), blockNeedles, false);
         }
         List<String> itemNeedles = normalizeSearchNeedles(query.item(), query.itemNeedles());
@@ -4628,8 +6079,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             appendTextPredicate(where, params, javaChecked, List.of("extra_data"), itemNeedles, false);
         }
         if (query.entity() != null) {
-            where.append(" AND action_type IN ('ENTITY_KILL','ENTITY_DEATH')")
-                    .append(" AND ");
+            where.append(" AND ");
+            appendActions(where, params, List.of(AuditAction.ENTITY_KILL, AuditAction.ENTITY_DEATH));
+            where.append(" AND ");
             appendTextPredicate(where, params, javaChecked, List.of("block_state", "extra_data"),
                     List.of(SearchFold.fold(query.entity())), false);
         }
@@ -4639,10 +6091,432 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             appendExactNamePredicate(where, params, nameCheck);
         }
         ThingFilters things = query.things();
-        if (!things.isEmpty()) appendThingPredicate(where, params, things);
+        ThingFilters thingCheck = things.isEmpty() ? null : things;
+        KeyedThings keyed = null;
+        List<KeyedFamily> families = null;
+        if (!things.isEmpty()) {
+            if (keyedThingPath(things)) {
+                // Name-column design 2: the filters are decided on the stored keys. Each family present keeps the
+                // rows with a matching key or one of its marker keys ("possible"), so a row the Java check would
+                // fail on is never dropped here.
+                String outer = where.toString();
+                List<Object> outerParams = List.copyOf(params);
+                boolean otherFilters = outer.length() != baseLength;
+                families = keyedFamilies(things, resolved);
+                for (KeyedFamily family : families) appendKeyedFamily(where, params, query, family);
+                if (javaChecked.isEmpty() && nameCheck == null) {
+                    // SQL alone decides: a marker probe first, then an exact COUNT and the page.
+                    thingCheck = null;
+                    keyed = keyedThings(query, families, outer, outerParams, otherFilters, where.toString(),
+                            params);
+                }
+                // Otherwise a text or name filter is checked in Java anyway: the keys only narrow the candidates
+                // and ThingFilters.matchesRow decides each one, after the other Java checks, exactly as before.
+            } else {
+                appendThingPredicate(where, params, things);
+            }
+        }
         return new WhereParts(where.toString(), params,
-                javaChecked.isEmpty() ? null : SearchFold.TextCheck.of(javaChecked), nameCheck,
-                things.isEmpty() ? null : things);
+                javaChecked.isEmpty() ? null : SearchFold.TextCheck.of(javaChecked), nameCheck, thingCheck, keyed,
+                families == null ? null : List.copyOf(families));
+    }
+
+    // ------------------------------------------------------------------ searchable-name keys: reading
+
+    /**
+     * Test switch (name-column design 6 item 3): when set, every {@code block:}, {@code item:} and {@code entity:}
+     * filter takes the Java-checked path, so a test can compare it with the keyed path on the same rows.
+     */
+    volatile boolean forceJavaThingPathForTest;
+
+    /**
+     * True when the thing filters are decided on the stored keys (name-column design 2): no {@code mod:} filter,
+     * no quoted name starting with {@code *}, and the startup search self-test passed (the keyed path uses LIKE
+     * too). Otherwise the whole search takes the Java-checked path.
+     */
+    boolean keyedThingPath(ThingFilters things) {
+        if (forceJavaThingPathForTest || !searchSqlUsable || !things.mods().isEmpty()) return false;
+        for (List<ThingFilter> values : List.of(things.blocks(), things.items(), things.entities())) {
+            for (ThingFilter value : values) {
+                if (value.form() == ThingFilter.Form.NAME && value.value().startsWith("*")) return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * One family's filter on the keys: its values' key terms and its marker keys, and (ids design C) its ids on the
+     * names dictionary once the lookup read them ({@code resolved}; null before, when the dictionary subquery is used).
+     */
+    record KeyedFamily(ThingKeys.Family family, List<String> equalKeys, List<ThingFilter.KeyRange> ranges,
+                       List<String> markers, String nameMarker, ResolvedFamily resolved) {
+        /** True when this family is bound as name id values rather than as the dictionary subquery. */
+        boolean byIds() {
+            return resolved != null && resolved.matches() != null;
+        }
+    }
+
+    /**
+     * A keyed family's ids on the names dictionary (ids design C): the ids of its matching keys, and the ids of its
+     * ID marker and of its name marker (null when the dictionary has none, or the family uses no name marker).
+     * {@code matches} is null when more than {@link #NAME_STATEMENT_KEYS} keys match: the family then stays the
+     * dictionary subquery, markers included (the same rows).
+     */
+    record ResolvedFamily(List<Long> matches, Long idMarker, Long nameMarker) {
+        /** True when no row can match the family: no matching key and no marker key in the dictionary. */
+        boolean matchesNothing() {
+            return matches != null && matches.isEmpty() && idMarker == null && nameMarker == null;
+        }
+    }
+
+    private static List<KeyedFamily> keyedFamilies(ThingFilters things,
+                                                   Map<ThingKeys.Family, ResolvedFamily> resolved) {
+        List<KeyedFamily> families = new ArrayList<>(3);
+        for (ThingKeys.Family family : ThingKeys.Family.values()) {
+            List<ThingFilter> values = switch (family) {
+                case BLOCK -> things.blocks();
+                case ITEM -> things.items();
+                case ENTITY -> things.entities();
+            };
+            if (values.isEmpty()) continue;
+            Set<String> equal = new LinkedHashSet<>();
+            List<ThingFilter.KeyRange> ranges = new ArrayList<>();
+            for (ThingFilter value : values) {
+                ThingFilter.KeyTerms terms = value.keyTerms(family);
+                equal.addAll(terms.equalKeys());
+                ranges.addAll(terms.ranges());
+            }
+            // dbm-2243: the ID marker always counts; the name marker only when a quoted name needs the names.
+            String nameMarker = ThingFilters.hasName(values) ? family.nameMarkerKey() : null;
+            List<String> markers = nameMarker == null ? List.of(family.idMarkerKey())
+                    : List.of(family.idMarkerKey(), nameMarker);
+            families.add(new KeyedFamily(family, List.copyOf(equal), List.copyOf(ranges), markers, nameMarker,
+                    resolved == null ? null : resolved.get(family)));
+        }
+        return families;
+    }
+
+    /**
+     * Ids design C step 1: each keyed family's ids on the names dictionary, read in the lookup's transaction (the
+     * same snapshot as its row reads). A key row is visible only after its row transaction committed, which is after
+     * its names step committed, so every name id a visible key row holds is found here. Reading a family stops past
+     * {@link #NAME_STATEMENT_KEYS} matching keys: that family stays the dictionary subquery.
+     *
+     * <p>Own check MINOR-1: the database sends at most {@link #NAME_STATEMENT_KEYS} + 3 rows per family, so a short
+     * glob start never reads every matching name. The decision is unchanged: a family's rows hold at most its two
+     * marker keys (each key is unique per server), so fewer rows than the cap means every row was read, and a full
+     * cap holds at least {@link #NAME_STATEMENT_KEYS} + 1 non-marker keys, which overflows exactly as before.
+     * Package-private for the boundary test.</p>
+     */
+    Map<ThingKeys.Family, ResolvedFamily> resolveKeyedFamilies(Connection connection,
+                                                              List<KeyedFamily> families) throws Exception {
+        Map<ThingKeys.Family, ResolvedFamily> resolved = new EnumMap<>(ThingKeys.Family.class);
+        for (KeyedFamily family : families) {
+            StringBuilder sql = new StringBuilder("SELECT n.name_id, n.thing_key FROM ")
+                    .append(thingNameTableName()).append(" n WHERE ");
+            List<Object> params = new ArrayList<>();
+            appendNameServer(sql, params);
+            appendNameTerms(sql, params, family, true);
+            List<Long> matches = new ArrayList<>();
+            Long[] markerIds = new Long[2];
+            boolean[] overflow = new boolean[1];
+            try (PreparedStatement select = connection.prepareStatement(sql.toString())) {
+                int readLimitSeconds = lookupReadTimeLimit(select);
+                select.setMaxRows(RESOLVE_ROW_CAP);
+                bind(select, params);
+                withActiveReadStatement(select, readLimitSeconds, () -> {
+                    try (ResultSet rs = select.executeQuery()) {
+                        while (rs.next()) {
+                            long id = rs.getLong(1);
+                            String key = rs.getString(2);
+                            if (family.family().idMarkerKey().equals(key)) {
+                                markerIds[0] = id;
+                            } else if (family.nameMarker() != null && family.nameMarker().equals(key)) {
+                                markerIds[1] = id;
+                            } else if (matches.size() == NAME_STATEMENT_KEYS) {
+                                overflow[0] = true;
+                                break;
+                            } else {
+                                matches.add(id);
+                            }
+                        }
+                        return null;
+                    }
+                });
+            }
+            resolved.put(family.family(), overflow[0] ? new ResolvedFamily(null, null, null)
+                    : new ResolvedFamily(List.copyOf(matches), markerIds[0], markerIds[1]));
+        }
+        return resolved;
+    }
+
+    /** {@code AND id IN (<the family's possible rows>)}. */
+    private void appendKeyedFamily(StringBuilder where, List<Object> params, AdvancedQuery query,
+                                   KeyedFamily family) {
+        where.append(" AND id IN (");
+        appendKeySelect(where, params, query, false);
+        where.append(" AND ");
+        appendFamilyNameIds(where, params, family, true);
+        where.append(')');
+    }
+
+    /**
+     * {@code SELECT [DISTINCT] k.log_id FROM <key table> k WHERE <the time window, the high water>}. The key table
+     * has no server column: a name id belongs to exactly one server's dictionary (ids design A).
+     */
+    private void appendKeySelect(StringBuilder sql, List<Object> params, AdvancedQuery query, boolean distinct) {
+        sql.append(distinct ? "SELECT DISTINCT k.log_id FROM " : "SELECT k.log_id FROM ")
+                .append(thingKeyTableName()).append(" k WHERE ");
+        sql.append("k.timestamp >= ? AND k.timestamp <= ? AND k.log_id <= ?");
+        params.add(query.fromTime());
+        params.add(query.throughTime());
+        params.add(query.highWaterId());
+    }
+
+    /**
+     * {@code n.server_id = ? AND } on a backend with a server column (this server's dictionary), the value bound in
+     * the column's own byte-exact collation like the six list columns (Advisor condition C2).
+     */
+    private void appendNameServer(StringBuilder sql, List<Object> params) {
+        if (usesServerIdColumn()) {
+            sql.append("n.server_id = ").append(listTextParameterSql()).append(" AND ");
+            params.add(serverId);
+        }
+    }
+
+    /**
+     * The family's keys as a condition on {@code k.name_id}: its matching keys [and its marker keys]. Bound as id
+     * values once resolved ({@code 1 = 0} when there are none); otherwise the dictionary subquery of the same keys.
+     */
+    private void appendFamilyNameIds(StringBuilder sql, List<Object> params, KeyedFamily family,
+                                     boolean withMarkers) {
+        if (!family.byIds()) {
+            sql.append("k.name_id IN (SELECT n.name_id FROM ").append(thingNameTableName()).append(" n WHERE ");
+            appendNameServer(sql, params);
+            appendNameTerms(sql, params, family, withMarkers);
+            sql.append(')');
+            return;
+        }
+        ResolvedFamily ids = family.resolved();
+        List<Long> list = new ArrayList<>(ids.matches());
+        if (withMarkers) {
+            if (ids.idMarker() != null) list.add(ids.idMarker());
+            if (ids.nameMarker() != null) list.add(ids.nameMarker());
+        }
+        appendNameIdList(sql, params, list);
+    }
+
+    /**
+     * Exact keys (marker keys) as a condition on {@code k.name_id}: {@code ids} bound as values when resolved (the
+     * ids of those keys the dictionary has), otherwise ({@code ids} null) the dictionary subquery of the keys.
+     */
+    private void appendExactNameIds(StringBuilder sql, List<Object> params, List<String> keys, List<Long> ids) {
+        if (ids != null) {
+            appendNameIdList(sql, params, ids);
+            return;
+        }
+        String key = thingKeyParameterSql();
+        sql.append("k.name_id IN (SELECT n.name_id FROM ").append(thingNameTableName()).append(" n WHERE ");
+        appendNameServer(sql, params);
+        sql.append("n.thing_key IN (");
+        for (int index = 0; index < keys.size(); index++) {
+            sql.append(index == 0 ? key : ", " + key);
+            params.add(keys.get(index));
+        }
+        sql.append("))");
+    }
+
+    /** {@code k.name_id = ?}, {@code k.name_id IN (?, ...)}, or {@code 1 = 0} for no ids. */
+    private static void appendNameIdList(StringBuilder sql, List<Object> params, List<Long> ids) {
+        if (ids.isEmpty()) {
+            sql.append("1 = 0");
+            return;
+        }
+        sql.append(ids.size() == 1 ? "k.name_id = ?" : "k.name_id IN (" + placeholders(ids.size()) + ")");
+        params.addAll(ids);
+    }
+
+    /**
+     * {@code (<key in the equal keys [and markers]> OR <key in a range and LIKE its pattern> ...)} on the dictionary's
+     * {@code n.thing_key}, the SQL of {@link ThingFilter#keyTerms} on a binary collation ({@code 1 = 0} for none).
+     */
+    private void appendNameTerms(StringBuilder sql, List<Object> params, KeyedFamily family, boolean withMarkers) {
+        List<String> equal = new ArrayList<>(family.equalKeys());
+        if (withMarkers) equal.addAll(family.markers());
+        String key = thingKeyParameterSql();
+        sql.append('(');
+        boolean first = true;
+        if (!equal.isEmpty()) {
+            sql.append("n.thing_key IN (");
+            for (int index = 0; index < equal.size(); index++) {
+                sql.append(index == 0 ? key : ", " + key);
+                params.add(equal.get(index));
+            }
+            sql.append(')');
+            first = false;
+        }
+        for (ThingFilter.KeyRange range : family.ranges()) {
+            if (!first) sql.append(" OR ");
+            first = false;
+            sql.append("(n.thing_key >= ").append(key);
+            params.add(thingKeyRangeLowerBound(range.lower()));
+            if (range.upper() != null) {
+                sql.append(" AND n.thing_key < ").append(key);
+                params.add(range.upper());
+            }
+            sql.append(" AND n.thing_key LIKE ").append(key).append(" ESCAPE '!')");
+            params.add(range.like());
+        }
+        if (first) sql.append("1 = 0");
+        sql.append(')');
+    }
+
+    /** How a key value is bound in SQL (MySQL converts it to the key column's character set and collation). */
+    protected String thingKeyParameterSql() {
+        return "?";
+    }
+
+    /**
+     * The lower bound sent for a key range starting at {@code lower} (every key in the range starts with it). On a
+     * plain binary collation, {@code lower} itself; MySQL overrides it for its PAD SPACE comparison.
+     */
+    protected String thingKeyRangeLowerBound(String lower) {
+        return lower;
+    }
+
+    /**
+     * The keyed path's SQL beyond the WHERE (name-column design 2): the marker probe, and the "drive from the keys"
+     * shape (no position or player filter) or the exact COUNT on the key index alone (one family, no other filter).
+     */
+    record KeyedThings(String probeSql, List<Object> probeParams, String driveFromSql, String driveWhereSql,
+                       List<Object> driveParams, String keyCountSql, List<Object> keyCountParams) {
+        boolean drives() {
+            return driveFromSql != null;
+        }
+    }
+
+    private KeyedThings keyedThings(AdvancedQuery query, List<KeyedFamily> families, String outer,
+                                    List<Object> outerParams, boolean otherFilters, String whereAll,
+                                    List<Object> paramsAll) {
+        // The probe (dbm-2243, ThingFilters.matchesRow): a row every family finds possible, where some family is
+        // undecided (its ID marker; or its name marker and no matching key) fails the search. Driven by the marker
+        // keys, which are rare. With every family resolved and no marker key in the dictionary, no row can be
+        // undecided and there is no probe.
+        List<String> markerKeys = new ArrayList<>();
+        List<Long> markerIds = new ArrayList<>();
+        boolean allByIds = true;
+        for (KeyedFamily family : families) {
+            markerKeys.addAll(family.markers());
+            if (!family.byIds()) {
+                allByIds = false;
+                continue;
+            }
+            if (family.resolved().idMarker() != null) markerIds.add(family.resolved().idMarker());
+            if (family.resolved().nameMarker() != null) markerIds.add(family.resolved().nameMarker());
+        }
+        String probeSql = null;
+        List<Object> probeParams = null;
+        if (!allByIds || !markerIds.isEmpty()) {
+            StringBuilder probe = new StringBuilder("SELECT id FROM ").append(logSource(whereAll)).append(whereAll);
+            probeParams = new ArrayList<>(paramsAll);
+            probe.append(" AND id IN (");
+            appendKeySelect(probe, probeParams, query, false);
+            probe.append(" AND ");
+            appendExactNameIds(probe, probeParams, markerKeys, allByIds ? markerIds : null);
+            probe.append(") AND (");
+            boolean first = true;
+            for (KeyedFamily family : families) {
+                boolean byIds = family.byIds();
+                Long idMarker = byIds ? family.resolved().idMarker() : null;
+                if (!byIds || idMarker != null) {
+                    probe.append(first ? "id IN (" : " OR id IN (");
+                    appendKeySelect(probe, probeParams, query, false);
+                    probe.append(" AND ");
+                    appendExactNameIds(probe, probeParams, List.of(family.family().idMarkerKey()),
+                            byIds ? List.of(idMarker) : null);
+                    probe.append(')');
+                    first = false;
+                }
+                Long nameMarker = byIds ? family.resolved().nameMarker() : null;
+                if (family.nameMarker() != null && (!byIds || nameMarker != null)) {
+                    probe.append(first ? "(id IN (" : " OR (id IN (");
+                    appendKeySelect(probe, probeParams, query, false);
+                    probe.append(" AND ");
+                    appendExactNameIds(probe, probeParams, List.of(family.nameMarker()),
+                            byIds ? List.of(nameMarker) : null);
+                    probe.append(") AND id NOT IN (");
+                    appendKeySelect(probe, probeParams, query, false);
+                    probe.append(" AND ");
+                    appendFamilyNameIds(probe, probeParams, family, false);
+                    probe.append("))");
+                    first = false;
+                }
+            }
+            probe.append(") LIMIT 1");
+            probeSql = probe.toString();
+        }
+
+        String driveFrom = null;
+        String driveWhere = null;
+        List<Object> driveParams = null;
+        if ((query.center() == null || query.radius() <= 0) && query.playerName() == null) {
+            // No position or player filter: drive from the first family's keys (a DISTINCT derived table of log
+            // IDs, joined), the other families as IN subqueries.
+            StringBuilder from = new StringBuilder(" JOIN (");
+            driveParams = new ArrayList<>();
+            appendKeySelect(from, driveParams, query, true);
+            from.append(" AND ");
+            appendFamilyNameIds(from, driveParams, families.getFirst(), true);
+            from.append(") d ON id = d.log_id");
+            StringBuilder rest = new StringBuilder(outer);
+            List<Object> restParams = new ArrayList<>(outerParams);
+            for (KeyedFamily family : families.subList(1, families.size())) {
+                appendKeyedFamily(rest, restParams, query, family);
+            }
+            driveParams.addAll(restParams);
+            driveFrom = from.toString();
+            driveWhere = rest.toString();
+        }
+
+        String keyCount = null;
+        List<Object> keyCountParams = null;
+        if (families.size() == 1 && !otherFilters) {
+            // One family and no other filter: the exact count is the number of distinct log IDs on the key index.
+            // The name ids are this server's (its dictionary), so their key rows are this server's rows.
+            StringBuilder count = new StringBuilder("SELECT COUNT(DISTINCT k.log_id) FROM ")
+                    .append(thingKeyTableName()).append(" k WHERE ");
+            keyCountParams = new ArrayList<>();
+            count.append("k.timestamp >= ? AND k.timestamp <= ? AND k.log_id <= ?");
+            keyCountParams.add(query.fromTime());
+            keyCountParams.add(query.throughTime());
+            keyCountParams.add(query.highWaterId());
+            count.append(" AND ");
+            appendFamilyNameIds(count, keyCountParams, families.getFirst(), true);
+            keyCount = count.toString();
+        }
+        return new KeyedThings(probeSql, probeParams == null ? null : List.copyOf(probeParams), driveFrom, driveWhere,
+                driveParams == null ? null : List.copyOf(driveParams), keyCount,
+                keyCountParams == null ? null : List.copyOf(keyCountParams));
+    }
+
+    /**
+     * The keyed path's marker probe: fails the lookup with the data-read failure, as the Java check does, when a
+     * row it would read has an unreadable part the search needs (dbm-2243).
+     */
+    private void probeUnreadableKeys(Connection connection, KeyedThings keyed) throws Exception {
+        try (PreparedStatement probe = connection.prepareStatement(keyed.probeSql())) {
+            int readLimitSeconds = lookupReadTimeLimit(probe);
+            bind(probe, keyed.probeParams());
+            Long found = withActiveReadStatement(probe, readLimitSeconds, () -> {
+                try (ResultSet rs = probe.executeQuery()) {
+                    return rs.next() ? rs.getLong(1) : null;
+                }
+            });
+            if (found != null) {
+                throw EventTrailQueryException.dataReadFailure(new IllegalStateException(
+                        "Stored log row " + found + " has a searchable-name part that cannot be read"));
+            }
+        }
     }
 
     /**
@@ -4748,11 +6622,11 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         return anywhere;
     }
 
-    /** {@code (action_type IN (...) AND (term OR ...))}; the terms only when prefilter is on and they are known. */
+    /** {@code (<the actions> AND (term OR ...))}; the terms only when prefilter is on and they are known. */
     private void appendFamily(StringBuilder where, List<Object> params, List<AuditAction> actions,
                               boolean prefilter, List<String[]> terms) {
-        where.append("(action_type IN (").append(placeholders(actions.size())).append(')');
-        actions.forEach(action -> params.add(action.storageCode()));
+        where.append('(');
+        appendActions(where, params, actions);
         if (prefilter && terms != null && !terms.isEmpty()) {
             where.append(" AND (");
             for (int index = 0; index < terms.size(); index++) {
@@ -4775,9 +6649,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     private void appendExactNamePredicate(StringBuilder where, List<Object> params, LoggedNameFilter name) {
         boolean prefilter = searchSqlUsable;
         String likeTerm = exactNameLikeSql("extra_data");
-        where.append(" AND ((action_type IN (")
-                .append(placeholders(LoggedNameFilter.BINARY_PAYLOAD_ACTIONS.size())).append(')');
-        LoggedNameFilter.BINARY_PAYLOAD_ACTIONS.forEach(action -> params.add(action.storageCode()));
+        where.append(" AND ((");
+        appendActions(where, params, List.copyOf(LoggedNameFilter.BINARY_PAYLOAD_ACTIONS));
         if (prefilter) {
             where.append(" AND (");
             List<String> fragments = name.binaryFieldFragments();
@@ -4788,8 +6661,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             }
             where.append(')');
         }
-        where.append(") OR (action_type = ?");
-        params.add(LoggedNameFilter.ACCESS_PAYLOAD_ACTION.storageCode());
+        where.append(") OR (");
+        appendActions(where, params, List.of(LoggedNameFilter.ACCESS_PAYLOAD_ACTION));
         if (prefilter) {
             where.append(" AND ").append(likeTerm);
             params.add(literalLikePattern(name.accessPayloadNeedle()));
@@ -4952,7 +6825,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 outcome = RetentionResult.Outcome.BUDGET_EXHAUSTED;
                 break;
             }
-            DeleteParts delete = buildRetentionDeleteBatchQuery(
+            ReadParts select = buildRetentionSelectBatchQuery(
                     cutoffTimestamp, pace.batchSize());
             int deleted = 0;
             boolean committed = false;
@@ -4960,26 +6833,55 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                  MutationScope mutation = beginMutation(MutationKind.RETENTION, deadlineNanos);
                  Connection connection = connection()) {
                 mutation.enterNative();
-                PreparedStatement statement = connection.prepareStatement(delete.sql());
-                try (statement) {
-                    operation.statement.register(statement);
-                    statement.setQueryTimeout(EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get());
-                    bind(statement, delete.params());
-                    // A join may have arrived while mutation admission or the pool borrow waited.
-                    // This is the final batch-admission point; admitted finite SQL is allowed to settle.
-                    if (!mayStartBatch.getAsBoolean()) {
-                        outcome = RetentionResult.Outcome.YIELDED;
-                        break;
+                int timeoutSeconds = EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get();
+                boolean autoCommit = connection.getAutoCommit();
+                // Name-column design 3: the batch's IDs, then their keys, then the rows by the same IDs, in one
+                // transaction, so no key outlives its row and no row is deleted without its keys.
+                connection.setAutoCommit(false);
+                try {
+                    List<Long> ids = new ArrayList<>();
+                    PreparedStatement statement = connection.prepareStatement(select.sql());
+                    try (statement) {
+                        operation.statement.register(statement);
+                        statement.setQueryTimeout(timeoutSeconds);
+                        bind(statement, select.params());
+                        // A join may have arrived while mutation admission or the pool borrow waited.
+                        // This is the final batch-admission point; admitted finite SQL is allowed to settle.
+                        if (!mayStartBatch.getAsBoolean()) {
+                            outcome = RetentionResult.Outcome.YIELDED;
+                            break;
+                        }
+                        try (ResultSet batchRows = statement.executeQuery()) {
+                            while (batchRows.next()) ids.add(batchRows.getLong(1));
+                        }
+                    } finally {
+                        operation.statement.clear(statement);
                     }
-                    deleted = statement.executeUpdate();
+                    if (!ids.isEmpty()) {
+                        executeRetentionDelete(connection, operation.statement, buildRetentionKeyDelete(ids),
+                                timeoutSeconds);
+                        deleted = executeRetentionDelete(connection, operation.statement,
+                                buildRetentionRowDelete(ids), timeoutSeconds);
+                    }
+                    connection.commit();
                     committed = true;
                     markDatabaseSuccess();
+                } catch (SQLException | RuntimeException batchFailure) {
+                    if (!committed) {
+                        try {
+                            connection.rollback();
+                        } catch (SQLException rollbackFailure) {
+                            batchFailure.addSuppressed(rollbackFailure);
+                        }
+                    }
+                    throw batchFailure;
                 } finally {
-                    operation.statement.clear(statement);
+                    // The pool also restores the mode when the connection returns; a failure here after the commit
+                    // reaches the catch below, which keeps the committed count.
+                    connection.setAutoCommit(autoCommit);
                 }
             } catch (Exception failure) {
-                // executeUpdate returning under auto-commit means this finite batch
-                // committed. Cleanup/close failures must not erase that count.
+                // A confirmed commit keeps this finite batch's count. Cleanup/close failures must not erase it.
                 if (committed) {
                     deletedTotal += deleted;
                     onRetentionBatchCommitted(deleted);
@@ -5264,16 +7166,19 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         return List.copyOf(missing);
     }
 
-    private void appendServerFilter(StringBuilder sql, List<Object> params) {
+    /** {@code <qualifier>server_ref = <this server's id> AND } on a backend with a server column (DB size A). */
+    private void appendServerFilter(StringBuilder sql, List<Object> params, String qualifier) {
         if (usesServerIdColumn()) {
-            sql.append("server_id = ? AND ");
-            params.add(serverId);
+            sql.append(qualifier).append("server_ref = ");
+            appendServerRefValue(sql, params);
+            sql.append(" AND ");
         }
     }
 
+    /** A full row read: the log row's own columns and its list texts, under their old column names. */
     private StringBuilder selectBase() {
-        return new StringBuilder("SELECT timestamp, action_type, player_uuid, player_name, world, pos_x, pos_y, pos_z, block_state, extra_data FROM ")
-                .append(tableName());
+        return new StringBuilder("SELECT lg.timestamp, a.action_type, p.player_uuid, p.player_name, w.world, lg.pos_x,"
+                + " lg.pos_y, lg.pos_z, b.block_state, lg.extra_data FROM ").append(allListsSource());
     }
 
     private static String placeholders(int count) {
@@ -5309,16 +7214,58 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
     }
 
-    DeleteParts buildRetentionDeleteBatchQuery(long cutoffTimestamp, int batchSize) {
+    /**
+     * The IDs of the next retention batch: this server's oldest rows before the cutoff, oldest first, at most
+     * {@code batchSize}. One plain SELECT serves every backend (MySQL included: no LIMIT inside a subquery).
+     */
+    ReadParts buildRetentionSelectBatchQuery(long cutoffTimestamp, int batchSize) {
         if (batchSize <= 0) throw new IllegalArgumentException("Retention batch size must be positive");
-        StringBuilder sql = new StringBuilder("DELETE FROM ").append(tableName())
-                .append(" WHERE id IN (SELECT id FROM ").append(tableName()).append(" WHERE ");
+        StringBuilder sql = new StringBuilder("SELECT id FROM ").append(tableName()).append(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params);
-        sql.append("timestamp < ? ORDER BY timestamp ASC, id ASC LIMIT ?)");
+        appendServerFilter(sql, params, "");
+        sql.append("timestamp < ? ORDER BY timestamp ASC, id ASC LIMIT ?");
         params.add(cutoffTimestamp);
         params.add(batchSize);
+        return new ReadParts(sql.toString(), List.copyOf(params));
+    }
+
+    /**
+     * Deletes the key rows of a retention batch's rows. The IDs were selected from this server's rows and a log ID
+     * is unique across servers, so the key table (which has no server column) is scoped by them alone.
+     */
+    DeleteParts buildRetentionKeyDelete(List<Long> ids) {
+        return deleteByIds(thingKeyTableName(), "log_id", ids, false);
+    }
+
+    /** Deletes a retention batch's rows by the same IDs. */
+    DeleteParts buildRetentionRowDelete(List<Long> ids) {
+        return deleteByIds(tableName(), "id", ids, true);
+    }
+
+    private DeleteParts deleteByIds(String table, String idColumn, List<Long> ids, boolean serverScoped) {
+        if (ids.isEmpty() || ids.size() > RETENTION_DELETE_BATCH_SIZE) {
+            throw new IllegalArgumentException("Retention batch must hold 1 to " + RETENTION_DELETE_BATCH_SIZE
+                    + " IDs");
+        }
+        StringBuilder sql = new StringBuilder("DELETE FROM ").append(table).append(" WHERE ");
+        List<Object> params = new ArrayList<>(ids.size() + 1);
+        if (serverScoped) appendServerFilter(sql, params, "");
+        sql.append(idColumn).append(" IN (").append(placeholders(ids.size())).append(')');
+        params.addAll(ids);
         return new DeleteParts(sql.toString(), List.copyOf(params));
+    }
+
+    private static int executeRetentionDelete(Connection connection, WriteOperation operation, DeleteParts delete,
+                                              int timeoutSeconds) throws SQLException {
+        PreparedStatement statement = connection.prepareStatement(delete.sql());
+        try (statement) {
+            operation.register(statement);
+            statement.setQueryTimeout(timeoutSeconds);
+            bind(statement, delete.params());
+            return statement.executeUpdate();
+        } finally {
+            operation.clear(statement);
+        }
     }
 
     private <T> T runRead(CheckedSupplier<T> supplier) {
@@ -5478,6 +7425,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             return;
         }
 
+        // Advisor condition C3: the database may come back as another one (restored or replaced), so no id read
+        // before the outage is used after it.
+        forgetCachedIds();
         long now = System.currentTimeMillis();
         synchronized (outageLogLock) {
             if (outageStartedAt < 0L) outageStartedAt = now;
@@ -6760,15 +8710,22 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     /**
      * {@code textCheck}: T31-R4 text filters decided in Java after SQL; {@code nameCheck}: the {@code name:}
      * filter, always decided in Java after its SQL prefilter. Both null when SQL decides every row.
+     * {@code keyedFamilies}: the thing filters decided on the stored keys (null when none), so the lookup can resolve
+     * them on the names dictionary and build the WHERE again with their ids.
      */
     record WhereParts(String sql, List<Object> params, SearchFold.TextCheck textCheck, LoggedNameFilter nameCheck,
-                      ThingFilters thingCheck) {
+                      ThingFilters thingCheck, KeyedThings keyed, List<KeyedFamily> keyedFamilies) {
         WhereParts(String sql, List<Object> params, SearchFold.TextCheck textCheck) {
-            this(sql, params, textCheck, null, null);
+            this(sql, params, textCheck, null, null, null, null);
         }
 
         WhereParts(String sql, List<Object> params, SearchFold.TextCheck textCheck, LoggedNameFilter nameCheck) {
-            this(sql, params, textCheck, nameCheck, null);
+            this(sql, params, textCheck, nameCheck, null, null, null);
+        }
+
+        WhereParts(String sql, List<Object> params, SearchFold.TextCheck textCheck, LoggedNameFilter nameCheck,
+                   ThingFilters thingCheck) {
+            this(sql, params, textCheck, nameCheck, thingCheck, null, null);
         }
 
         /** True when SQL alone cannot decide the rows and {@link #executeJavaCheckedQuery} must check each one. */

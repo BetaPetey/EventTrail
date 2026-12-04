@@ -20,10 +20,12 @@ public record AuditAttribution(
     public static final String ENVIRONMENT_STORAGE_ID = "ENVIRONMENT";
 
     /**
-     * Largest indexed name a new row stores, in UTF-16 units: the player_name column holds 255 characters on
-     * every backend (F1). The restore path keeps the record's wider bound, so older stored rows still decode.
+     * Largest indexed name a new row stores, in UTF-16 units: the players list's player_name column holds 512
+     * characters on every backend (Owner C4 B; own check M2), and 512 UTF-16 units are never more than 512
+     * characters, so a captured name is never shortened again by the list. It equals the record's own bound
+     * (AuditText, 512), so the restore path, which does not call {@link #indexedName}, keeps the same text.
      */
-    public static final int MAX_INDEXED_NAME_CHARS = 255;
+    public static final int MAX_INDEXED_NAME_CHARS = 512;
 
     public AuditAttribution {
         indexedParty = Objects.requireNonNull(indexedParty, "indexedParty");
@@ -84,7 +86,7 @@ public record AuditAttribution(
 
     /**
      * The name a new row indexes: unchanged when it has at most {@link #MAX_INDEXED_NAME_CHARS} UTF-16 units,
-     * otherwise at most 252 units of whole characters followed by "...". Deterministic and idempotent, so
+     * otherwise at most 509 units of whole characters followed by "...". Deterministic and idempotent, so
      * capture, encode and decode agree. Every capture-time {@link IndexedParty} construction must call it;
      * the restore path must not, so a stored row decodes with the name it was written with.
      */
@@ -94,7 +96,7 @@ public record AuditAttribution(
 
     /**
      * Whether an indexed name matches the full name a payload carries: equal, or equal to that name's cut
-     * ({@link #indexedName}). For every name of at most 255 units this is plain equality.
+     * ({@link #indexedName}). For every name of at most 512 units this is plain equality.
      */
     public static boolean sameIndexedName(String indexed, String payloadName) {
         if (indexed == null) return false;

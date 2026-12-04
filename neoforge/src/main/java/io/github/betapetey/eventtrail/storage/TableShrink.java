@@ -17,7 +17,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * The admin-started table shrink after a purge: SQLite {@code VACUUM}, MySQL {@code OPTIMIZE TABLE}, PostgreSQL
- * {@code VACUUM FULL}. Fixed SQL only, run on the retention worker; never on the server thread and never an
+ * {@code VACUUM FULL}, each on the log table and then its searchable-name key table (SQLite's VACUUM covers the whole
+ * file). Fixed SQL only, run on the retention worker; never on the server thread and never an
  * operator SQL endpoint. Plain VACUUM keeps the file's vacuum mode and page layout: no conversion of any kind.
  *
  * <p>While the table is locked, the writer's ordinary retries hold new records in memory and then in the disk
@@ -179,22 +180,26 @@ public final class TableShrink {
      * innodb_online_alter_log_max_size. Needed: twice the table's data and index size plus that log limit.
      */
     private static Plan planMySql(AbstractJdbcStorage storage) throws SQLException {
-        String table = storage.tableName();
+        // Name-column design 3: the log table and its searchable-name key table shrink together.
+        String[] tables = {storage.tableName(), storage.thingKeyTableName()};
         return storage.withCoordinatedMaintenance(System.nanoTime() + ADMISSION_WAIT_NANOS, (connection, statement) -> {
             // The size columns are otherwise cached for up to a day; a session value needs no privilege.
             statement.execute("SET SESSION information_schema_stats_expiry = 0");
             try {
-                String engine;
-                long data;
-                long index;
-                try (PreparedStatement sizes = connection.prepareStatement("SELECT ENGINE, DATA_LENGTH, INDEX_LENGTH "
-                        + "FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?")) {
-                    sizes.setString(1, table);
-                    try (ResultSet row = sizes.executeQuery()) {
-                        if (!row.next()) return Plan.refuse(Backend.MYSQL, "the EventTrail table was not found");
-                        engine = row.getString(1);
-                        data = row.getLong(2);
-                        index = row.getLong(3);
+                String engine = "InnoDB";
+                long data = 0L;
+                long index = 0L;
+                for (String table : tables) {
+                    try (PreparedStatement sizes = connection.prepareStatement("SELECT ENGINE, DATA_LENGTH, "
+                            + "INDEX_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+                            + "AND TABLE_NAME = ?")) {
+                        sizes.setString(1, table);
+                        try (ResultSet row = sizes.executeQuery()) {
+                            if (!row.next()) return Plan.refuse(Backend.MYSQL, notFound(storage, table));
+                            if (!"InnoDB".equalsIgnoreCase(row.getString(1))) engine = row.getString(1);
+                            data = Math.addExact(data, Math.max(0L, row.getLong(2)));
+                            index = Math.addExact(index, Math.max(0L, row.getLong(3)));
+                        }
                     }
                 }
                 long filePerTable;
@@ -227,24 +232,35 @@ public final class TableShrink {
      * new copy also passes through the write-ahead log. Needed: twice pg_total_relation_size.
      */
     private static Plan planPostgreSql(AbstractJdbcStorage storage) throws SQLException {
-        String table = storage.tableName();
+        // Name-column design 3: the log table and its searchable-name key table shrink together.
+        String[] tables = {storage.tableName(), storage.thingKeyTableName()};
         return storage.withCoordinatedMaintenance(System.nanoTime() + ADMISSION_WAIT_NANOS, (connection, statement) -> {
-            try (PreparedStatement sizes = connection.prepareStatement("SELECT pg_total_relation_size(c.oid), "
-                    + "pg_has_role(current_user, c.relowner, 'USAGE') FROM pg_class c WHERE c.oid = to_regclass(?)")) {
-                sizes.setString(1, table);
-                try (ResultSet row = sizes.executeQuery()) {
-                    if (!row.next()) return Plan.refuse(Backend.POSTGRESQL, "the EventTrail table was not found");
-                    long total = row.getLong(1);
-                    if (!row.getBoolean(2)) {
-                        return Plan.refuse(Backend.POSTGRESQL, "the database user EventTrail uses does not own the "
-                                + "EventTrail table, so VACUUM FULL would skip it");
+            long total = 0L;
+            for (String table : tables) {
+                try (PreparedStatement sizes = connection.prepareStatement("SELECT pg_total_relation_size(c.oid), "
+                        + "pg_has_role(current_user, c.relowner, 'USAGE') FROM pg_class c "
+                        + "WHERE c.oid = to_regclass(?)")) {
+                    sizes.setString(1, table);
+                    try (ResultSet row = sizes.executeQuery()) {
+                        if (!row.next()) return Plan.refuse(Backend.POSTGRESQL, notFound(storage, table));
+                        total = Math.addExact(total, Math.max(0L, row.getLong(1)));
+                        if (!row.getBoolean(2)) {
+                            return Plan.refuse(Backend.POSTGRESQL, "the database user EventTrail uses does not own "
+                                    + "the EventTrail " + (table.equals(storage.tableName()) ? "table"
+                                    : "searchable-name table") + ", so VACUUM FULL would skip it");
+                        }
                     }
-                    long needed = Math.multiplyExact(2L, Math.max(0L, total));
-                    return new Plan(Backend.POSTGRESQL, null, total, needed, OptionalLong.empty(), 0L,
-                            OptionalLong.empty(), "pg_total_relation_size (table, indexes and TOAST)");
                 }
             }
+            long needed = Math.multiplyExact(2L, total);
+            return new Plan(Backend.POSTGRESQL, null, total, needed, OptionalLong.empty(), 0L,
+                    OptionalLong.empty(), "pg_total_relation_size (tables, indexes and TOAST)");
         });
+    }
+
+    private static String notFound(AbstractJdbcStorage storage, String table) {
+        return table.equals(storage.tableName()) ? "the EventTrail table was not found"
+                : "the EventTrail searchable-name table was not found";
     }
 
     // ---- run --------------------------------------------------------------------------------------------------------
@@ -268,8 +284,11 @@ public final class TableShrink {
         } catch (SQLException | RuntimeException failure) {
             // A stopped VACUUM can leave a long write-ahead log; empty it as after a finished one (best effort).
             if (now.backend() == Backend.SQLITE) truncateLog((SQLiteStorage) storage);
-            // Each backend's shrink is one statement that commits whole or not at all: the table is as it was.
-            return new Result(false, now.tableBytes(), -1L, "the database stopped it and kept the table as it was ("
+            // Each shrink statement commits whole or not at all. SQLite's one VACUUM covers the whole file; MySQL and
+            // PostgreSQL rebuild the log table and then the key table, so a stop leaves each unfinished table as it was.
+            String kept = now.backend() == Backend.SQLITE ? "kept the table as it was"
+                    : "kept each table it had not finished as it was";
+            return new Result(false, now.tableBytes(), -1L, "the database stopped it and " + kept + " ("
                     + EventTrailDiagnostics.safeFailureSummary(failure)
                     + (failure instanceof SQLException sql ? ", error code " + sql.getErrorCode() : "") + ")");
         }
@@ -323,24 +342,27 @@ public final class TableShrink {
     }
 
     private static void runMySql(AbstractJdbcStorage storage) throws SQLException {
-        String table = storage.tableName();
+        // Name-column design 3: the log table, then its searchable-name key table, one rebuild each.
+        String[] tables = {storage.tableName(), storage.thingKeyTableName()};
         storage.withCoordinatedMaintenance(System.nanoTime() + ADMISSION_WAIT_NANOS, (connection, statement) -> {
             insideLockForTest.accept(connection);
             int network = connection.getNetworkTimeout();
             statement.execute("SET SESSION lock_wait_timeout = " + LOCK_WAIT_SECONDS);
             connection.setNetworkTimeout(Runnable::run, SHRINK_NETWORK_TIMEOUT_MILLIS);
             try {
-                String status = null;
-                String error = null;
-                try (ResultSet rows = statement.executeQuery("OPTIMIZE TABLE " + table)) {
-                    while (rows.next()) {
-                        String type = rows.getString("Msg_type");
-                        if ("error".equalsIgnoreCase(type) && error == null) error = rows.getString("Msg_text");
-                        if ("status".equalsIgnoreCase(type)) status = rows.getString("Msg_text");
+                for (String table : tables) {
+                    String status = null;
+                    String error = null;
+                    try (ResultSet rows = statement.executeQuery("OPTIMIZE TABLE " + table)) {
+                        while (rows.next()) {
+                            String type = rows.getString("Msg_type");
+                            if ("error".equalsIgnoreCase(type) && error == null) error = rows.getString("Msg_text");
+                            if ("status".equalsIgnoreCase(type)) status = rows.getString("Msg_text");
+                        }
                     }
-                }
-                if (error != null || !"OK".equalsIgnoreCase(status)) {
-                    throw new SQLException("OPTIMIZE TABLE did not finish: " + (error != null ? error : status));
+                    if (error != null || !"OK".equalsIgnoreCase(status)) {
+                        throw new SQLException("OPTIMIZE TABLE did not finish: " + (error != null ? error : status));
+                    }
                 }
             } finally {
                 restore(connection, network, statement, "SET SESSION lock_wait_timeout = DEFAULT");
@@ -350,18 +372,22 @@ public final class TableShrink {
     }
 
     private static void runPostgreSql(AbstractJdbcStorage storage) throws SQLException {
-        String table = storage.tableName();
+        // Name-column design 3: the log table, then its searchable-name key table, one rebuild each.
+        String[] tables = {storage.tableName(), storage.thingKeyTableName()};
         storage.withCoordinatedMaintenance(System.nanoTime() + ADMISSION_WAIT_NANOS, (connection, statement) -> {
             insideLockForTest.accept(connection);
             int network = connection.getNetworkTimeout();
             statement.execute("SET lock_timeout = '" + LOCK_WAIT_SECONDS + "s'");
             connection.setNetworkTimeout(Runnable::run, SHRINK_NETWORK_TIMEOUT_MILLIS);
             try {
-                statement.execute("VACUUM FULL " + table);
-                SQLWarning warning = statement.getWarnings();
-                if (warning != null) {
-                    // For example "skipping ... only table or database owner can vacuum it": nothing was rebuilt.
-                    throw new SQLException("VACUUM FULL reported a warning (" + warning.getSQLState() + ")");
+                for (String table : tables) {
+                    statement.clearWarnings();
+                    statement.execute("VACUUM FULL " + table);
+                    SQLWarning warning = statement.getWarnings();
+                    if (warning != null) {
+                        // For example "skipping ... only table or database owner can vacuum it": nothing was rebuilt.
+                        throw new SQLException("VACUUM FULL reported a warning (" + warning.getSQLState() + ")");
+                    }
                 }
             } finally {
                 restore(connection, network, statement, "RESET lock_timeout");

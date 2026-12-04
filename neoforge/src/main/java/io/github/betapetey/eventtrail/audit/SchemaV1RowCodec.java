@@ -42,10 +42,7 @@ public final class SchemaV1RowCodec {
 
         AuditAction action = AuditAction.fromStorageCode(row.actionCode())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown schema-v1 action code"));
-        ResourceLocation dimension = ResourceLocation.tryParse(row.dimensionId());
-        if (dimension == null || !dimension.toString().equals(row.dimensionId())) {
-            throw new IllegalArgumentException("Stored dimension identity is invalid or noncanonical");
-        }
+        ResourceLocation dimension = storedDimension(row.dimensionId());
         if (row.subjectIdentity() == null || row.subjectIdentity().isBlank()) {
             throw new IllegalArgumentException("Stored subject identity is missing");
         }
@@ -69,8 +66,18 @@ public final class SchemaV1RowCodec {
                 dimension, new net.minecraft.core.BlockPos(row.x(), row.y(), row.z()));
         if (projection.exactLocation() != null
                 && !projection.exactLocation().equals(location)) {
-            throw new IllegalArgumentException(
-                    "Stored location conflicts with its typed evidence payload");
+            AuditLocation exact = projection.exactLocation();
+            // Owner C4 B: a dimension id over the world column's cap is stored shortened and marked; the payload's
+            // own location still names it in full, so that one is used when it shortens to the stored text.
+            if (StoredListText.isShortened(row.dimensionId())
+                    && exact.position().equals(location.position())
+                    && StoredListText.fitCharacters(exact.dimensionId().toString(), StoredListText.WORLD_CHARS)
+                    .equals(row.dimensionId())) {
+                location = exact;
+            } else {
+                throw new IllegalArgumentException(
+                        "Stored location conflicts with its typed evidence payload");
+            }
         }
         if (projection.occurrenceConstraint() != null
                 && !projection.occurrenceConstraint().permits(row.timestamp())) {
@@ -88,6 +95,23 @@ public final class SchemaV1RowCodec {
                 location,
                 subject,
                 evidence);
+    }
+
+    /**
+     * The stored dimension id as a resource location: canonical, as every dimension id is written. A dimension id
+     * over the world column's cap is stored shortened and marked ({@link StoredListText}, Owner C4 B): it keeps its
+     * namespace and the mark uses only path characters, so it parses as itself; only when the namespace alone was
+     * longer than the cap (the kept beginning has no ':') is it read as {@code eventtrail:<stored text>}. Anything
+     * else is refused as before.
+     */
+    static ResourceLocation storedDimension(String stored) {
+        ResourceLocation dimension = ResourceLocation.tryParse(stored);
+        if (dimension != null && dimension.toString().equals(stored)) return dimension;
+        if (StoredListText.isShortened(stored) && stored.indexOf(':') < 0) {
+            ResourceLocation marked = ResourceLocation.tryBuild("eventtrail", stored);
+            if (marked != null) return marked;
+        }
+        throw new IllegalArgumentException("Stored dimension identity is invalid or noncanonical");
     }
 
     public static long retainedBytes(SchemaV1Row row) {

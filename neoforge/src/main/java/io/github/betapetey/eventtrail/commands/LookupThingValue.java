@@ -15,7 +15,9 @@ import java.util.function.Predicate;
  *   <li>Members are split on commas outside quotes; an empty member is refused.</li>
  *   <li>An unquoted member is an ID: lowercase, {@code namespace:path} or {@code path}, {@code *} allowed. Any other
  *   unquoted member is refused with a hint to quote it as a name.</li>
- *   <li>A member in "..." or '...' is a name: the whole name, ignoring case ({@link ThingFilter#foldName}).</li>
+ *   <li>A member in "..." or '...' is a name: the whole name, ignoring case ({@link ThingFilter#foldName}); a name
+ *   longer than {@link ThingFilter#MAX_NAME_CODE_POINTS} folded characters is refused (a name key holds no
+ *   more).</li>
  *   <li>{@code mod:} members are literal mod IDs only: lowercase, no {@code *}, no quotes.</li>
  * </ul>
  *
@@ -66,8 +68,18 @@ final class LookupThingValue {
             if (member.quoted() && ThingFilter.foldName(member.value()).isEmpty()) {
                 return failure(key + ": has an empty name in quotes.");
             }
+            if (member.quoted() && foldedLength(member.value()) > ThingFilter.MAX_NAME_CODE_POINTS) {
+                return failure(key + ": has a name in quotes longer than " + ThingFilter.MAX_NAME_CODE_POINTS
+                        + " characters. Shorten the name.");
+            }
         }
         return split;
+    }
+
+    /** A quoted value's length as the name filter compares it: folded, in code points. */
+    private static int foldedLength(String value) {
+        String folded = ThingFilter.foldName(value);
+        return folded.codePointCount(0, folded.length());
     }
 
     /**

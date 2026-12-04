@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.storage;
 import com.zaxxer.hikari.HikariConfig;
 import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.audit.ProductionAuditPayloadCodec;
+import io.github.betapetey.eventtrail.audit.StoredListText;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -25,6 +26,17 @@ public final class MySqlStorage extends AbstractJdbcStorage {
             FROM INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?
             """;
+    static final String THING_KEY_COLLATION_SQL = """
+            SELECT COLLATION_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'thing_key'
+            """;
+    /**
+     * The dictionary key's collation (Owner 1:05 AM 12-03): utf8mb4_0900_bin compares by code point and is NO PAD,
+     * so case, accents and trailing spaces all count; utf8mb4_bin would ignore trailing spaces (PAD SPACE). In
+     * MySQL Server since 8.0.17; EventTrail needs 8.4 or newer.
+     */
+    static final String THING_KEY_COLLATION = "utf8mb4_0900_bin";
     private static final String TABLE_CONTRACT_SQL = """
             SELECT t.ENGINE, c.DATA_TYPE, c.IS_NULLABLE, c.EXTRA
             FROM INFORMATION_SCHEMA.TABLES t
@@ -32,13 +44,29 @@ public final class MySqlStorage extends AbstractJdbcStorage {
               ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
             WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = ? AND c.COLUMN_NAME = 'id'
             """;
+    /**
+     * DB size A: the log row's list ids. One player index serves both the UUID and the name lookups (a player's
+     * entries are found in the player list first). On MySQL the player index also holds the action after the time,
+     * so a player's entries of chosen actions are counted from the index alone, and the position index also holds
+     * the time, so an area search over a time window is counted from the index alone instead of reading every row
+     * of the area. Each keeps the old index's columns as its leading columns, so every lookup the old one served it
+     * serves too.
+     */
     static final List<IndexSpec> REQUIRED_INDEXES = List.of(
-            indexSpec("idx_eventtrail_server_time", "server_id", "timestamp"),
-            indexSpec("idx_eventtrail_server_world_time", "server_id", "world", "timestamp"),
-            indexSpec("idx_eventtrail_server_pos", "server_id", "world", "pos_x", "pos_y", "pos_z"),
-            indexSpec("idx_eventtrail_server_player_uuid", "server_id", "player_uuid"),
-            indexSpec("idx_eventtrail_server_player_name_time", "server_id", "player_name", "timestamp"),
-            indexSpec("idx_eventtrail_server_action_time", "server_id", "action_type", "timestamp"));
+            indexSpec("idx_eventtrail_server_time", "server_ref", "timestamp"),
+            indexSpec("idx_eventtrail_server_world_time", "server_ref", "world_ref", "timestamp"),
+            indexSpec("idx_eventtrail_server_pos_time",
+                    "server_ref", "world_ref", "pos_x", "pos_y", "pos_z", "timestamp"),
+            indexSpec("idx_eventtrail_server_player_time_action",
+                    "server_ref", "player_ref", "timestamp", "action_ref"),
+            indexSpec("idx_eventtrail_server_action_time", "server_ref", "action_ref", "timestamp"));
+    /** Every list text column's collation (DB size A, Owner 1:04 AM 12-03): byte for byte, NO PAD. */
+    static final String LIST_TEXT_COLLATION = THING_KEY_COLLATION;
+    private static final String LIST_COLUMN_COLLATION_SQL = """
+            SELECT COLLATION_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?
+            """;
     private final String host;
     private final int port;
     private final String database;
@@ -160,6 +188,38 @@ public final class MySqlStorage extends AbstractJdbcStorage {
                 }
             }
         }
+    }
+
+    /** Advisor MINOR-2: the read-only probe for the collation every EventTrail text column uses. */
+    static final String COLLATION_PROBE_SQL =
+            "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLLATIONS WHERE COLLATION_NAME = ?";
+    static final String MISSING_COLLATION_MESSAGE = "EventTrail cannot use this MySQL server: it does not have the "
+            + THING_KEY_COLLATION + " collation that EventTrail's tables need (MySQL 8.0.17 and newer have it;"
+            + " EventTrail needs MySQL 8.4 or newer). Nothing was created. EventTrail storage stays off.";
+    static final String PARTIAL_SCHEMA_ADVICE = " EventTrail storage stays off. MySQL cannot undo a table it has"
+            + " made, so an interrupted first start can leave some EventTrail tables behind: drop every table whose"
+            + " name starts with eventtrail_ in this database (only if it holds no records you need), or start"
+            + " EventTrail with a new, empty database.";
+
+    /**
+     * Advisor MINOR-2: before the first CREATE of a fresh install, check the server has utf8mb4_0900_bin. A server
+     * without it (MySQL before 8.0.17, MariaDB) would otherwise fail at the first table that names it, after MySQL
+     * had already kept the tables made before it (DDL commits at once), and every later start would then be refused
+     * as a partial schema.
+     */
+    @Override
+    protected void checkBeforeFreshSchema(Connection connection) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(COLLATION_PROBE_SQL)) {
+            statement.setString(1, THING_KEY_COLLATION);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next() || result.getLong(1) < 1) throw new SQLException(MISSING_COLLATION_MESSAGE);
+            }
+        }
+    }
+
+    @Override
+    protected String partialSchemaAdvice() {
+        return PARTIAL_SCHEMA_ADVICE;
     }
 
     static int configuredSocketTimeoutMillis() {
@@ -363,19 +423,141 @@ public final class MySqlStorage extends AbstractJdbcStorage {
         return """
                 CREATE TABLE IF NOT EXISTS eventtrail_logs (
                     id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                    server_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+                    server_ref INT NOT NULL,
                     timestamp BIGINT NOT NULL,
-                    action_type VARCHAR(64) NOT NULL,
-                    player_uuid VARCHAR(64) NOT NULL,
-                    player_name VARCHAR(255) NOT NULL,
-                    world VARCHAR(255) NOT NULL,
+                    action_ref SMALLINT NOT NULL,
+                    player_ref INT NOT NULL,
+                    world_ref INT NOT NULL,
                     pos_x INT NOT NULL,
                     pos_y INT NOT NULL,
                     pos_z INT NOT NULL,
-                    block_state TEXT NULL,
+                    block_ref INT NULL,
                     extra_data LONGTEXT NULL
                 ) ENGINE=InnoDB
                 """;
+    }
+
+    /**
+     * DB size A: each list's exact form. Every text column is utf8mb4 with {@link #LIST_TEXT_COLLATION} (byte for
+     * byte, NO PAD), as long as {@link StoredListText}'s caps (Owner C4 B; a longer text is stored shortened and
+     * marked, never refused). InnoDB's unique keys count 4 bytes per utf8mb4 character, at most 3072 bytes per key:
+     * players (server_ref 4 + player_uuid 64x4+2 + player_name 512x4+2) = 2312 bytes, worlds (4 + 512x4+2) = 2054
+     * bytes. The block list is unique on the SHA-256 of its text, so block_state is in no key: MEDIUMTEXT (16 MiB,
+     * stored off the row, so the 65 535-byte row limit is not touched) holds the 1 MiB cap, which is a backstop only:
+     * the 256 KiB single-entry limit at admission is reached first (own check M3).
+     */
+    @Override
+    protected String createListTableSql(LogList list) {
+        String text = " CHARACTER SET utf8mb4 COLLATE " + LIST_TEXT_COLLATION + " NOT NULL";
+        String server = "server_ref INT NOT NULL, ";
+        String body = switch (list) {
+            case SERVER -> "server_ref INT NOT NULL AUTO_INCREMENT, server_id VARCHAR("
+                    + StoredListText.SERVER_ID_CHARS + ")" + text
+                    + ", PRIMARY KEY (server_ref), UNIQUE KEY uq_eventtrail_servers (server_id)";
+            case ACTION -> "action_ref SMALLINT NOT NULL AUTO_INCREMENT, action_type VARCHAR("
+                    + StoredListText.ACTION_CHARS + ")" + text
+                    + ", PRIMARY KEY (action_ref), UNIQUE KEY uq_eventtrail_actions (action_type)";
+            case PLAYER -> "player_ref INT NOT NULL AUTO_INCREMENT, " + server + "player_uuid VARCHAR("
+                    + StoredListText.PLAYER_UUID_CHARS + ")" + text
+                    + ", player_name VARCHAR(" + StoredListText.PLAYER_NAME_CHARS + ")" + text
+                    + ", PRIMARY KEY (player_ref),"
+                    + " UNIQUE KEY uq_eventtrail_players (server_ref, player_uuid, player_name)";
+            case WORLD -> "world_ref INT NOT NULL AUTO_INCREMENT, " + server + "world VARCHAR("
+                    + StoredListText.WORLD_CHARS + ")" + text
+                    + ", PRIMARY KEY (world_ref), UNIQUE KEY uq_eventtrail_worlds (server_ref, world)";
+            case BLOCK -> "block_ref INT NOT NULL AUTO_INCREMENT, " + server + "block_hash BINARY(32) NOT NULL,"
+                    + " block_state MEDIUMTEXT" + text + ", PRIMARY KEY (block_ref),"
+                    + " UNIQUE KEY uq_eventtrail_blocks (server_ref, block_hash)";
+        };
+        return "CREATE TABLE IF NOT EXISTS " + listTableName(list) + " (" + body + ") ENGINE=InnoDB";
+    }
+
+    /** A list text in the list column's own character set and collation (as {@link #thingKeyParameterSql}). */
+    @Override
+    protected String listTextParameterSql() {
+        return "CONVERT(? USING utf8mb4) COLLATE " + LIST_TEXT_COLLATION;
+    }
+
+    /** Insert-if-absent: changes nothing on a duplicate and, unlike INSERT IGNORE, still reports every other error. */
+    @Override
+    protected String listInsertConflictSql(LogList list) {
+        return " ON DUPLICATE KEY UPDATE " + list.idColumn + " = " + list.idColumn;
+    }
+
+    /** DB size A: a list text column must be {@link #LIST_TEXT_COLLATION}; anything else is refused, never changed. */
+    @Override
+    protected void validateListColumnCollation(Connection connection, String schema, String table, String column)
+            throws SQLException {
+        String collation;
+        try (PreparedStatement statement = connection.prepareStatement(LIST_COLUMN_COLLATION_SQL)) {
+            statement.setString(1, table);
+            statement.setString(2, column);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("EventTrail MySQL name list column metadata is unavailable.");
+                }
+                collation = result.getString("COLLATION_NAME");
+                if (result.next()) {
+                    throw new SQLException("EventTrail MySQL name list column metadata is ambiguous.");
+                }
+            }
+        }
+        if (!LIST_TEXT_COLLATION.equalsIgnoreCase(collation)) {
+            throw new SQLException(listCollationMessage(table, column, collation, LIST_TEXT_COLLATION));
+        }
+    }
+
+    /**
+     * The names dictionary (schema version 2, ids addendum A): {@code thing_key} in utf8mb4_0900_bin
+     * ({@link #THING_KEY_COLLATION}), so equality, ranges and the unique key go by code point with no padding; one
+     * ID per (server, key). Advisor condition C2: {@code server_id} is utf8mb4_0900_bin too (NO PAD), like the six
+     * list columns, so "Survival" and "Survival " never share a dictionary.
+     */
+    @Override
+    protected String createThingNameTableSql() {
+        return """
+                CREATE TABLE IF NOT EXISTS eventtrail_thing_names (
+                    name_id BIGINT NOT NULL AUTO_INCREMENT,
+                    server_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+                    thing_key VARCHAR(515) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+                    PRIMARY KEY (name_id),
+                    UNIQUE KEY uq_eventtrail_thing_names_server_key (server_id, thing_key)
+                ) ENGINE=InnoDB
+                """;
+    }
+
+    /**
+     * The per-row key table: clustered by (log_id, name_id), the order rows arrive in; the secondary key carries the
+     * primary key's {@code log_id}.
+     */
+    @Override
+    protected String createThingKeyTableSql() {
+        return """
+                CREATE TABLE IF NOT EXISTS eventtrail_thing_keys (
+                    log_id BIGINT NOT NULL,
+                    name_id BIGINT NOT NULL,
+                    timestamp BIGINT NOT NULL,
+                    PRIMARY KEY (log_id, name_id)
+                ) ENGINE=InnoDB
+                """;
+    }
+
+    @Override
+    protected List<IndexSpec> thingKeyIndexes() {
+        return List.of(indexSpec("idx_eventtrail_thing_keys_name_time", "name_id", "timestamp"));
+    }
+
+    /**
+     * Insert-if-absent on the unique key. {@code ON DUPLICATE KEY UPDATE name_id = name_id} changes nothing on a
+     * duplicate and, unlike INSERT IGNORE, still reports every other error.
+     */
+    @Override
+    protected String insertThingNamesSql(int count) {
+        return "INSERT INTO eventtrail_thing_names (server_id, thing_key) VALUES "
+                + String.join(", ", java.util.Collections.nCopies(count,
+                        "(CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_bin,"
+                                + " CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_bin)"))
+                + " ON DUPLICATE KEY UPDATE name_id = name_id";
     }
 
     @Override
@@ -393,7 +575,58 @@ public final class MySqlStorage extends AbstractJdbcStorage {
         }
         if (!isExactServerIdColumn(readServerIdColumn(connection))) {
             throw new SQLException(
-                    "EventTrail MySQL schema requires an exact-case server_id column.");
+                    "EventTrail MySQL schema requires an exact server_id column in its server list.");
+        }
+    }
+
+    /** Own check MINOR-2: the dictionary's thing_key must be utf8mb4_0900_bin (NO PAD); anything else is refused. */
+    @Override
+    protected void validateThingKeyCollation(Connection connection, String schema, String table) throws SQLException {
+        String collation;
+        try (PreparedStatement statement = connection.prepareStatement(THING_KEY_COLLATION_SQL)) {
+            statement.setString(1, table);
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("EventTrail MySQL searchable-name column metadata is unavailable.");
+                }
+                collation = result.getString("COLLATION_NAME");
+                if (result.next()) {
+                    throw new SQLException("EventTrail MySQL searchable-name column metadata is ambiguous.");
+                }
+            }
+        }
+        if (!isExactThingKeyCollation(collation)) {
+            throw new SQLException(thingKeyCollationMessage(table, collation, THING_KEY_COLLATION));
+        }
+    }
+
+    static boolean isExactThingKeyCollation(String collation) {
+        return THING_KEY_COLLATION.equalsIgnoreCase(collation);
+    }
+
+    /**
+     * Advisor condition C2: the dictionary's server_id must be utf8mb4_0900_bin (NO PAD), like the six list columns;
+     * anything else (the utf8mb4_bin of the builds before C2 included) is refused, never changed. Read-only.
+     */
+    @Override
+    protected void validateThingNameServerCollation(Connection connection, String schema, String table)
+            throws SQLException {
+        String collation;
+        try (PreparedStatement statement = connection.prepareStatement(LIST_COLUMN_COLLATION_SQL)) {
+            statement.setString(1, table);
+            statement.setString(2, "server_id");
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new SQLException("EventTrail MySQL searchable-name server column metadata is unavailable.");
+                }
+                collation = result.getString("COLLATION_NAME");
+                if (result.next()) {
+                    throw new SQLException("EventTrail MySQL searchable-name server column metadata is ambiguous.");
+                }
+            }
+        }
+        if (!isExactThingKeyCollation(collation)) {
+            throw new SQLException(thingNameServerCollationMessage(table, collation, THING_KEY_COLLATION));
         }
     }
 
@@ -437,7 +670,8 @@ public final class MySqlStorage extends AbstractJdbcStorage {
 
     private static ServerIdColumn readServerIdColumn(Connection connection) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(SERVER_ID_METADATA_SQL)) {
-            statement.setString(1, "eventtrail_logs");
+            // DB size A: the server id is kept once, in the server list.
+            statement.setString(1, "eventtrail_servers");
             statement.setString(2, "server_id");
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next()) {
@@ -466,7 +700,7 @@ public final class MySqlStorage extends AbstractJdbcStorage {
     private static boolean isExactServerIdColumn(ServerIdColumn column) {
         return "varchar".equalsIgnoreCase(column.dataType())
                 && "utf8mb4".equalsIgnoreCase(column.characterSet())
-                && "utf8mb4_bin".equalsIgnoreCase(column.collation())
+                && LIST_TEXT_COLLATION.equalsIgnoreCase(column.collation())
                 && column.maximumLength() == EventTrailConfig.MAX_EXTERNAL_SERVER_ID_LENGTH
                 && "NO".equalsIgnoreCase(column.nullable());
     }
@@ -484,13 +718,19 @@ public final class MySqlStorage extends AbstractJdbcStorage {
             String idNullable,
             String idExtra) {}
 
+    /**
+     * Name-column design 3: the log rows go in as one batch and Connector/J reports every new ID through
+     * getGeneratedKeys. Without rewriteBatchedStatements (EventTrail never sets it) the batch runs one INSERT per row,
+     * so each ID is that row's own; the writer refuses the write unless there is exactly one ID per row.
+     */
     @Override
-    DeleteParts buildRetentionDeleteBatchQuery(long cutoffTimestamp, int batchSize) {
-        if (batchSize <= 0) throw new IllegalArgumentException("Retention batch size must be positive");
-        return new DeleteParts(
-                "DELETE FROM eventtrail_logs WHERE server_id = ? AND timestamp < ? " +
-                        "ORDER BY timestamp ASC, id ASC LIMIT ?",
-                List.of(serverId, cutoffTimestamp, batchSize));
+    protected boolean logIdsFromGeneratedKeys() {
+        return true;
+    }
+
+    @Override
+    protected PreparedStatement prepareLogInsert(Connection connection) throws SQLException {
+        return connection.prepareStatement(insertSql(), java.sql.Statement.RETURN_GENERATED_KEYS);
     }
 
     @Override
@@ -533,6 +773,36 @@ public final class MySqlStorage extends AbstractJdbcStorage {
     @Override
     protected String searchNeedleSql() {
         return "CAST(CONVERT(? USING utf8mb4) AS BINARY)";
+    }
+
+    /**
+     * Name-column design 2: a key value in the key column's own character set and collation (utf8mb4_0900_bin), so
+     * the comparison uses the key index whatever the connection's character set, and is NO PAD (an explicit
+     * COLLATE wins over the column's, so this must name the column's own collation).
+     */
+    @Override
+    protected String thingKeyParameterSql() {
+        return "CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_bin";
+    }
+
+    /**
+     * Written for utf8mb4_bin, which compares with PAD SPACE: there a key that continues {@code lower} with a
+     * character below U+0020 would sort before {@code lower} and fall outside the range. The bound sent is
+     * {@code lower} without its trailing characters at or below U+0020 and without one more character: every key
+     * starting with {@code lower} sorts after it under either collation. Under utf8mb4_0900_bin (NO PAD) the bound
+     * is only lower than it needs to be, which is still right: the range only narrows the index scan; the LIKE
+     * decides.
+     */
+    @Override
+    protected String thingKeyRangeLowerBound(String lower) {
+        return padSpaceSafeLowerBound(lower);
+    }
+
+    static String padSpaceSafeLowerBound(String lower) {
+        int end = lower.length();
+        while (end > 0 && lower.codePointBefore(end) <= ' ') end -= Character.charCount(lower.codePointBefore(end));
+        if (end > 0) end -= Character.charCount(lower.codePointBefore(end));
+        return lower.substring(0, end);
     }
 
     @Override

@@ -131,6 +131,9 @@ so run a shrink from the server console to see its measurement before you confir
   `/eventtrail purge confirm`. Deleted records cannot be restored. The purge runs in small steps in the background,
   gently while players are online, and tells you when it ends. If the server stops first, run it again later. When
   `retention.days` is 0 (keep forever), give a day count.
+- A purge deletes records only. The names EventTrail keeps once (players and their names, worlds, block states, and
+  the item, block and entity names that lookups search) stay in the database after a purge. This version does not
+  remove them.
 - Deleting records does not make the database file or table smaller. `/eventtrail purge shrink` gives that space back
   (SQLite `VACUUM`, MySQL `OPTIMIZE TABLE`, PostgreSQL `VACUUM FULL`). It shows the size now and what the shrink
   needs, then waits for `/eventtrail purge shrink confirm`. On SQLite it refuses to start without enough free disk
@@ -266,6 +269,21 @@ All database settings are in `config/eventtrail-server.properties`. Stop the ser
 [Configuration](#configuration)). `database.backend` chooses the database: `sqlite`, `mysql` or `postgresql`. If a
 chosen MySQL or PostgreSQL database cannot start, EventTrail does not switch to SQLite on its own; `/eventtrail status`
 and the server log say why. Changing `database.backend` does not copy old records to the new database.
+
+Restart the server after restoring or replacing its database (for example from a backup). While it runs, EventTrail
+remembers some of the numbers its tables use, and it reads them again from the database only when it starts or
+reconnects.
+
+A database made by an earlier EventTrail build must be recreated: this build stores records in a new format and does
+not convert old ones. At start EventTrail refuses such a database, says why in the server log and stays off. Stop the
+server, keep the old database as a backup, and start EventTrail with a new, empty database (for SQLite, move the
+`world/eventtrail` folder away; for MySQL or PostgreSQL, create a new empty database as below).
+
+A name longer than its database column (a dimension id over 512 characters, for example) is still recorded, as long as
+the whole entry stays within EventTrail's limit for one entry (256 KiB; a larger entry is refused as before): it is
+stored shortened, ending in `--eventtrail-shortened-` and a short code made from the whole name, and the server log
+shows a warning for it. EventTrail remembers the last 256 names it warned about and warns about each of those only
+once; an older one is warned about again when it comes back.
 
 ### SQLite
 
