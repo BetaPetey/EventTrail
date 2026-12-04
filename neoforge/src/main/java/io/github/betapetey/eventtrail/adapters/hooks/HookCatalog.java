@@ -62,6 +62,8 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_RACKS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSLOCATORS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_TWEAKED_CONTROLLERS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.PLONK;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSFER_LABELS;
 
 /**
  * The hook-to-key table: which adapter keys own each optional-mod hook class (work map R4-wire). Rows are appended in
@@ -424,6 +426,10 @@ public final class HookCatalog {
         one(rows, RFTOOLS_STORAGE, "rftools.RftoolsCraftGridMixin", "rftools.RftoolsCraftSourceMixin");
         // Cobblemon lectern and fossil machine right-click transfers.
         one(rows, COBBLEMON, "cobblemon.CobblemonPlayerPacketMixin");
+        // Plonk: the placed items deposit on the player's own place-item key (row plonk#1).
+        one(rows, PLONK, "plonk.PlonkPlaceItemMixin");
+        // Transfer Labels: the label removal by the player's own left-click (row transfer_labels#2).
+        one(rows, TRANSFER_LABELS, "transferlabels.TransferLabelsPlayerPacketMixin", "transferlabels.TransferLabelsStorageMixin", "transferlabels.TransferLabelsLabelBlockMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

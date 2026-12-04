@@ -178,7 +178,11 @@
     "bossesrise.BossesRiseBossDeathMixin",
     "rftools.RftoolsCraftGridMixin",
     "rftools.RftoolsCraftSourceMixin",
-    "cobblemon.CobblemonPlayerPacketMixin"
+    "cobblemon.CobblemonPlayerPacketMixin",
+    "plonk.PlonkPlaceItemMixin",
+    "transferlabels.TransferLabelsPlayerPacketMixin",
+    "transferlabels.TransferLabelsStorageMixin",
+    "transferlabels.TransferLabelsLabelBlockMixin"
   ],
   "injectors": {
     "defaultRequire": 0

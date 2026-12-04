@@ -169,7 +169,11 @@ public enum AdapterKey {
     /** Cobblemon lectern and fossil machine bridge key (one hook, no menu). */
     COBBLEMON(Kind.BRIDGE, "cobblemon", "Cobblemon"),
     /** CobbleFurnies part reader key: the pot, concrete and glass pieces taken out and put in (no hook, no menu). */
-    PARTS_COBBLEFURNIES(Kind.BRIDGE, "cobblefurnies", "CobbleFurnies parts");
+    PARTS_COBBLEFURNIES(Kind.BRIDGE, "cobblefurnies", "CobbleFurnies parts"),
+    /** Plonk placed-items deposit bridge key (one hook class, no menu). */
+    PLONK(Kind.BRIDGE, "plonk", "Plonk"),
+    /** Transfer Labels label-removal withdrawal bridge key (three hooks, no menu). */
+    TRANSFER_LABELS(Kind.BRIDGE, "transfer_labels", "Transfer Labels");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

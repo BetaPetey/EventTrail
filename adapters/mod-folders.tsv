@@ -103,6 +103,7 @@ io.github.betapetey.eventtrail.inventory.adapters.occultism.OccultismStorageMuta
 io.github.betapetey.eventtrail.inventory.adapters.occultism.OccultismStorageOpening	occultism	occultism	support
 io.github.betapetey.eventtrail.inventory.adapters.occultism.OccultismStorageOperations	occultism	occultism	support
 io.github.betapetey.eventtrail.inventory.adapters.occultism.OccultismStorageRemoteAccess	occultism	occultism	support
+io.github.betapetey.eventtrail.inventory.adapters.plonk.PlonkPlacedItemsActions	plonk	plonk	support
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageBinding	pocketstorage	pocketstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageMenuAccess	pocketstorage	pocketstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageMenuAdapter	pocketstorage	pocketstorage	adapter
@@ -141,6 +142,7 @@ io.github.betapetey.eventtrail.inventory.adapters.storageracks.StorageRacksBindi
 io.github.betapetey.eventtrail.inventory.adapters.storageracks.StorageRacksMenuAdapter	storageracks	storageracks	adapter
 io.github.betapetey.eventtrail.inventory.adapters.storageracks.StorageRacksOperations	storageracks	storageracks	support
 io.github.betapetey.eventtrail.inventory.adapters.tombstone.TombstoneGraveSpec	tombstone	tombstone	support
+io.github.betapetey.eventtrail.inventory.adapters.transferlabels.TransferLabelsRemovals	transferlabels	transfer_labels	support
 io.github.betapetey.eventtrail.inventory.adapters.translocators.TranslocatorsGridActions	translocators	translocators	support
 io.github.betapetey.eventtrail.inventory.adapters.yigd.YigdGraveSpec	yigd	yigd	support
 io.github.betapetey.eventtrail.mixin.Ae2MEStorageMenuMixin	ae2	ae2	mixin
@@ -294,6 +296,7 @@ io.github.betapetey.eventtrail.mixin.occultism.OccultismStorageRemoteMenuMixin	o
 io.github.betapetey.eventtrail.mixin.occultism.OccultismStorageRemoteOpeningMixin	occultism	occultism	mixin
 io.github.betapetey.eventtrail.mixin.occultism.OccultismStorageRemotePacketMixin	occultism	occultism	mixin
 io.github.betapetey.eventtrail.mixin.occultism.OccultismStorageWormholeMixin	occultism	occultism	mixin
+io.github.betapetey.eventtrail.mixin.plonk.PlonkPlaceItemMixin	plonk	plonk	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageHandlerMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageItemMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageMenuMixin	pocketstorage	pocketstorage	mixin
@@ -316,4 +319,7 @@ io.github.betapetey.eventtrail.mixin.storagemotion.StorageInMotionMotionMixin	st
 io.github.betapetey.eventtrail.mixin.storagenetwork.StorageNetworkDrawerMixin	storagenetwork	storagenetwork	mixin
 io.github.betapetey.eventtrail.mixin.storageracks.StorageRacksClickMixin	storageracks	storageracks	mixin
 io.github.betapetey.eventtrail.mixin.storageracks.StorageRacksControllerInventoryMixin	storageracks	storageracks	mixin
+io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsLabelBlockMixin	transferlabels	transfer_labels	mixin
+io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsPlayerPacketMixin	transferlabels	transfer_labels	mixin
+io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsStorageMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.translocators.TranslocatorsCraftingGridMixin	translocators	translocators	mixin
