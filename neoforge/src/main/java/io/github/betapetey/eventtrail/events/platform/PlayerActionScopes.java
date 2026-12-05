@@ -44,6 +44,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.LecternMenu;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -409,6 +410,16 @@ public final class PlayerActionScopes {
         }
     }
 
+    /** GF-DIRECTSTORE, the lectern take: a newly opened outermost button scope watches the one lectern holding this screen's book. */
+    private static void watchLecternTake(Scope scope, LecternMenu menu) {
+        if (!(scope instanceof Open open) || open.closed || open.directStore != null) return;
+        try {
+            open.directStore = LecternTakes.begin(open.player, menu);
+        } catch (Throwable failure) {
+            report("lectern take", failure);
+        }
+    }
+
     /**
      * Graves design r6, 4.1 (Q185): a sneak take's scope at the grave, for {@link GraveSneakFrame} only (its one
      * caller), opened when the grave mod's take method is entered while the frame is armed. Its frame keeps a first
@@ -671,6 +682,11 @@ public final class PlayerActionScopes {
     public static Scope openMenuButton(Player player, AbstractContainerMenu menu) {
         try {
             if (!(player instanceof ServerPlayer serverPlayer)) return NOOP;
+            if (menu != null && menu.getClass() == LecternMenu.class) {
+                Scope scope = open(PlayerActionScopeRules.Kind.MENU_BUTTON, serverPlayer, null, null, menuButtonDetail(menu));
+                watchLecternTake(scope, (LecternMenu) menu);
+                return scope;
+            }
             return open(PlayerActionScopeRules.Kind.MENU_BUTTON, serverPlayer, null, null, menuButtonDetail(menu));
         } catch (Throwable failure) {
             report("open", failure);
