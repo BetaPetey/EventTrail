@@ -24,6 +24,8 @@ import java.util.List;
 /**
  * Watches the one vanilla lectern holding the book displayed in the player's menu. The existing direct-store
  * writer handles the withdrawal when the button scope closes. A page turn leaves the store at NO_CHANGE.
+ * A refused claim, an unreadable store and a failure are counted in the direct-store counts, as
+ * DirectStoreActions.begin counts them. An unreadable store is counted, not warned.
  */
 final class LecternTakes {
     private static final RateLimitedDiagnosticGate FAILURES = new RateLimitedDiagnosticGate(60_000);
@@ -74,33 +76,50 @@ final class LecternTakes {
             LecternBlockEntity lectern = onlyLecternHolding(book, level, candidates);
             if (lectern == null) return null;
 
-            BlockPos pos = lectern.getBlockPos().immutable();
-            DirectStoreClaims.Watch claims = DirectStoreClaims.beginWatch(new PlayerActionScopeFrame.Key(level, pos), null);
-            if (claims == null) return null;
-            boolean handedOff = false;
-            try {
-                var layout = DirectStoreSources.cachedLayout(lectern.getClass(), BlockEntity.class);
-                if (layout.refused()) return null;
-                var before = DirectStoreSources.read(lectern, layout);
-                var playerBefore = DirectStoreActions.playerTotals(inventory);
-                BlockState state = level.getBlockState(pos);
-                ContainerTarget nativeTarget = ContainerTarget.block(level.dimension().location().toString(),
-                        pos, state.getBlock().getName().getString(), BackingContextKind.WORLD_BLOCK,
-                        level.dimension().location() + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ());
-                var location = PhysicalContainerLocationBinding.capture(level, nativeTarget, List.of(lectern), () -> true);
-                if (location.isEmpty()) return null;
-
-                var watch = new DirectStoreActions.Watch(claims, player, level, pos, lectern, state.getBlock(), mode,
-                        inventory, menu, menu.getCarried().copy(), layout, before, playerBefore, ItemStack.EMPTY,
-                        location.get(), pos, null, nativeTarget, false);
-                handedOff = true;
-                return watch;
-            } finally {
-                if (!handedOff) DirectStoreClaims.endWatch(claims);
-            }
+            return watchLectern(player, level, menu, lectern, mode, inventory);
         } catch (Throwable failure) {
+            DirectStoreActions.count(DirectStoreActions.Refusal.FAILED);
             warn("begin", failure);
             return null;
+        }
+    }
+
+    /**
+     * From the claim on (FU-398): as DirectStoreActions.begin, a refused claim is counted CLAIMED and an
+     * unreadable store or inventory UNREADABLE; null on either, the claim ended. Any other failure propagates to
+     * begin, which counts it FAILED. Only begin calls it: it opens a watch without begin's proofs.
+     */
+    static DirectStoreActions.Watch watchLectern(ServerPlayer player, ServerLevel level, LecternMenu menu,
+            LecternBlockEntity lectern, GameType mode, Inventory inventory) {
+        BlockPos pos = lectern.getBlockPos().immutable();
+        DirectStoreClaims.Watch claims = DirectStoreClaims.beginWatch(new PlayerActionScopeFrame.Key(level, pos), null);
+        if (claims == null) {
+            DirectStoreActions.count(DirectStoreActions.Refusal.CLAIMED);
+            return null;
+        }
+        boolean handedOff = false;
+        try {
+            var layout = DirectStoreSources.cachedLayout(lectern.getClass(), BlockEntity.class);
+            if (layout.refused()) return null;
+            var before = DirectStoreSources.read(lectern, layout);
+            var playerBefore = DirectStoreActions.playerTotals(inventory);
+            BlockState state = level.getBlockState(pos);
+            ContainerTarget nativeTarget = ContainerTarget.block(level.dimension().location().toString(),
+                    pos, state.getBlock().getName().getString(), BackingContextKind.WORLD_BLOCK,
+                    level.dimension().location() + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ());
+            var location = PhysicalContainerLocationBinding.capture(level, nativeTarget, List.of(lectern), () -> true);
+            if (location.isEmpty()) return null;
+
+            var watch = new DirectStoreActions.Watch(claims, player, level, pos, lectern, state.getBlock(), mode,
+                    inventory, menu, menu.getCarried().copy(), layout, before, playerBefore, ItemStack.EMPTY,
+                    location.get(), pos, null, nativeTarget, false);
+            handedOff = true;
+            return watch;
+        } catch (DirectStoreSources.Unreadable unreadable) {
+            DirectStoreActions.count(DirectStoreActions.Refusal.UNREADABLE);
+            return null;
+        } finally {
+            if (!handedOff) DirectStoreClaims.endWatch(claims);
         }
     }
 

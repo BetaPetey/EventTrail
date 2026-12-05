@@ -942,7 +942,8 @@ public final class DirectStoreActions {
         return CREATIVE_NOT_AUDITED.sum();
     }
 
-    private static void count(Refusal refusal) {
+    /** Counts one outcome; also LecternTakes' begin and watchLectern (FU-398). */
+    static void count(Refusal refusal) {
         if (refusal != null) COUNTS.get(refusal).increment();
     }
 
