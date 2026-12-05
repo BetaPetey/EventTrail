@@ -382,7 +382,7 @@ public final class PlayerActionScopes {
                     || action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK
                     || action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK;
             Scope scope = open(PlayerActionScopeRules.Kind.PLAYER_ACTION, player, destroy ? packet.getPos() : null,
-                    InteractionHand.MAIN_HAND, null);
+                    playerActionDetailHand(player, action), null);
             // GF-DIRECTSTORE: a left click's start only (abort and stop destroy never begin a direct store).
             if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
                 watchDirectStore(scope, packet.getPos(), InteractionHand.MAIN_HAND);
@@ -917,6 +917,23 @@ public final class PlayerActionScopes {
         if (fallback != null) return fallback;
         if (clicked != null) return "clicked " + BuiltInRegistries.BLOCK.getKey(level.getBlockState(clicked).getBlock());
         return "player action";
+    }
+
+    /**
+     * The hand whose item names a player action scope's rows ("held &lt;item id&gt;"). A release of an item in use
+     * (RELEASE_USE_ITEM) names the hand in use, so letting go of an off-hand item names that item, not the main hand's.
+     * Every other action, a release with nothing in use, or a hand that cannot be read: the main hand, as before.
+     */
+    static InteractionHand playerActionDetailHand(ServerPlayer player,
+                                                  ServerboundPlayerActionPacket.Action action) {
+        if (action != ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM) return InteractionHand.MAIN_HAND;
+        try {
+            InteractionHand used = player.isUsingItem() ? player.getUsedItemHand() : null;
+            if (used != null) return used;
+        } catch (Throwable unreadable) {
+            // Cannot tell which hand is in use: the main hand, as before.
+        }
+        return InteractionHand.MAIN_HAND;
     }
 
     private static boolean gadgetInHand(ServerPlayer player) {
