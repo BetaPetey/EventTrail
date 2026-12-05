@@ -31,6 +31,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -74,7 +75,9 @@ import java.util.function.Predicate;
  * other than at the clicked position, none masked and none unchecked. From the world ({@link #worldGuards}): the same player, still in the game mode of begin, the same
  * inventory and menu and cursor; the same block entity object at the position, not removed, of the same Block; still
  * no loot table. Then exactly one changed store, proven (see {@link DirectStoreSources}), whose change the player's
- * inventory exactly balances (exact components, no cursor escrow) or, for a creative player only, whose change
+ * inventory exactly balances (exact components, no cursor escrow) or, on a use-on click, balances exactly once
+ * one listed vessel from the clicking hand that the click used up is set aside (E3, {@link #servingBalance})
+ * or, for a creative player only, whose change
  * {@link CreativeStoreMoves#prove} proves on the store side (the game skips the hand's shrink, or deletes a take-out
  * into a full inventory), only at a block entity of an audited vanilla class ({@link #CREATIVE_PUT_STORES},
  * {@link #CREATIVE_DELETED_TAKE_STORES}; Advisor M1: every other block entity keeps the exact balance); the recording
@@ -666,6 +669,8 @@ public final class DirectStoreActions {
             Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(after.get(selection.index()));
             List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
                     storeAfter, playerAfter);
+            if (balanced == null) balanced = servingBalance(storeBefore, watch.playerBefore, storeAfter, playerAfter,
+                    watch.held, watch.useOn);
             if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {
                 // FU-300 (Owner D5): the scope's guards passed, so no other player's action and no ticket work ran in it.
                 balanced = creativeBalance(CreativeStoreMoves.actor(player, false), watch.held,
@@ -742,6 +747,36 @@ public final class DirectStoreActions {
                 Optional.empty());
         if (!result.accepted() || result.nextEscrow().isPresent()) return null;
         return result.transfers();
+    }
+
+    /** E3: the held vessels a serving click may use up (consumption is not custody). */
+    static final Set<Item> SERVING_VESSELS = Set.of(Items.BOWL, Items.GLASS_BOTTLE, Items.BUCKET);
+
+    /**
+     * E3, the generic path: when the exact balance fails, a use-on click whose clicking hand held a listed vessel
+     * may lose exactly one of that very identity; every other identity must balance exactly, with at least one
+     * withdrawal, and the store gains no item of the vessel's kind. Null otherwise (no row).
+     */
+    static List<PhysicalInventoryActionCorrelator.Transfer> servingBalance(
+            Map<InventoryItemIdentity, Long> storeBefore, Map<InventoryItemIdentity, Long> playerBefore,
+            Map<InventoryItemIdentity, Long> storeAfter, Map<InventoryItemIdentity, Long> playerAfter,
+            ItemStack held, boolean useOn) {
+        if (!useOn || held == null || held.isEmpty() || !SERVING_VESSELS.contains(held.getItem())) return null;
+        InventoryItemIdentity vessel = InventoryItemIdentity.of(held);
+        if (playerAfter.getOrDefault(vessel, 0L) - playerBefore.getOrDefault(vessel, 0L) != -1L) return null;
+        for (Map.Entry<InventoryItemIdentity, Long> gained : storeAfter.entrySet()) {
+            if (gained.getKey().registryId().equals(vessel.registryId())
+                    && gained.getValue() > storeBefore.getOrDefault(gained.getKey(), 0L)) return null;
+        }
+        Map<InventoryItemIdentity, Long> restored = new HashMap<>(playerAfter);
+        restored.merge(vessel, 1L, Long::sum);
+        List<PhysicalInventoryActionCorrelator.Transfer> transfers = balance(storeBefore, playerBefore, storeAfter,
+                restored);
+        if (transfers == null) return null;
+        for (PhysicalInventoryActionCorrelator.Transfer transfer : transfers) {
+            if (transfer.direction() == TransactionDirection.WITHDRAWAL) return transfers;
+        }
+        return null;
     }
 
     record DestroyedPart(InventoryItemIdentity item, long count) { }
