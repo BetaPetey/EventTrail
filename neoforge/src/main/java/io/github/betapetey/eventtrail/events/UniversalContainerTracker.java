@@ -201,6 +201,7 @@ public final class UniversalContainerTracker {
     private static final AtomicLong NEXT_SESSION_ID = new AtomicLong();
     private static volatile long runtimeGeneration;
     private static final StandardPhysicalMenuAdapter STANDARD_PHYSICAL = new StandardPhysicalMenuAdapter();
+    private static final io.github.betapetey.eventtrail.inventory.adapters.HeldItemHandlerMenuAdapter HELD_ITEM = new io.github.betapetey.eventtrail.inventory.adapters.HeldItemHandlerMenuAdapter();
     private static volatile MenuTransactionAdapterRegistry ADAPTERS =
             createAdapterRegistry(List.of());
 
@@ -225,7 +226,7 @@ public final class UniversalContainerTracker {
                 STANDARD_PHYSICAL,
                 OptionalMenuAdapterLoader::isRuntimeAdapterDisabled,
                 OptionalMenuAdapterLoader::runtimeDisabledAdapterOwnsContext,
-                OptionalMenuAdapterLoader::reportMatchFailure);
+                OptionalMenuAdapterLoader::reportMatchFailure, HELD_ITEM);
     }
 
     /**

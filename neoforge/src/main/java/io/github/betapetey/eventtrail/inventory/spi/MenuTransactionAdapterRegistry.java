@@ -11,6 +11,9 @@ import java.util.function.Predicate;
  * Selects exactly one owner. Exact adapters always precede the final bounded
  * generic fallback, and uncertainty in the exact tier blocks speculation.
  *
+ * <p>The optional held-item adapter gets a chance to prove ownership after the exact tier declines.
+ * Only a supported, enabled held-item adapter supersedes the generic fallback.</p>
+ *
  * <p>Build B R2-menu: optional adapters arrive wrapped in {@link GuardedMenuAdapter}, whose {@code match} never
  * throws and applies the ownership rule itself. For an exact adapter that is not wrapped, a failing {@code match}
  * is handed once to the failure reporter (in production the adapter fail-safe). If that switched the adapter off,
@@ -34,6 +37,7 @@ public final class MenuTransactionAdapterRegistry {
     private final Predicate<String> runtimeDisabled;
     private final BiPredicate<String, MenuAdapterContext> disabledAdapterOwnsContext;
     private final BiConsumer<String, Throwable> adapterFailureReporter;
+    private final MenuTransactionAdapter heldItemTier;
 
     public MenuTransactionAdapterRegistry(
             List<? extends MenuTransactionAdapter> exactAdapters,
@@ -57,17 +61,31 @@ public final class MenuTransactionAdapterRegistry {
             Predicate<String> runtimeDisabled,
             BiPredicate<String, MenuAdapterContext> disabledAdapterOwnsContext,
             BiConsumer<String, Throwable> adapterFailureReporter) {
+        this(exactAdapters, genericFallback, runtimeDisabled, disabledAdapterOwnsContext, adapterFailureReporter, null);
+    }
+
+    public MenuTransactionAdapterRegistry(
+            List<? extends MenuTransactionAdapter> exactAdapters,
+            MenuTransactionAdapter genericFallback,
+            Predicate<String> runtimeDisabled,
+            BiPredicate<String, MenuAdapterContext> disabledAdapterOwnsContext,
+            BiConsumer<String, Throwable> adapterFailureReporter,
+            MenuTransactionAdapter heldItemTier) {
         this.exactAdapters = List.copyOf(exactAdapters);
         this.genericFallback = Objects.requireNonNull(genericFallback, "genericFallback");
         this.runtimeDisabled = Objects.requireNonNull(runtimeDisabled, "runtimeDisabled");
         this.disabledAdapterOwnsContext = Objects.requireNonNull(
                 disabledAdapterOwnsContext, "disabledAdapterOwnsContext");
         this.adapterFailureReporter = Objects.requireNonNull(adapterFailureReporter, "adapterFailureReporter");
+        this.heldItemTier = heldItemTier;
         if (!this.exactAdapters.stream().allMatch(MenuTransactionAdapter::exact)) {
             throw new IllegalArgumentException("Exact adapter tier contains a generic adapter");
         }
         if (genericFallback.exact()) {
             throw new IllegalArgumentException("Generic fallback must not be exact");
+        }
+        if (heldItemTier != null && !heldItemTier.exact()) {
+            throw new IllegalArgumentException("Held-item adapter must be exact");
         }
     }
 
@@ -128,6 +146,17 @@ public final class MenuTransactionAdapterRegistry {
         }
         if (supported.size() == 1) {
             return Selection.selected(supported.getFirst());
+        }
+
+        if (heldItemTier != null) {
+            String adapterId = heldItemTier.adapterId();
+            try {
+                if (!runtimeDisabled.test(adapterId) && heldItemTier.match(context) == AdapterMatch.SUPPORTED) {
+                    return Selection.selected(heldItemTier);
+                }
+            } catch (Throwable failure) {
+                reportAdapterFailure(adapterId, failure);
+            }
         }
 
         try {

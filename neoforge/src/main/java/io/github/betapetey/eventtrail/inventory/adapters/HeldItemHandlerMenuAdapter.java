@@ -1,0 +1,229 @@
+package io.github.betapetey.eventtrail.inventory.adapters;
+
+import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
+import io.github.betapetey.eventtrail.inventory.core.AccessKind;
+import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
+import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
+import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
+import io.github.betapetey.eventtrail.inventory.core.MenuInventoryLimits;
+import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
+import io.github.betapetey.eventtrail.inventory.spi.MenuAdapterContext;
+import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBacking;
+import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
+import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
+import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
+import io.github.betapetey.eventtrail.util.DisplayNameResolver;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.items.ComponentItemHandler;
+import net.neoforged.neoforge.items.ItemHandlerCopySlot;
+import net.neoforged.neoforge.items.SlotItemHandler;
+import org.apache.logging.log4j.LogManager;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Proves that every storage slot reaches one native component handler on a stack in the opener's own inventory.
+ * The registry gives mod-specific adapters precedence over this route.
+ */
+public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter {
+    private static final int LAST_HELD_SLOT = 40;
+    private static final int PLAYER_CELL = -1;
+    private static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
+            "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove", "getStackCopy", "setStackCopy");
+    private static final Set<String> HANDLER_ACCESS = Set.of("getSlots", "getStackInSlot", "setStackInSlot",
+            "insertItem", "extractItem", "getContents", "getStackFromContents", "updateContents");
+    private static final Field PARENT = declaredField(ComponentItemHandler.class, "parent");
+    private static final Field INNER_SLOT = declaredField(ItemHandlerCopySlot.class, "slotItemHandler");
+    private static final AtomicBoolean WARNED = new AtomicBoolean();
+
+    @Override public String adapterId() { return "eventtrail-held-item-handler-1"; }
+    @Override public boolean exact() { return true; }
+    @Override public boolean usesHandlerBackedView() { return true; }
+    @Override public boolean usesIndependentBackingTarget() { return true; }
+    @Override public ObservationStrategy observationStrategy() { return ObservationStrategy.ACTION_SCOPED_PHYSICAL; }
+
+    @Override
+    public AdapterMatch match(MenuAdapterContext context) {
+        return prove(context) == null ? AdapterMatch.NO_MATCH : AdapterMatch.SUPPORTED;
+    }
+
+    @Override
+    public Optional<MenuPhysicalBacking.Description> describePhysicalBacking(MenuAdapterContext context) {
+        try {
+            Proof proof = prove(context);
+            if (proof == null) return Optional.empty();
+
+            ComponentItemHandler handler = proof.handler();
+            List<MenuPhysicalBacking.DeclaredSlot> declared = new ArrayList<>(proof.slots().length);
+            for (int index = 0; index < proof.slots().length; index++) {
+                Slot slot = proof.slots()[index];
+                int cell = proof.cells()[index];
+                if (cell == PLAYER_CELL) {
+                    declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.PLAYER,
+                            Optional.empty()));
+                } else {
+                    MenuSlotAccess access = new MenuSlotAccess(handler, cell, () -> handler.getStackInSlot(cell));
+                    declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.STORAGE,
+                            Optional.of(access)));
+                }
+            }
+            return Optional.of(new MenuPhysicalBacking.Description(handler,
+                    List.of(new MenuPhysicalBacking.Backing(handler, proof.size(), handler::getStackInSlot)),
+                    declared, false, List.of(handler, proof.stack())));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            warnOnce(failure.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public Optional<ContainerTarget> resolveMenuBackingTarget(MenuAdapterContext context) {
+        try {
+            Proof proof = prove(context);
+            if (proof == null) return Optional.empty();
+
+            ServerPlayer player = context.player();
+            BlockPos position = player.blockPosition();
+            return Optional.of(new ContainerTarget(player.level().dimension().location().toString(),
+                    position.getX(), position.getY(), position.getZ(),
+                    DisplayNameResolver.itemContainerLabel(proof.stack()), AccessKind.PORTABLE_MENU,
+                    BackingContextKind.ITEM_BOUND, "eventtrail:held-item:" + player.getUUID() + ":" + proof.heldSlot()));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            warnOnce(failure.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public InventorySlotRole classifySlot(MenuAdapterContext context, int index, Slot slot) {
+        if (context == null || context.player() == null || slot == null) return InventorySlotRole.UNKNOWN;
+        try {
+            Inventory inventory = context.player().getInventory();
+            if (inventory != null && slot.container == inventory) return InventorySlotRole.PLAYER;
+            Proof proof = prove(context);
+            if (proof != null && index >= 0 && index < proof.slots().length
+                    && proof.slots()[index] == slot && proof.cells()[index] != PLAYER_CELL) {
+                return InventorySlotRole.STORAGE;
+            }
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            warnOnce(failure.getClass().getSimpleName());
+        }
+        return InventorySlotRole.UNKNOWN;
+    }
+
+    private static Proof prove(MenuAdapterContext context) {
+        try {
+            if (PARENT == null || INNER_SLOT == null) {
+                warnOnce(PARENT == null ? "ComponentItemHandler.parent" : "ItemHandlerCopySlot.slotItemHandler");
+                return null;
+            }
+            if (context == null || context.player() == null || context.menu() == null) return null;
+            ServerPlayer player = context.player();
+            AbstractContainerMenu menu = context.menu();
+            if (EventTrailEventHandler.isFakePlayer(player) || player.isSpectator() || player.isRemoved()
+                    || player.containerMenu != menu) return null;
+
+            Inventory inventory = player.getInventory();
+            int menuSize = menu.slots.size();
+            if (inventory == null || inventory.getClass() != Inventory.class
+                    || menuSize < 1 || menuSize > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) return null;
+
+            Slot[] slots = menu.slots.toArray(new Slot[menuSize]);
+            int[] cells = new int[slots.length];
+            ComponentItemHandler handler = null;
+            boolean[] represented = null;
+            int representedCount = 0;
+            for (int index = 0; index < slots.length; index++) {
+                Slot slot = slots[index];
+                if (slot == null) return null;
+                if (slot.container == inventory) {
+                    cells[index] = PLAYER_CELL;
+                    continue;
+                }
+
+                SlotItemHandler inner = nativeHandlerSlot(slot);
+                if (inner == null || !(inner.getItemHandler() instanceof ComponentItemHandler candidate)) return null;
+                if (handler == null) {
+                    if (!nativeAccess(candidate.getClass(), ComponentItemHandler.class, HANDLER_ACCESS)) return null;
+                    int size = candidate.getSlots();
+                    if (size < 1 || size > menuSize) return null;
+                    handler = candidate;
+                    represented = new boolean[size];
+                } else if (handler != candidate) {
+                    return null;
+                }
+
+                int cell = inner.getSlotIndex();
+                if (cell < 0 || cell >= represented.length || represented[cell]) return null;
+                represented[cell] = true;
+                representedCount++;
+                cells[index] = cell;
+            }
+
+            if (handler == null || representedCount != represented.length
+                    || !(PARENT.get(handler) instanceof ItemStack stack) || stack.isEmpty()) return null;
+            int heldSlot = PLAYER_CELL;
+            for (int index = 0; index <= LAST_HELD_SLOT; index++) {
+                if (inventory.getItem(index) != stack) continue;
+                if (heldSlot != PLAYER_CELL) return null;
+                heldSlot = index;
+            }
+            return heldSlot == PLAYER_CELL ? null : new Proof(handler, stack, heldSlot, slots, cells, representedCount);
+        } catch (IllegalAccessException | RuntimeException | LinkageError | StackOverflowError failure) {
+            warnOnce(failure.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private static SlotItemHandler nativeHandlerSlot(Slot slot) throws IllegalAccessException {
+        if (slot instanceof ItemHandlerCopySlot) {
+            if (!nativeAccess(slot.getClass(), ItemHandlerCopySlot.class, SLOT_ACCESS)) return null;
+            // The copy slot's own index is zero. The inner slot supplies the actual handler cell.
+            slot = (SlotItemHandler) INNER_SLOT.get(slot);
+        }
+        return slot instanceof SlotItemHandler inner && nativeAccess(inner.getClass(), SlotItemHandler.class, SLOT_ACCESS)
+                ? inner : null;
+    }
+
+    private static boolean nativeAccess(Class<?> type, Class<?> nativeType, Set<String> methods) {
+        for (Class<?> current = type; current != nativeType; current = current.getSuperclass()) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (!Modifier.isStatic(method.getModifiers()) && methods.contains(method.getName())) return false;
+            }
+        }
+        return true;
+    }
+
+    private static Field declaredField(Class<?> owner, String name) {
+        try {
+            Field field = owner.getDeclaredField(name);
+            return field.trySetAccessible() ? field : null;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
+            return null;
+        }
+    }
+
+    private static void warnOnce(String detail) {
+        if (!WARNED.compareAndSet(false, true)) return;
+        try {
+            LogManager.getLogger("eventtrail").warn(
+                    "EventTrail cannot read NeoForge's held-item storage ({}); menus opened from held items are not logged",
+                    detail);
+        } catch (RuntimeException | LinkageError | StackOverflowError ignored) { }
+    }
+
+    private record Proof(ComponentItemHandler handler, ItemStack stack, int heldSlot, Slot[] slots, int[] cells,
+                         int size) {}
+}
