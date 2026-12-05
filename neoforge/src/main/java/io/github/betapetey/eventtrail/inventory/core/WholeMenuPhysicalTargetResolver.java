@@ -15,10 +15,14 @@ import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.CrafterMenu;
 import net.minecraft.world.inventory.HorseInventoryMenu;
+import net.minecraft.world.inventory.NonInteractiveResultSlot;
+import net.minecraft.world.inventory.ResultContainer;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.CrafterBlockEntity;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
@@ -46,7 +50,8 @@ import java.util.function.Function;
  * must be one of that container's live block-entity members. Empty, mixed,
  * conflicting, inaccessible, or partially described backing state is rejected.
  * Compound members are sorted before their context key is built so either half
- * of a double chest resolves to one immutable backing identity.</p>
+ * of a double chest resolves to one immutable backing identity. Only the exact
+ * vanilla crafter screen skips its preview slot.</p>
  */
 public final class WholeMenuPhysicalTargetResolver {
     private static final Comparator<BlockPos> POSITION_ORDER =
@@ -387,11 +392,21 @@ public final class WholeMenuPhysicalTargetResolver {
             if (candidate == null) return Optional.empty();
             if (candidate == playerInventory || candidate instanceof Inventory
                     || OpeningPlayerSlots.isOpeningPlayerSlot(slot, playerInventory)) continue;
+            if (isCrafterPreviewSlot(menu, slot)) continue;
             deviceContainers.put(candidate, Boolean.TRUE);
             if (deviceContainers.size() > 1) return Optional.empty();
         }
         if (deviceContainers.size() != 1) return Optional.empty();
-        return Optional.of(deviceContainers.keySet().iterator().next());
+        Container only = deviceContainers.keySet().iterator().next();
+        if (menu.getClass() == CrafterMenu.class && only.getClass() != CrafterBlockEntity.class) return Optional.empty();
+        return Optional.of(only);
+    }
+
+    /** The exact vanilla crafter screen's preview slot (index 45 of 46, exact classes): it holds no stored item. */
+    static boolean isCrafterPreviewSlot(AbstractContainerMenu menu, Slot slot) {
+        return menu.getClass() == CrafterMenu.class && menu.slots.size() == 46 && menu.slots.get(45) == slot
+                && slot.getClass() == NonInteractiveResultSlot.class
+                && slot.container != null && slot.container.getClass() == ResultContainer.class;
     }
 
     private static List<BlockEntity> members(
