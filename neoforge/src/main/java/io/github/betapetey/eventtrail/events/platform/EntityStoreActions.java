@@ -27,6 +27,7 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.animal.Wolf;
 import net.minecraft.world.entity.animal.allay.Allay;
+import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.animal.horse.Horse;
 import net.minecraft.world.entity.animal.horse.Llama;
 import net.minecraft.world.entity.animal.horse.TraderLlama;
@@ -62,11 +63,12 @@ import java.util.function.Predicate;
  * inside the GF-SCOPE entity-interact scope: {@link #begin} reads the entity when the scope opens, {@link #finish}
  * reads it again when it closes, after the game's call. Examples: Alex puts a map in an item frame (one deposit at the
  * frame), puts a helmet on an armour stand by swapping it with the stand's (one deposit and one withdrawal), gives an
- * allay a diamond or takes it back, puts a harness or body armour on a mob by right click.
+ * allay a diamond or takes it back, saddles a donkey, or puts a harness or body armour on a mob by right click.
  *
  * <p>What it reads, before and after: the item of an {@link ItemFrame} (and its subclasses), every
  * {@link EquipmentSlot} of a {@link LivingEntity} ({@code getItemBySlot}: both hands, the four armour slots and the
- * body slot), and what every registered per-mod reader ({@link EntityHolderReaders}) answers for the entity.</p>
+ * body slot), the saddle cell of an {@link AbstractHorse}, and what every registered per-mod reader
+ * ({@link EntityHolderReaders}) answers for the entity.</p>
  *
  * <p>Rows only when every guard passes, in this order; any other case writes nothing (when in doubt, no row; the
  * same guards and the same exact balance as GF-DIRECTSTORE part A, with the entity in place of the block entity).
@@ -305,14 +307,18 @@ public final class EntityStoreActions {
     }
 
     /**
-     * The stacks the vanilla holders of {@code entity} keep now: an item frame's item, and every equipment slot of a
-     * living entity. Copies of the non-empty stacks; an unreadable stack refuses the action.
+     * The stacks the vanilla holders of {@code entity} keep now: an item frame's item, every equipment slot of a
+     * living entity, and a horse's saddle cell. Copies of the non-empty stacks; an unreadable stack refuses the action.
      */
     static List<ItemStack> vanillaStacks(Entity entity) throws DirectStoreSources.Unreadable {
         List<ItemStack> stacks = new ArrayList<>();
         if (entity instanceof ItemFrame frame) add(stacks, frame.getItem());
         if (entity instanceof LivingEntity living) {
             for (EquipmentSlot slot : EquipmentSlot.values()) add(stacks, living.getItemBySlot(slot));
+        }
+        if (entity instanceof AbstractHorse horse) {
+            // Vanilla slot access 400 reads the saddle cell; chest cells belong to the menu path.
+            add(stacks, horse.getSlot(400).get());
         }
         return stacks;
     }
