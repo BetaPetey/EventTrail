@@ -52,11 +52,13 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p><b>Marks.</b> A mark is written only when a non-living entity joins a level (never loaded from disk) inside a real,
  * listed player's own action, and never on a living entity. Rule 1, inside his packet (the projectile launch context of
- * handleUseItem, handleUseItemOn, RELEASE_USE_ITEM and handleInteract): a LightningBolt with no cause or his cause (Owner
- * Q2); an AreaEffectCloud he owns; a PrimedTnt he owns, or an ownerless PrimedTnt of a mod type (E4) added inside his
- * own use, use-on, player-action or interact scope; a projectile whose owner assignment the packet proved, or an
+ * handleUseItem, handleUseItemOn, RELEASE_USE_ITEM and handleInteract) or, with no packet context on the thread at all,
+ * inside his own use-tick or payload scope (G-LAUNCH-SCOPES): a LightningBolt with no cause or his cause (Owner Q2); an
+ * AreaEffectCloud he owns; a PrimedTnt he owns, or an ownerless PrimedTnt of a mod type (E4) added inside one of his
+ * rule-1 scopes (MARKING_SCOPES, never his break session); a projectile whose owner assignment the packet proved, or an
  * ownerless projectile added inside such a scope (the unowned case); any other TraceableEntity or OwnableEntity he owns
- * (E5, EvokerFangs). Rule 2, inside the tick bracket of his proven projectile (E3): the same kinds owned by him or by
+ * (E5, EvokerFangs).
+ * Rule 2, inside the tick bracket of his proven projectile (E3): the same kinds owned by him or by
  * nobody (an AreaEffectCloud and an owned effect only when his), at depth 1; a depth-1 entity never opens a bracket, so
  * proof is inherited once. A PrimedTnt mark also writes the TNT igniter mark (E2, rule 3). Masks: a command running
  * (Q4), an explosion removing blocks in that level, a suspended, foreign or other player's GF-SCOPE frame, a hit-back
@@ -72,9 +74,12 @@ import java.util.concurrent.atomic.LongAdder;
  * <p><b>Brackets.</b> The tick bracket (E3) is the {@code Entity#tick} of a depth-0 marked projectile inside the bound
  * whose launcher is online; the strike bracket (E6) is one {@code Entity#thunderHit} of a marked bolt. Neither is ever
  * opened for an Iron's Spells or Ars Nouveau entity. Rule 4 (E8): a null-source explosion inside the tick bracket, or
- * inside his own unsuspended use, use-on, player-action or interact scope, names him (IMMEDIATE_SECONDARY). E7 b
- * credits entityless explosion damage only to the entities of a vanilla explosion whose provenance rule 4 resolved to
- * the launcher in the same bracket (read at its {@code ExplosionEvent.Detonate}).</p>
+ * inside his own unsuspended acting scope (use, use-on, player-action, interact, use tick, payload task or break
+ * session; ACTING_SCOPES), names him (IMMEDIATE_SECONDARY); in a scope, on its block rows only. A break session is any
+ * outermost destroyBlock call made with his player object (a machine's or a later-tick vein miner's too), so no kill
+ * reader may take ACTING_SCOPES, a DESTROY frame or rule 4 as his own click or tick. E7 b credits entityless
+ * explosion damage only to the entities of a vanilla explosion whose provenance rule 4 resolved to the launcher in the
+ * same bracket (read at its {@code ExplosionEvent.Detonate}).</p>
  *
  * <p>No kill credit ever comes from Minecraft's kill credit (p2gf-13 F3). Every hook-facing method catches
  * {@link Throwable}, counts it and answers "not proven", so the game's call always runs.</p>
@@ -91,12 +96,45 @@ public final class NeoForgeLaunchEvidence {
     /** The most entities one tick bracket notes as hit (a piercing arrow). */
     static final int MAX_HITS = 8;
 
-    /** The scopes whose ownerless adds and null-source explosions are the player's (never an attack, a steered tick). */
+    /**
+     * Rule 1's scopes, read by observeJoin and markForCurrentAction: the scopes whose ownerless adds and adapter marks
+     * are the player's (never an attack, a break session, a steered tick, a vanilla menu button (MENU_BUTTON), a
+     * ticket's later work or a grave sneak): his use, use-on, block-action and interact packets, his own item's use
+     * tick, finish or release, and a server-bound custom payload's task (a mod key, or a mod screen's button sent as a
+     * payload). Never DESTROY: an attack packet stores a launch context but opens no scope, so a break its on-hit code
+     * makes with his player opens an outermost DESTROY frame, and what that break adds is not his.
+     */
+    static final Set<PlayerActionScopeRules.Kind> MARKING_SCOPES = EnumSet.of(
+            PlayerActionScopeRules.Kind.USE,
+            PlayerActionScopeRules.Kind.USE_ON,
+            PlayerActionScopeRules.Kind.PLAYER_ACTION,
+            PlayerActionScopeRules.Kind.INTERACT,
+            PlayerActionScopeRules.Kind.PAYLOAD,
+            PlayerActionScopeRules.Kind.USE_TICK);
+
+    /**
+     * Rule 4's scopes, read only by nullSourceExplosionActor: MARKING_SCOPES plus his own break session (DESTROY),
+     * whose null-source explosions name him on their block rows (G-LAUNCH-SCOPES). A break session is any outermost
+     * destroyBlock call made with his real, listed player object, which a machine or a later-tick vein miner can make,
+     * so no kill reader may take this set, a DESTROY frame or nullSourceExplosionActor as his own click or tick.
+     */
     static final Set<PlayerActionScopeRules.Kind> ACTING_SCOPES = EnumSet.of(
             PlayerActionScopeRules.Kind.USE,
             PlayerActionScopeRules.Kind.USE_ON,
             PlayerActionScopeRules.Kind.PLAYER_ACTION,
-            PlayerActionScopeRules.Kind.INTERACT);
+            PlayerActionScopeRules.Kind.INTERACT,
+            PlayerActionScopeRules.Kind.DESTROY,
+            PlayerActionScopeRules.Kind.PAYLOAD,
+            PlayerActionScopeRules.Kind.USE_TICK);
+
+    /**
+     * G-LAUNCH-SCOPES: the part of MARKING_SCOPES that runs with no packet context, whose own player acts in rule 1 and
+     * proves an owner assignment: his item's use tick, finish or release and a custom payload's task. A break session
+     * is a rule-4 scope only (ACTING_SCOPES), so DESTROY is not here.
+     */
+    static final Set<PlayerActionScopeRules.Kind> SCOPE_ONLY_ACTING = EnumSet.of(
+            PlayerActionScopeRules.Kind.PAYLOAD,
+            PlayerActionScopeRules.Kind.USE_TICK);
 
     private static final ThreadLocal<Bracket> ACTIVE = new ThreadLocal<>();
     /** Open brackets on every thread: the hot paths read this first. */
@@ -135,8 +173,8 @@ public final class NeoForgeLaunchEvidence {
      * Rules 1 and 2 over the facts of one join, package-private for the rule tests. {@code owner} is the entity's
      * owner or cause at the add (null for none), {@code actor} the acting player (rule 1) or launcher (rule 2),
      * {@code child} whether the add runs inside his proven projectile's tick bracket, {@code ownerlessAllowed} whether
-     * his own use, use-on, player-action or interact scope is open and unmasked, and {@code proven} whether the
-     * packet proved the projectile's owner assignment to him.
+     * one of his rule-1 scopes (MARKING_SCOPES) is open and unmasked, and {@code proven} whether his packet or his own
+     * use-tick or payload scope proved the projectile's owner assignment to him.
      */
     static boolean marks(Shape shape, Object owner, Object actor, boolean child, boolean ownerlessAllowed,
                          boolean proven) {
@@ -224,9 +262,12 @@ public final class NeoForgeLaunchEvidence {
             child = true;
         } else {
             actor = NeoForgeProjectileActionAuditBridge.actingPlayer();
+            // G-LAUNCH-SCOPES: with no packet context on this thread, his own use-tick or payload scope acts for him.
+            if (actor == null) actor = scopeActor(level);
             if (actor == null || actor.level() != level) return;
             child = false;
-            ownerlessAllowed = PlayerActionScopes.launchActor(ACTING_SCOPES) == actor;
+            // Never his break session: an attack's on-hit break opens a DESTROY frame under the attack's context.
+            ownerlessAllowed = PlayerActionScopes.launchActor(MARKING_SCOPES) == actor;
         }
         if (actor == null || !realPlayer(actor) || PlayerActionScopes.masksLaunch(actor.getUUID())) return;
 
@@ -363,9 +404,11 @@ public final class NeoForgeLaunchEvidence {
 
     /**
      * Rule 4 and E8: the player a null-source explosion set off now names, or null: the launcher inside an
-     * unsuspended tick bracket not disturbed after rest, or the player of his own unsuspended use, use-on,
-     * player-action or interact scope; never inside a command, a strike, a hit-back (P2-K8) or while another explosion
-     * removes blocks in the bracket's level (or, with no bracket, the player's). Never throws.
+     * unsuspended tick bracket not disturbed after rest, or the player of his own unsuspended acting scope
+     * (ACTING_SCOPES, his break session included); never inside a command, a strike, a hit-back (P2-K8) or while
+     * another explosion removes blocks in the bracket's level (or, with no bracket, the player's). In a scope it names
+     * the blast's block rows only: a break session may be a machine's or a later-tick break with his player object, so
+     * no kill reader may take its answer as his own click or tick. Never throws.
      */
     static ServerPlayer nullSourceExplosionActor() {
         try {
@@ -385,6 +428,45 @@ public final class NeoForgeLaunchEvidence {
             return ExplosionRemovalAudit.removingBlocksNow(level) ? null : player;
         } catch (Throwable failure) {
             report("explosion", failure);
+            return null;
+        }
+    }
+
+    /**
+     * G-LAUNCH-SCOPES: the player of this thread's own open use-tick or payload scope, when no packet context is stored on
+     * this thread at all (an invalidated one never falls back), no bracket is open, and no command, hit-back or other
+     * explosion removing blocks in {@code level} is running. He is real and listed, not removed, on his own server thread
+     * and in {@code level}; his scope is unsuspended and no foreign handle runs in it (launchActor). Null otherwise.
+     * Never throws.
+     */
+    static ServerPlayer scopeActor(Level level) {
+        try {
+            if (level == null || NeoForgeProjectileActionAuditBridge.actionContextPresent()) return null;
+            if (OPEN.get() > 0 && innermost() != null) return null;
+            if (CommandCreditGuard.active() || RetaliationScope.hitBackOpen()) return null;
+            ServerPlayer player = PlayerActionScopes.launchActor(SCOPE_ONLY_ACTING);
+            if (player == null || player.isRemoved() || !player.server.isSameThread() || player.level() != level
+                    || !realPlayer(player)) {
+                return null;
+            }
+            return ExplosionRemovalAudit.removingBlocksNow(level) ? null : player;
+        } catch (Throwable failure) {
+            report("scope", failure);
+            return null;
+        }
+    }
+
+    /**
+     * G-LAUNCH-SCOPES, the owner proof with no packet: the UUID of {@link #scopeActor} when {@code owner} is that very
+     * player and {@code projectile} is not yet added to its level; null otherwise. Never throws.
+     */
+    static UUID scopeLauncherFor(Projectile projectile, Entity owner) {
+        try {
+            if (projectile == null || !(owner instanceof ServerPlayer) || projectile.isAddedToLevel()) return null;
+            ServerPlayer player = scopeActor(projectile.level());
+            return player != null && owner == player ? player.getUUID() : null;
+        } catch (Throwable failure) {
+            report("scope", failure);
             return null;
         }
     }
@@ -459,9 +541,10 @@ public final class NeoForgeLaunchEvidence {
      * For a per-mod adapter's hook on a mod entity that is no Projectile, PrimedTnt, LightningBolt, AreaEffectCloud,
      * TraceableEntity or OwnableEntity (a plain Entity holding only an owner UUID, MissileThrusterEntity): marks it at
      * depth 0 for the player of this thread's packet only when {@code ownerId}, the owner the mod gave it, is that
-     * player and his own use, use-on, player-action or interact scope is open and unmasked (build plan :6215, :6216;
-     * never an attack packet). Rule 1's masks apply, the hit-back mask included, and only while the entity is not yet
-     * added. A living entity is never marked. Returns whether it marked. Never throws.
+     * player and one of his rule-1 scopes (MARKING_SCOPES; with no packet, his use-tick or payload scope) is open and
+     * unmasked (build plan :6215, :6216; never an attack packet or a break session). Rule 1's masks apply, the hit-back
+     * mask included, and only while the entity is not yet added. A living entity is never marked. Returns whether it
+     * marked. Never throws.
      */
     public static boolean markForCurrentAction(Entity entity, UUID ownerId) {
         try {
@@ -476,9 +559,10 @@ public final class NeoForgeLaunchEvidence {
             if (CommandCreditGuard.active() || ExplosionRemovalAudit.removingBlocksNow(level)) return false;
             if (RetaliationScope.hitBackOpen()) return false;
             ServerPlayer actor = NeoForgeProjectileActionAuditBridge.actingPlayer();
-            // launchActor answers only his own acting scope, unsuspended and with no Foreign handle (rule 1's mask).
+            if (actor == null) actor = scopeActor(level);
+            // launchActor answers only his own rule-1 scope, unsuspended and with no Foreign handle (rule 1's mask).
             if (actor == null || actor.level() != level || !realPlayer(actor) || !ownerId.equals(actor.getUUID())
-                    || PlayerActionScopes.launchActor(ACTING_SCOPES) != actor) {
+                    || PlayerActionScopes.launchActor(MARKING_SCOPES) != actor) {
                 return false;
             }
             write(entity, carrier, actor.getUUID(), level.getGameTime(), 0);

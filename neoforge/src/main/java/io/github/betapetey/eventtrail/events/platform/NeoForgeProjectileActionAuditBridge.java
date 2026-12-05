@@ -11,6 +11,8 @@ import java.util.UUID;
  * synchronously inside a real ServerGamePacketListenerImpl use/release action.
  * No candidate outlives that packet call; the retained projectile marker is a
  * single UUID and is cleared whenever ownership changes without that proof.
+ * With no packet context on the thread at all, the player's own use-tick or payload scope proves the assignment the
+ * same way (G-LAUNCH-SCOPES).
  *
  * <p>KL-60 (item 2 F3): a context is stored unarmed and armed only after {@code ThreadLocal.set} returns. A set that
  * throws after storing (a {@link VirtualMachineError} in its clean-up) leaves an unarmed context that proves nothing;
@@ -63,6 +65,9 @@ public final class NeoForgeProjectileActionAuditBridge {
                 // in an attack packet say) is never proven the packet player's own.
                 && !RetaliationScope.hitBackOpen()) {
             launcherId = context.player.getUUID();
+        } else if (context == null) {
+            // G-LAUNCH-SCOPES: no packet context on this thread at all: his own use-tick or payload scope proves it.
+            launcherId = NeoForgeLaunchEvidence.scopeLauncherFor(projectile, owner);
         }
         // Any unproven reassignment invalidates earlier action evidence.
         carrier.eventtrail$setActionLauncherId(launcherId);
@@ -80,6 +85,11 @@ public final class NeoForgeProjectileActionAuditBridge {
         ServerPlayer player = context.player;
         if (!player.server.isSameThread() || player.isRemoved()) return null;
         return player;
+    }
+
+    /** G-LAUNCH-SCOPES: whether any packet context, valid or not, is stored on this thread. Read only. */
+    static boolean actionContextPresent() {
+        return ACTIVE_ACTION.get() != null;
     }
 
     public static boolean wasLaunchedByPlayerAction(Entity projectile, UUID playerId) {
