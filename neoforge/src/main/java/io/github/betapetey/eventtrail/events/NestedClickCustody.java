@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -91,6 +92,17 @@ final class NestedClickCustody {
         ItemStack shellAfter = slotKept ? proof.clickedAfter() : proof.carriedAfter();
         CustodyDomain shellDomain = slotKept ? slotDomain : CustodyDomain.CURSOR;
         CustodyDomain otherDomain = slotKept ? CustodyDomain.CURSOR : slotDomain;
+        // An ender chest item lying in a device slot is not a shell whose contents sit in the device. A mod may let a
+        // click reach an ender chest item in a device slot and move items to or from the player's own ender chest,
+        // which is in no snapshot (reported for Easy Shulker Boxes; not read from its jar). Vanilla's item carries an
+        // empty CONTAINER component, which the contents check already refuses; one without it would meet the
+        // click-alone rule and write a wrong deposit or withdrawal at the device. Both are refused here (no row; a
+        // wrong row is worse than a missing one). Exact item only. A carried or player-side ender chest item keeps
+        // today's handling: the items it takes or gives really leave or enter the device. A device-slot shell kept its
+        // item (slotKept), so checking shellBefore alone is enough.
+        if (shellDomain == CustodyDomain.DEVICE && shellBefore.is(Items.ENDER_CHEST)) {
+            return Outcome.refused("REMOTE_STORE_SHELL_IN_DEVICE");
+        }
 
         InventoryItemIdentity shellBeforeIdentity;
         InventoryItemIdentity shellAfterIdentity;

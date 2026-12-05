@@ -4,6 +4,7 @@ import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.NonNullList;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
@@ -88,11 +89,16 @@ public final class OwnedBackingProof {
     }
 
     static Inspection blockProof(BlockEntity owner, Consumer<Throwable> reporter, OwnerFieldReader reader) {
-        return new Inspection(owner, reporter, null, reader);
+        return new Inspection(owner, reporter, null, null, reader);
     }
 
     static Inspection entityProof(Object owner, Container container, Consumer<Throwable> reporter) {
-        return new Inspection(owner, reporter, container, Field::get);
+        return entityProof(owner, container, null, reporter);
+    }
+
+    static Inspection entityProof(Object owner, Container container, Container bodyArmor,
+            Consumer<Throwable> reporter) {
+        return new Inspection(owner, reporter, container, bodyArmor, Field::get);
     }
 
     @FunctionalInterface
@@ -104,6 +110,7 @@ public final class OwnedBackingProof {
         private final Object owner;
         private final Consumer<Throwable> reporter;
         private final Container entityContainer;
+        private final Container bodyArmor;
         private final OwnerFieldReader fieldReader;
         private final Map<Object, Boolean> held = new IdentityHashMap<>();
         private final Map<Object, Result> checked = new IdentityHashMap<>();
@@ -112,11 +119,12 @@ public final class OwnedBackingProof {
         private boolean initialized;
         private Refusal invalid;
 
-        private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer,
+        private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer, Container bodyArmor,
                 OwnerFieldReader fieldReader) {
             this.owner = owner;
             this.reporter = reporter;
             this.entityContainer = entityContainer;
+            this.bodyArmor = bodyArmor;
             this.fieldReader = fieldReader;
         }
 
@@ -132,6 +140,7 @@ public final class OwnedBackingProof {
                         inspectFields(block);
                     } else {
                         held.put(entityContainer, true);
+                        if (bodyArmor != null) held.put(bodyArmor, true);
                     }
                     initialized = true;
                 }
@@ -238,6 +247,12 @@ public final class OwnedBackingProof {
             int size;
             Object contents;
             if (!held.containsKey(value)) throw new Rejected(Refusal.NO_OWNER_FIELD);
+            if (value == bodyArmor) {
+                if (!(owner instanceof AbstractHorse horse) || horse.getBodyArmorAccess() != bodyArmor
+                        || bodyArmor.getContainerSize() != 1) throw new Rejected(Refusal.UNKNOWN_STORE);
+                // This container reads the horse's BODY equipment cell directly.
+                return new Leaf(value, Kind.CONTAINER, 1, owner, value);
+            }
             if (value instanceof ItemStackHandler handler
                     && isPlainLeaf(handler, ItemStackHandler.class, HANDLER_ACCESS, owner)) {
                 kind = Kind.HANDLER;

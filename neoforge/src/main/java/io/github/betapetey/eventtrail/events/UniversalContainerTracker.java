@@ -576,7 +576,7 @@ public final class UniversalContainerTracker {
                 && EventTrailManager.getInstance().admitCaptureWithWriteCapacity();
         if (!transactionTracking && !accessTracking) return;
 
-        Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> physical =
+        Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> clickedPhysical =
                 recent == null
                         ? Optional.empty()
                         : WholeMenuPhysicalTargetResolver.resolveLegacy(
@@ -585,6 +585,14 @@ public final class UniversalContainerTracker {
                                 player.level(),
                                 recent.pos,
                                 MAX_MENU_DESCRIPTORS);
+        // chested-03 fix: the click wins when its proof passes; otherwise a rider's own vehicle screen opens through
+        // the riding target, which proves entity ownership only (never a legacy block match). The adapter path and
+        // the "items not tracked" rows keep the click, as before.
+        OpenTarget opening = openTarget(recent,
+                click -> clickedPhysical.isPresent() || ownedProofPasses(player, menu, click),
+                player.serverLevel(), player.getVehicle(), System.currentTimeMillis());
+        Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> physical =
+                opening.legacyMatchAllowed() ? clickedPhysical : Optional.empty();
 
         // Catch-all (Owner decision A, 11-14): the family whose selected adapter must yield a session, its mark, and
         // whether the open itself failed (the catch below).
@@ -612,7 +620,7 @@ public final class UniversalContainerTracker {
             if (!selection.selected()) {
                 // ob-fix-01 (MINOR-2): only an opened owned session returns here. A refused or failed proof (its
                 // failure counted once where it was caught) goes on to the base's rows and counts below.
-                if (openOwnedPhysical(player, menu, recent, accessTracking)) return;
+                if (openOwnedPhysical(player, menu, opening.target(), accessTracking)) return;
                 // Own-slot "opened" line (Owner decision A, 11-14): no adapter and no vanilla handling takes this
                 // screen (NO_MATCH). Only a screen proven to be the clicked block's gets OPEN/CLOSE rows marked "items
                 // not tracked"; any other gets no row and a count, as an unresolved target before.
@@ -3193,9 +3201,64 @@ public final class UniversalContainerTracker {
     /** An entity interaction cannot also prove that a block opened an own-slot screen. */
     private static void rememberEntityTarget(ServerPlayer player, Entity entity, Level level, BlockPos pos, String label) {
         if (!preparePlayerTracking(player)) return;
+        RECENT_TARGETS.put(player.getUUID(), entityTarget(entity, level, pos, label, System.currentTimeMillis()));
+    }
+
+    static RecentTarget ridingInventoryTarget(RecentTarget recent, ServerLevel level, Entity vehicle, long whenMs) {
+        if (recent != null || !(vehicle instanceof HasCustomInventoryScreen)
+                || vehicle.level() != level || vehicle.isRemoved() || !vehicle.isAlive()) return null;
+        UUID uuid = vehicle.getUUID();
+        if (uuid == null || level.getEntity(uuid) != vehicle) return null;
+        String label;
+        try {
+            label = vehicle.getName().getString();
+        } catch (Throwable ignored) {
+            label = null;
+        }
+        return entityTarget(vehicle, level, vehicle.blockPosition(), label, whenMs);
+    }
+
+    /** The interaction an open is proven against, and whether a legacy block match may name it. */
+    record OpenTarget(RecentTarget target, boolean legacyMatchAllowed) {
+        static final OpenTarget NONE = new OpenTarget(null, false);
+    }
+
+    /**
+     * chested-03 fix (MAJOR-1, MINOR-1, MINOR-3). A consumed click wins when its proof passes, and is kept unproven
+     * when the player rides nothing with its own inventory screen (the path before this fix). Otherwise the riding
+     * target of the player's current vehicle is used, for any screen: the whole-menu proof decides later, so a screen
+     * that is not the vehicle's own writes no row. A riding target never allows a legacy block match. The click's proof
+     * runs at most once, and only when there is also a riding target.
+     */
+    static OpenTarget openTarget(RecentTarget clicked, Predicate<RecentTarget> clickProof, ServerLevel level,
+            Entity vehicle, long whenMs) {
+        RecentTarget riding = ridingInventoryTarget(null, level, vehicle, whenMs);
+        if (clicked != null && (riding == null || clickProof.test(clicked))) return new OpenTarget(clicked, true);
+        return riding == null ? OpenTarget.NONE : new OpenTarget(riding, false);
+    }
+
+    /** Whether the whole-menu proof names the click's own block or entity as this screen's owner; opens nothing. */
+    private static boolean ownedProofPasses(ServerPlayer player, AbstractContainerMenu menu, RecentTarget click) {
+        if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(STANDARD_PHYSICAL.adapterId())) return false;
+        boolean[] reported = {false};
+        Consumer<Throwable> reporter = failure -> {
+            if (!reported[0]) {
+                reported[0] = true;
+                reportOwnedBackingFailure(SITE_OPEN_BACKING, failure);
+            }
+        };
+        try {
+            return resolveOwnedTarget(menu, player, player.level(), click, reporter).isPresent();
+        } catch (RuntimeException | LinkageError failure) {
+            reporter.accept(failure);
+            return false;
+        }
+    }
+
+    private static RecentTarget entityTarget(Entity entity, Level level, BlockPos pos, String label, long whenMs) {
         var interaction = new EntityInteraction(entity, entity.getUUID(), level);
-        RECENT_TARGETS.put(player.getUUID(), new RecentTarget(level.dimension(), pos.immutable(), label,
-                System.currentTimeMillis(), RecentTarget.NO_TICK, null, true, false, interaction));
+        return new RecentTarget(level.dimension(), pos.immutable(), label,
+                whenMs, RecentTarget.NO_TICK, null, true, false, interaction);
     }
 
     private static void rememberTarget(ServerPlayer player, ResourceKey<Level> dimension, BlockPos pos, String label,

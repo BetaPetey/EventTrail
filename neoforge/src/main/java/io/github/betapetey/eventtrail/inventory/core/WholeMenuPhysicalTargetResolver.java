@@ -11,9 +11,11 @@ import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.HorseInventoryMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -144,7 +146,8 @@ public final class WholeMenuPhysicalTargetResolver {
             return Optional.empty();
         }
         try {
-            return describeOwned(menu, playerInventory, owner, OwnedBackingProof.blockProof(owner, failureReporter))
+            return describeOwned(menu, playerInventory, owner, OwnedBackingProof.blockProof(owner, failureReporter),
+                    null, null)
                     .map(owned -> new ResolvedTarget(null, List.of(owner), List.of(position.immutable()),
                             position, blockKey(level, position), BackingContextKind.WORLD_BLOCK, owned));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -181,7 +184,16 @@ public final class WholeMenuPhysicalTargetResolver {
                 store = ((InvWrapper) handler).getInv();
                 if (!(store instanceof SimpleContainer)) return Optional.empty();
             }
-            return describeOwned(menu, playerInventory, entity, OwnedBackingProof.entityProof(entity, store, failureReporter))
+            Container horseInventory = null;
+            Container bodyArmor = null;
+            if (menu.getClass() == HorseInventoryMenu.class && entity instanceof AbstractHorse horse) {
+                if (store != horse.getInventory()) return Optional.empty();
+                horseInventory = store;
+                bodyArmor = horse.getBodyArmorAccess();
+                if (bodyArmor == null || bodyArmor == store) return Optional.empty();
+            }
+            return describeOwned(menu, playerInventory, entity,
+                    OwnedBackingProof.entityProof(entity, store, bodyArmor, failureReporter), horseInventory, bodyArmor)
                     .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
                             ContainerTarget.entityKey(uuid), BackingContextKind.ENTITY_BOUND, owned));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -200,7 +212,13 @@ public final class WholeMenuPhysicalTargetResolver {
     }
 
     private static Optional<OwnedMenu> describeOwned(AbstractContainerMenu menu, Inventory inventory, Object owner,
-            OwnedBackingProof.Inspection proof) {
+            OwnedBackingProof.Inspection proof, Container horseInventory, Container bodyArmor) {
+        boolean horseEquipment = bodyArmor != null;
+        if (horseEquipment && (menu.slots.size() < 2
+                || !isVanillaHorseSaddleSlot(menu.slots.get(0), horseInventory)
+                || !isVanillaHorseArmorSlot(menu.slots.get(1), menu, bodyArmor))) {
+            return Optional.empty();
+        }
         var declared = new ArrayList<MenuPhysicalBacking.DeclaredSlot>();
         var backings = new ArrayList<ProjectedBacking>();
         var byLeaf = new IdentityHashMap<Object, ProjectedBacking>();
@@ -216,7 +234,9 @@ public final class WholeMenuPhysicalTargetResolver {
                 declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.PLAYER, Optional.empty()));
                 continue;
             }
-            if (slot.container instanceof Inventory || !nativeSlotAccess(slot)) return Optional.empty();
+            boolean armorSlot = horseEquipment && index == 1;
+            if (slot.container instanceof Inventory || (!armorSlot
+                    && (slot.container == bodyArmor || !nativeSlotAccess(slot)))) return Optional.empty();
             Object store = slot instanceof SlotItemHandler itemSlot ? itemSlot.getItemHandler() : slot.container;
             var result = proof.prove(store);
             if (!result.accepted()) {
@@ -249,7 +269,9 @@ public final class WholeMenuPhysicalTargetResolver {
             var cell = result.cells().get(nativeIndex);
             var backing = byLeaf.get(cell.leaf().identity());
             int projected = backing.indices.get(cell.index());
-            var role = StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, true);
+            var role = horseEquipment && index < 2
+                    ? InventorySlotRole.STORAGE
+                    : StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, true);
             InventorySlotRole previousRole = backing.represented.putIfAbsent(projected, role);
             if (previousRole != null && previousRole != role) return Optional.empty();
             declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, role, Optional.of(
@@ -261,6 +283,32 @@ public final class WholeMenuPhysicalTargetResolver {
         var description = new MenuPhysicalBacking.Description(owner,
                 backings.stream().map(ProjectedBacking::describe).toList(), declared, true);
         return Optional.of(new OwnedMenu(description, originalCells));
+    }
+
+    private static boolean isVanillaHorseSaddleSlot(Slot slot, Container store) {
+        return slot != null && slot.container == store && slot.index == 0 && slot.getContainerSlot() == 0
+                && slot.getClass().getSuperclass() == Slot.class && isAnonymousHorseMenuSlot(slot.getClass());
+    }
+
+    static boolean isVanillaHorseArmorSlot(Slot slot, AbstractContainerMenu menu, Container access) {
+        if (slot == null || access == null || menu == null || menu.getClass() != HorseInventoryMenu.class
+                || slot.container != access || slot.index != 1 || slot.getContainerSlot() != 0
+                || menu.slots.size() < 2 || menu.slots.get(1) != slot) return false;
+        Class<?> type = slot.getClass();
+        Class<?> superclass = type.getSuperclass();
+        // Vanilla's body equipment slot delegates its actual cell access to its backing container.
+        // Defence in depth, on purpose: the superclass name, the direct Slot parent and the declared-method checks
+        // back each other (and the anonymous-class check) up, so in vanilla no single one of them is testable alone.
+        if (!isAnonymousHorseMenuSlot(type) || superclass.getSuperclass() != Slot.class
+                || !superclass.getName().equals("net.minecraft.world.inventory.ArmorSlot")) return false;
+        for (var method : type.getDeclaredMethods()) {
+            if (SLOT_ACCESS.contains(method.getName())) return false;
+        }
+        return true;
+    }
+
+    private static boolean isAnonymousHorseMenuSlot(Class<?> type) {
+        return type.isAnonymousClass() && type.getEnclosingClass() == HorseInventoryMenu.class;
     }
 
     private static boolean nativeSlotAccess(Slot slot) {
