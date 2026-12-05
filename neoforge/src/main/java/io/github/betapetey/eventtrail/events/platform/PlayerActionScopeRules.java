@@ -44,11 +44,13 @@ import net.neoforged.neoforge.common.DataMapHooks;
  *       the block's fluid state shows put in (empty to a source) or taken out (a source to empty), and counts any
  *       other same-Block fluid change. A third exception (R2-3, lead rulings review 2): a real player's break of a
  *       double slab that leaves one slab of the same Block at that position (KleeSlabs) is a break row of one slab.</li>
- *   <li>A vanilla block family: nothing. The families are the click families (cauldron fills, flower pots, cake and
- *       candle cake, copper weathering and wax; a cake eaten to air in a use scope) and the shape-update conversions
- *       next to a change (review-01 MAJOR-2: a growing plant's head and body, big dripleaf to its stem, bamboo sapling
- *       to bamboo, concrete powder to its concrete). A pumpkin carved with shears is his own click, not a shape
- *       update, so it stays a swap row (brief r2 item 2).</li>
+ *   <li>A vanilla block family: nothing. The families are the click families (flower pots, cake and candle cake;
+ *       a cake eaten to air in a use scope; and, outside his own use scope only, cauldron fills and copper weathering
+ *       and wax: inside his USE or USE_ON scope a cauldron filled or emptied and copper waxed, unwaxed or scraped
+ *       is his Q21 swap row, ASK-VANFAMILY) and the shape-update conversions next to a change (review-01 MAJOR-2:
+ *       a growing plant's head and body, big dripleaf to its stem, bamboo sapling to bamboo, concrete powder to its
+ *       concrete). A pumpkin carved with shears is his own click, not a shape update, so it stays a swap row
+ *       (brief r2 item 2).</li>
  *   <li>A block or fluid to air, or a block to the very fluid it held (review-02 MAJOR-1: seagrass, a waterlogged
  *       ladder): a break row of the old block. Air to a block or fluid: a place row of the new
  *       block (Q12 fluids are place and break rows).</li>
@@ -320,11 +322,15 @@ final class PlayerActionScopeRules {
      * The vanilla families an ordinary click changes without a different block being put down (plan review), and the
      * vanilla shape-update conversions a change next to them causes (review-01 MAJOR-2). Each conversion is bound
      * only to the block the vanilla code converts to.
+     * A cauldron pair and a copper pair are a family only outside his own use scope (ASK-VANFAMILY).
      */
     static boolean sameFamily(BlockState before, BlockState after, Kind kind) {
         Block a = before.getBlock();
         Block b = after.getBlock();
-        if (a instanceof AbstractCauldronBlock && b instanceof AbstractCauldronBlock) return true;
+        // ASK-VANFAMILY (the Owner, read 12:52 AM 12-05): a cauldron filled or emptied, and copper waxed, unwaxed
+        // or scraped, inside his own use scope are his Q21 swap rows; in every other scope they stay a family.
+        boolean own = kind != null && kind.isUse();
+        if (a instanceof AbstractCauldronBlock && b instanceof AbstractCauldronBlock) return !own;
         if (a instanceof FlowerPotBlock && b instanceof FlowerPotBlock) return true;
         if (cake(a) && cake(b)) return true;
         if (cake(a) && after.isAir() && kind != null && kind.isUse()) return true;
@@ -338,7 +344,7 @@ final class PlayerActionScopeRules {
         if (a instanceof BambooSaplingBlock && b == Blocks.BAMBOO) return true;
         // ConcretePowderBlock#updateShape: powder touching water becomes its own concrete.
         if (a instanceof ConcretePowderBlock powder && b != null && b == concreteOf(powder)) return true;
-        return copperBase(a) != null && copperBase(a) == copperBase(b);
+        return !own && copperBase(a) != null && copperBase(a) == copperBase(b);
     }
 
     /** The four vanilla growing plants, head then body (GrowingPlantHeadBlock#getBodyBlock is protected). */
