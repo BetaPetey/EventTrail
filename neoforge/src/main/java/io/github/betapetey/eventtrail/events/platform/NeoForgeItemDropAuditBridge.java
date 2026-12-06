@@ -221,8 +221,12 @@ public final class NeoForgeItemDropAuditBridge {
      * Observes CommonHooks only after its toss hook and addFreshEntity call
      * return. A non-null entity is still rejected unless the exact instance is
      * registered in the operation's ServerLevel.
+     * FU-417: every returned toss is first offered to the pickup bridge, which marks it only while a command runs
+     * (/give's overflow), so the player's pickup of it writes no row. A command's toss opens no operation here, so it
+     * writes no drop row either (neither /give's overflow nor its short-lived pickup-animation item).
      */
     public static void observeTossResult(net.minecraft.world.entity.player.Player player, ItemEntity entity) {
+        NeoForgeItemPickupAuditBridge.observeCommandToss(entity);
         ActiveOperation operation = ACTIVE.get();
         if (operation == null) return;
 

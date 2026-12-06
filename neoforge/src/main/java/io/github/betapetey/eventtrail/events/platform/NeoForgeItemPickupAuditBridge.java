@@ -16,6 +16,12 @@ import net.minecraft.world.item.ItemStack;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.lang.ref.WeakReference;
+import java.util.Collections;
+import java.util.Map;
+import java.util.UUID;
+import java.util.WeakHashMap;
+
 /**
  * NeoForge 1.21.1 boundary around the one player-inventory insertion in
  * {@link ItemEntity#playerTouch}. Direct backpack, block, and network inserts
@@ -26,8 +32,53 @@ public final class NeoForgeItemPickupAuditBridge {
     private static final RateLimitedDiagnosticGate FAILURE_DIAGNOSTICS =
             new RateLimitedDiagnosticGate(60_000L);
     private static final Boundary INACTIVE = new Boundary(null);
+    /**
+     * FU-417: item entities a command tossed through a player's own drop (vanilla /give's overflow). Weak, so a mark
+     * never keeps an item alive; each value refers back to its exact key, because Entity.equals compares entity
+     * numbers only and a mark must hold for the one instance the command tossed.
+     */
+    private static final Map<ItemEntity, WeakReference<ItemEntity>> COMMAND_TOSSED =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private NeoForgeItemPickupAuditBridge() {
+    }
+
+    /**
+     * FU-417 (the Owner, 12-04, item C; 12:12 AM 12-06): /give puts what fits into the player's inventory and tosses
+     * the rest at the player through the player's own drop, then lets only that player pick it up at once. That
+     * pickup is the command delivering its own items, so it writes no pickup row, the same as a /give into an
+     * inventory with room. Called for every toss CommonHooks returns; it marks the item only while a command is known
+     * to run ({@link CommandPresence#knownInCommand}), so a toss whose command state cannot be read stays unmarked and
+     * its pickup keeps its row. Summoned items and spilled loot never pass a player's toss, so their pickups keep
+     * their rows. Known limit: the mark lives in memory on this item entity only, so a pickup after a restart, after
+     * the item's chunk unloads and loads again, or after the item goes through a portal (a new entity) writes the row
+     * it wrote before FU-417; and when vanilla merges it on the ground with an unmarked item named for the same player
+     * ({@code ItemEntity.tryToMerge}), the surviving entity's mark decides for the whole pile, so the summoned item's
+     * count can lose its row or the overflow's count can gain one. Never throws.
+     */
+    public static void observeCommandToss(ItemEntity entity) {
+        try {
+            if (entity == null || !CommandPresence.knownInCommand()) return;
+            COMMAND_TOSSED.put(entity, new WeakReference<>(entity));
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("mark a command's item toss", failure);
+        }
+    }
+
+    /** True only for the exact instance {@link #observeCommandToss} marked. */
+    static boolean commandTossed(ItemEntity entity) {
+        if (entity == null) return false;
+        WeakReference<ItemEntity> mark = COMMAND_TOSSED.get(entity);
+        return mark != null && mark.get() == entity;
+    }
+
+    /**
+     * FU-417: a pickup is the command's own delivery only when a command tossed the item and set the picking player as
+     * the one player who may take it (/give's overflow). A command toss nobody was named for, or a pickup by anyone
+     * else, keeps its row.
+     */
+    static boolean isCommandDelivery(boolean tossedByCommand, UUID target, UUID picker) {
+        return tossedByCommand && target != null && target.equals(picker);
     }
 
     /** Captures immutable post-Pre input and exact accountable possession count. */
@@ -64,7 +115,9 @@ public final class NeoForgeItemPickupAuditBridge {
                     itemEntity.getUUID(),
                     itemEntity.blockPosition(),
                     original,
-                    exactPossessionCount(inventory, original)));
+                    exactPossessionCount(inventory, original),
+                    isCommandDelivery(
+                            commandTossed(itemEntity), itemEntity.getTarget(), player.getUUID())));
         } catch (RuntimeException | LinkageError failure) {
             logFailure("capture item-pickup input", failure);
             return INACTIVE;
@@ -113,6 +166,8 @@ public final class NeoForgeItemPickupAuditBridge {
             } catch (RuntimeException | LinkageError failure) {
                 logFailure("resynchronize container possession", failure);
             }
+            // FU-417: the command's own delivery (/give's overflow) writes no row; the resync above still ran.
+            if (pending.commandDelivery) return;
             if (pending.actor == null
                     || !EventTrailConfig.TRACK_ITEM_PICKUPS.get()
                     || pending.actor.actorKind() == ActorProvenance.ActorKind.SYNTHETIC_PLAYER
@@ -203,7 +258,8 @@ public final class NeoForgeItemPickupAuditBridge {
             java.util.UUID itemEntityId,
             net.minecraft.core.BlockPos position,
             ItemStack originalStack,
-            long possessionBefore) {
+            long possessionBefore,
+            boolean commandDelivery) {
         private PendingInsertion {
             position = position.immutable();
             originalStack = originalStack.copy();

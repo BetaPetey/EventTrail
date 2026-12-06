@@ -83,6 +83,53 @@ public final class NeoForgeEntityDeathAuditBridge {
     }
 
     /**
+     * FU-416 (Owner 12:12 AM 12-06, "the /kill death row", reversing the 11-22 "keep the /kill death row"): a player
+     * killed by the {@code /kill} command gets no death row, and the death writes no other row (no kill credit). True
+     * only for a player victim whose killing damage is {@code /kill}'s own ({@code killCommandDamage}, see
+     * {@link #isKillCommandDamage}) while the server's command scope is open ({@code commandScopeOpen}:
+     * {@link CommandCreditGuard}'s scope around the server's command execution, where
+     * {@code /kill} runs whether typed, from a command block or from a function). Every other player death inside a
+     * command still writes its row: {@code /damage} with any damage type, with or without {@code by}; other damage a
+     * command block or a function deals; and a death inside a grave mod's own command method. A failure to read either
+     * answer is "not /kill", so a real death is never dropped. Never throws short of a {@link VirtualMachineError}.
+     *
+     * <p>KL: only a death inside the command's own execution is skipped. A death that lands later from something a
+     * command set off (a summoned creeper's blast, {@code /effect ... wither}, {@code /tp} into lava, a summoned
+     * lightning bolt) happens on a later tick, outside the command, and still writes its death row. A mod's own command
+     * that kills a player through {@code kill()} (or hurts them with the level's own generic-kill source) inside the
+     * server's command scope uses {@code /kill}'s exact damage and is skipped too; a mod that dispatches {@code /kill}
+     * outside the server's command scope is not, and keeps the row. Mob deaths need no skip: a mob's death writes a row
+     * only as a player's kill, and kill credit inside a command is already withheld
+     * ({@link CommandCreditGuard#screen}).</p>
+     */
+    static boolean skipsKillCommandDeath(
+            boolean victimIsPlayer, BooleanSupplier killCommandDamage, BooleanSupplier commandScopeOpen) {
+        if (!victimIsPlayer || killCommandDamage == null || commandScopeOpen == null) return false;
+        try {
+            // The scope first: outside every command nothing else is read.
+            return commandScopeOpen.getAsBoolean() && killCommandDamage.getAsBoolean();
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable unreadable) {
+            return false;
+        }
+    }
+
+    /**
+     * FU-416: {@code /kill}'s own damage, the exact source instance. {@code KillCommand.kill} calls
+     * {@code Entity.kill()} on each target; for a living target {@code LivingEntity.kill()} is
+     * {@code hurt(damageSources().genericKill(), Float.MAX_VALUE)}, the level's one cached source of the
+     * {@code minecraft:generic_kill} type with no entity ({@code DamageSources.genericKill()} returns a final field set
+     * once from {@code source(DamageTypes.GENERIC_KILL)}). Neither Player nor ServerPlayer overrides {@code kill()}, and
+     * nothing else in Minecraft or NeoForge hurts with that type. {@code /damage} always builds a new
+     * {@code DamageSource}, so even {@code /damage <player> <amount> minecraft:generic_kill} is not this instance and
+     * keeps its row. {@code levelGenericKill} is the victim's level's {@code damageSources().genericKill()}.
+     */
+    static boolean isKillCommandDamage(DamageSource source, DamageSource levelGenericKill) {
+        return source != null && source == levelGenericKill && source.is(DamageTypes.GENERIC_KILL);
+    }
+
+    /**
      * Snapshots live victim and DamageSource state only after NeoForge's final
      * LivingDeathEvent decision returned not-cancelled. No live object escapes.
      */
@@ -90,6 +137,11 @@ public final class NeoForgeEntityDeathAuditBridge {
             LivingEntity victim,
             DamageSource source) {
         if (source == null || !canBegin(victim) || victim.getHealth() > 0.0F) {
+            return Optional.empty();
+        }
+        // FU-416 (Owner 12:12 AM 12-06): a player killed by /kill writes no row; every other death keeps its row.
+        if (skipsKillCommandDeath(victim instanceof Player,
+                () -> isKillCommandDamage(source, victim.damageSources().genericKill()), CommandCreditGuard::active)) {
             return Optional.empty();
         }
 

@@ -75,6 +75,25 @@ Container recording covers vanilla containers and some storage mods. It records 
 player; automation is not attributed to a player. Support for other mods is version-specific and is still being
 tested; it is not a claim of compatibility with every storage mod.
 
+A command is not recorded as a player's action. Blocks and items a command changes (for example with `/setblock`,
+`/fill`, `/clear` or `/give`) are not recorded, and a kill made by a command's damage is not credited to a player. In
+particular:
+
+- An explosion a command sets off names no player, even when the command sets it off as a player; it is recorded like
+  an explosion no player caused. TNT a player places or lights stays that player's action.
+- A player killed with `/kill` (typed, or run from a command block or a function) gets no death record. Other deaths
+  are still recorded, including a death from `/damage` (a player named with `by` is not credited with the kill)
+  and a death that happens later from something a command set off, such as a summoned creeper's blast or `/tp` into
+  lava.
+- What `/give` cannot fit into the inventory is dropped at the player's feet for that player alone, and picking it up
+  is not recorded. It is recorded as an ordinary pickup if the server restarts first, if that spot's chunk unloads
+  first, or if the item goes through a portal first. If it merges on the ground with other items meant only for that
+  player, the merged pile is recorded, or left out, as a whole.
+
+Some things that follow a command are still recorded as a player's action. When a command closes a player's open
+screen, or kills the player while a screen is open, the items that fall out of that screen are recorded as that
+player's drops. Picking up a summoned item, or loot spilled on the ground, is recorded as the player's pickup.
+
 ## Commands
 
 ```text

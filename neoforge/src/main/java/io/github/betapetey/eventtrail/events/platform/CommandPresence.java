@@ -7,7 +7,8 @@ package io.github.betapetey.eventtrail.events.platform;
  *
  * <p>{@link #inCommand()} is true when either the guard's depth around the server's command execution is open, or a
  * grave mod's own command method is running, marked by that mod's presence wrap through {@link #enterModCommand()} and
- * {@link #exitModCommand()}. A failure to read answers true, so an unreadable state records nothing.</p>
+ * {@link #exitModCommand()}. A failure to read answers true, so an unreadable state records nothing; only
+ * {@link #knownInCommand()}, used where a skip would drop a real action's row, answers false instead.</p>
  */
 public final class CommandPresence {
 
@@ -19,15 +20,32 @@ public final class CommandPresence {
 
     /** True inside any command: the guard's scope, or a grave mod's own command method. */
     public static boolean inCommand() {
+        return answer(CommandPresence::readInCommand, true);
+    }
+
+    /**
+     * The same reading as {@link #inCommand()}, but a failure to read answers false: "not in a command". For a skip
+     * that would drop a real action's row, where an unreadable state must keep the row.
+     */
+    public static boolean knownInCommand() {
+        return answer(CommandPresence::readInCommand, false);
+    }
+
+    /** One reading of {@code reader}; a failure to read gives {@code whenUnreadable}. A VirtualMachineError is rethrown. */
+    static boolean answer(java.util.function.BooleanSupplier reader, boolean whenUnreadable) {
         try {
-            if (CommandCreditGuard.active()) return true;
-            int[] depth = MOD_COMMAND_DEPTH.get();
-            return depth != null && depth[0] > 0;
+            return reader.getAsBoolean();
         } catch (VirtualMachineError fatal) {
             throw fatal;
         } catch (Throwable unreadable) {
-            return true;
+            return whenUnreadable;
         }
+    }
+
+    private static boolean readInCommand() {
+        if (CommandCreditGuard.active()) return true;
+        int[] depth = MOD_COMMAND_DEPTH.get();
+        return depth != null && depth[0] > 0;
     }
 
     /**

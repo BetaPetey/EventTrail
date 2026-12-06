@@ -25,6 +25,10 @@ public final class NeoForgeExplosionActorProvenance {
         // Exclusion precedes exact-action attribution and environment fallback.
         // A recognized synthetic source must never become a neutral explosion.
         if (excludedPlayerSources(direct, indirect)) return Optional.empty();
+        // FU-415 (Owner 12:12 AM 12-06): an explosion set off while a command runs names no player, even when the
+        // command set it off "as" a player or with a player as its source; it gets the same neutral row as an
+        // explosion no player caused. A failure to read the command state answers "in a command" (credit no one).
+        if (CommandPresence.inCommand()) return Optional.of(neutralSource(direct));
         if (io.github.betapetey.eventtrail.events.spells.IronsSpellAuditRuntime.denyExplosion(explosion)) {
             return Optional.of(neutralSource(direct));
         }
@@ -33,9 +37,9 @@ public final class NeoForgeExplosionActorProvenance {
         }
         if (direct instanceof Player player) {
             // FU-288, kill credit B: a player as the explosion's own source is theirs only inside their own click, key
-            // press, attack, action scope or marked ability hit; otherwise a neutral row. The command mask comes first:
-            // inside a command the command rules decide, as before.
-            if (!CommandCreditGuard.active() && !ActedProof.provesExplosion(player)) {
+            // press, attack, action scope or marked ability hit; otherwise a neutral row. A command never reaches here
+            // (FU-415 above).
+            if (!ActedProof.provesExplosion(player)) {
                 return Optional.of(neutralSource(direct));
             }
             return playerActor(

@@ -433,7 +433,10 @@ public final class ExplosionRemovalAudit {
         }
 
         ActorProvenance actor() {
-            return ticket != null ? ticket.actor() : ActorProvenance.environment(neutralLabel, "Explosion");
+            if (ticket == null) return ActorProvenance.environment(neutralLabel, "Explosion");
+            // FU-415 (Owner 12:12 AM 12-06): a bracket opened while a command runs names no player, like the vanilla
+            // explosion's resolver; an unreadable command state answers "in a command".
+            return CommandPresence.inCommand() ? ticket.neutral() : ticket.actor();
         }
     }
 
@@ -464,6 +467,11 @@ public final class ExplosionRemovalAudit {
             } catch (RuntimeException | LinkageError | StackOverflowError ignored) {
                 // A ticket whose owner cannot be checked is not proof.
             }
+            return neutral();
+        }
+
+        /** The neutral actor this ticket answers when it is no proof (and, FU-415, inside a command). */
+        ActorProvenance neutral() {
             return ActorProvenance.environment(neutralLabel, "Explosion");
         }
     }
