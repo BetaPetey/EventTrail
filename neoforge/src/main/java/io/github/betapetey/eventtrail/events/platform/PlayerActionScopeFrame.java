@@ -68,6 +68,13 @@ final class PlayerActionScopeFrame {
          */
         boolean destroyTarget;
 
+        /**
+         * G-BONEMEAL (the Owner, read 12:52 AM 12-05): this first touch was kept after bone meal in his own USE_ON
+         * click (a block the growth put down or changed). It writes a row only for a place or a swap, and the bone
+         * meal never taints it; every other mask does, as for any touch.
+         */
+        boolean growth;
+
         Touch(Key key, BlockState before) {
             this.key = key;
             this.before = before;
@@ -126,7 +133,10 @@ final class PlayerActionScopeFrame {
     private boolean boneMeal;
     private boolean breakSession;
     private int touchesNotChecked;
-    /** GF-DIRECTSTORE: first touches not kept because a mask was on (read only by {@link #touchedOnlyAt}). */
+    /**
+     * GF-DIRECTSTORE: first touches seen while a mask was on (read only by {@link #touchedOnlyAt}). G-BONEMEAL: a
+     * growth touch kept after bone meal is counted too, so touchedOnlyAt answers exactly as before.
+     */
     private int touchesMasked;
     private int dropCellsNotKept;
     private int outsideTicket;
@@ -255,7 +265,11 @@ final class PlayerActionScopeFrame {
         return ticketWorkWrites;
     }
 
-    /** Bone meal was used in this scope: growth after it writes no row (Owner, R2-1). */
+    /**
+     * Bone meal was used in this scope (Owner, R2-1). G-BONEMEAL (the Owner, read 12:52 AM 12-05): after it only his
+     * own USE_ON click keeps a first touch, a growth touch that writes only a place or a swap row; every other frame
+     * kind keeps none.
+     */
     void boneMealUsed() {
         boneMeal = true;
     }
@@ -298,7 +312,9 @@ final class PlayerActionScopeFrame {
         if (suspended > 0 || foreign > 0 || boneMeal) {
             // GF-DIRECTSTORE (fix round 1, MINOR-2): a masked first touch is counted, read only by touchedOnlyAt.
             if (!touches.containsKey(key)) touchesMasked++;
-            return false;
+            // G-BONEMEAL (the Owner, read 12:52 AM 12-05): after bone meal only his own USE_ON click, with no other
+            // mask on, keeps a first touch (a growth touch), counted above all the same.
+            if (suspended > 0 || foreign > 0 || kind != PlayerActionScopeRules.Kind.USE_ON) return false;
         }
         if (touches.containsKey(key)) return false;
         // GF-SCOPE-TICKET: a ticket's frame keeps a first touch only in its origin's level, near the origin; any other
@@ -344,13 +360,14 @@ final class PlayerActionScopeFrame {
      * Review-01 MAJOR-1: a later write that changes a position he already touched ({@code current} is the state
      * just before it). A masked write ({@code externallyMasked}: a command or an explosion removing blocks in that
      * level; or this frame's own masks: suspended, another player's nested action, bone meal) taints the touch and
-     * keeps the state his own writes left; a write of his after that mixes the two.
+     * keeps the state his own writes left; a write of his after that mixes the two. G-BONEMEAL: bone meal never
+     * taints a growth touch (one kept after it); every other mask does.
      */
     void rewrite(Key key, boolean externallyMasked, BlockState current) {
         Touch touch = touches.get(key);
         if (touch == null || current == null) return;
         if (destroying.containsKey(key)) touch.destroyTarget = true;
-        boolean masked = externallyMasked || suspended > 0 || foreign > 0 || boneMeal;
+        boolean masked = externallyMasked || suspended > 0 || foreign > 0 || (boneMeal && !touch.growth);
         if (!touch.tainted()) {
             if (masked) touch.partAfter = current;
         } else if (!masked) {
@@ -361,6 +378,7 @@ final class PlayerActionScopeFrame {
     Touch touch(Key key, BlockState before) {
         Touch touch = new Touch(key, before);
         touch.destroyTarget = destroying.containsKey(key);
+        touch.growth = boneMeal;
         touches.put(key, touch);
         return touch;
     }
@@ -465,6 +483,11 @@ final class PlayerActionScopeFrame {
                     droppedAt(new Key(touch.key.level(), touch.key.position().above())))) {
                 outcome = PlayerActionScopeRules.Outcome.HARVEST;
             }
+            // G-BONEMEAL (the Owner, read 12:52 AM 12-05): a growth touch writes only a place or a swap row; any other
+            // outcome (a break, a same-Block age-up, a harvest, a fluid change, an unproven change) writes nothing and
+            // is counted nowhere.
+            if (touch.growth && outcome != PlayerActionScopeRules.Outcome.PLACE
+                    && outcome != PlayerActionScopeRules.Outcome.SWAP) continue;
             if (outcome == PlayerActionScopeRules.Outcome.NONE) continue;
             if (outcome == PlayerActionScopeRules.Outcome.HARVEST_REFUSED) {
                 refused++;

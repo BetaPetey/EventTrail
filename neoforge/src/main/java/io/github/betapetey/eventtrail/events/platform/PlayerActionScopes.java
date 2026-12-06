@@ -99,7 +99,9 @@ import java.util.stream.Stream;
  *
  * <p>Masks (no touch is kept): neighbour-changed callbacks of blocks other than the clicked one (never shape
  * updates, which remove a door's or bed's partner half in a survival break), chunk tasks run
- * inside the call, everything after bone meal is used (R2-1), any command execution (Q4), any explosion removing
+ * inside the call, everything after bone meal is used (R2-1) except the blocks that grow in his own USE_ON click
+ * with no other mask on (G-BONEMEAL: those growth touches write place and swap rows only), any command execution
+ * (Q4), any explosion removing
  * blocks in that level (GF-EXPLOSIONSESSION's flag) and a Building or Mining Gadget in hand (that bridge owns the
  * action). Positions the placement boundary captured and positions another EventTrail writer wrote a block row at while
  * the scope was open are skipped. A FakePlayer's work inside the scope is credited to the scope player, because the
@@ -340,7 +342,8 @@ public final class PlayerActionScopes {
     /**
      * Registers the scope's three listeners. Place ownership and dropped produce skip cancelled events (a cancelled
      * place is undone; a cancelled join dropped nothing). Bone meal hears cancelled events too: a cancelled use may be
-     * a mod's own growth, and growth after bone meal is never credited.
+     * a mod's own growth, and after bone meal only the blocks that grow in his own USE_ON click are credited, with
+     * place and swap rows only (G-BONEMEAL).
      */
     public static void register(IEventBus bus) {
         bus.addListener(EventPriority.LOWEST, false, BlockEvent.EntityPlaceEvent.class, PlayerActionScopes::onPlace);
