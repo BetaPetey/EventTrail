@@ -81,6 +81,42 @@ public final class WholeMenuPhysicalTargetResolver {
                 WholeMenuPhysicalTargetResolver::compoundMembers);
     }
 
+    /**
+     * Proves that the menu's one device store is a live block entity or a compound of two live block entities
+     * in this level. The location comes from the store's identity when no click proves it. The tracker uses
+     * this route only after the click proof did not pass.
+     */
+    public static Optional<ResolvedTarget> resolveByBacking(
+            AbstractContainerMenu menu, Inventory playerInventory, Level level, int maximumSlots) {
+        return resolveByBacking(menu, playerInventory, level, maximumSlots,
+                WholeMenuPhysicalTargetResolver::compoundMembers);
+    }
+
+    static Optional<ResolvedTarget> resolveByBacking(
+            AbstractContainerMenu menu, Inventory playerInventory, Level level, int maximumSlots,
+            CompoundMemberResolver compoundMemberResolver) {
+        try {
+            if (menu == null || playerInventory == null || level == null) return Optional.empty();
+            Optional<Container> selected = selectDeviceBacking(menu, playerInventory, maximumSlots);
+            if (selected.isEmpty()) return Optional.empty();
+            List<BlockEntity> members = members(selected.orElseThrow(), compoundMemberResolver);
+            if (members.isEmpty()) return Optional.empty();
+
+            BlockPos access = null;
+            for (BlockEntity member : members) {
+                if (member == null) return Optional.empty();
+                BlockPos position = member.getBlockPos();
+                if (position == null || !level.hasChunkAt(position)) return Optional.empty();
+                if (access == null || POSITION_ORDER.compare(position, access) < 0) {
+                    access = position.immutable();
+                }
+            }
+            return resolve(menu, playerInventory, level, access, maximumSlots, compoundMemberResolver);
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            return Optional.empty();
+        }
+    }
+
     static Optional<ResolvedTarget> resolve(
             AbstractContainerMenu menu,
             Inventory playerInventory,

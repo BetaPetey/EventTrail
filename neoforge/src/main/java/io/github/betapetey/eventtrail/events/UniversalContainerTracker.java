@@ -11,6 +11,8 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.ItemsNotTrackedOpens;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.adapters.hooks.OpenActionAbort;
+import io.github.betapetey.eventtrail.inventory.adapters.OtherPlayerStoreMenuAdapter;
+import io.github.betapetey.eventtrail.inventory.adapters.PlayerEnderChestRemoteMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.adapters.StandardPhysicalMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.core.EntityBackingGuard;
 import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
@@ -78,7 +80,6 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.item.ItemStack;
@@ -221,6 +222,8 @@ public final class UniversalContainerTracker {
             List<? extends MenuTransactionAdapter> optionalAdapters) {
         List<MenuTransactionAdapter> exact = new ArrayList<>(optionalAdapters);
         exact.add(new VanillaEnderChestMenuAdapter());
+        exact.add(new PlayerEnderChestRemoteMenuAdapter());
+        exact.add(new OtherPlayerStoreMenuAdapter());
         return new MenuTransactionAdapterRegistry(
                 exact,
                 STANDARD_PHYSICAL,
@@ -594,6 +597,15 @@ public final class UniversalContainerTracker {
                 player.serverLevel(), player.getVehicle(), System.currentTimeMillis());
         Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> physical =
                 opening.legacyMatchAllowed() ? clickedPhysical : Optional.empty();
+        boolean openedByBacking = false;
+        if (physical.isEmpty() && (opening.target() == null || opening.legacyMatchAllowed())) {
+            var backing = WholeMenuPhysicalTargetResolver.resolveByBacking(
+                    menu, player.getInventory(), player.level(), MAX_MENU_DESCRIPTORS);
+            if (backing.isPresent() && (recent == null || !ownedProofPasses(player, menu, recent))) {
+                physical = backing;
+                openedByBacking = true;
+            }
+        }
 
         // Catch-all (Owner decision A, 11-14): the family whose selected adapter must yield a session, its mark, and
         // whether the open itself failed (the catch below).
@@ -606,6 +618,10 @@ public final class UniversalContainerTracker {
         try {
             MenuTransactionAdapterRegistry.Selection selection = ADAPTERS.select(
                     new MenuAdapterContext(menu, player, physical.isPresent()));
+            if (openedByBacking && selection.adapter() != STANDARD_PHYSICAL) {
+                physical = Optional.empty();
+                openedByBacking = false;
+            }
             if (selection.outcome() == MenuTransactionAdapterRegistry.Outcome.BLOCKED) {
                 // R2-menu: an adapter's match failure was reported to the fail-safe where it happened (the guard, or
                 // the registry for an unwrapped adapter); a failure no longer switches the adapter off here.
@@ -780,7 +796,8 @@ public final class UniversalContainerTracker {
                     } else if (physical.isPresent()) {
                         WholeMenuPhysicalTargetResolver.ResolvedTarget resolved = physical.orElseThrow();
                         ContainerTarget nativeTarget = ContainerTarget.block(originalLevel.dimension().location().toString(),
-                                resolved.accessPosition(), physicalContainerLabel(player, resolved.accessPosition(), recent.label),
+                                resolved.accessPosition(), physicalContainerLabel(player, resolved.accessPosition(),
+                                        openedByBacking || recent == null ? null : recent.label),
                                 resolved.backingContextKind(), resolved.stableContextKey());
                         List<Slot> originalSlots = List.copyOf(menu.slots);
                         physicalLocation = PhysicalContainerLocationBinding.capture(originalLevel, nativeTarget,
@@ -805,6 +822,7 @@ public final class UniversalContainerTracker {
                         menu,
                         recent,
                         physical,
+                        openedByBacking,
                         selection,
                         strategy,
                         adapterPhysicalTarget,
@@ -864,7 +882,7 @@ public final class UniversalContainerTracker {
             if (strategy == ObservationStrategy.ACTION_SCOPED_PHYSICAL) {
                 if (selection.adapter() instanceof VanillaEnderChestMenuAdapter) {
                     if (recent == null
-                            || !player.level().getBlockState(recent.pos).is(Blocks.ENDER_CHEST)) {
+                            || !VanillaEnderChestMenuAdapter.isActiveChestAt(player, player.level(), recent.pos)) {
                         return;
                     }
                     Container container = player.getEnderChestInventory();
@@ -920,7 +938,8 @@ public final class UniversalContainerTracker {
                 if (physical.isEmpty()) return;
                 WholeMenuPhysicalTargetResolver.ResolvedTarget resolved = physical.orElseThrow();
                 BlockPos pos = resolved.accessPosition();
-                String label = physicalContainerLabel(player, pos, recent == null ? null : recent.label);
+                String label = physicalContainerLabel(player, pos,
+                        openedByBacking || recent == null ? null : recent.label);
                 Optional<ContainerTarget> current = physicalLocation.orElseThrow().currentTarget();
                 // R2-menu (review-01 NIT-3): an adapter failure behind the binding's target is a skipped open.
                 if (current.isEmpty() && adapterFailedSince(adapterFailures)) return;
@@ -4014,6 +4033,7 @@ public final class UniversalContainerTracker {
             AbstractContainerMenu menu,
             RecentTarget recent,
             Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> physical,
+            boolean openedByBacking,
             MenuTransactionAdapterRegistry.Selection selection,
             ObservationStrategy strategy,
             Optional<MenuPhysicalBlockTarget> adapterPhysicalTarget,
@@ -4043,21 +4063,24 @@ public final class UniversalContainerTracker {
                         resolved.technicalTargetId(),
                         selection.adapterId()));
             }
-            if (strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL || recent == null) {
+            if (strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL || (!openedByBacking && recent == null)) {
                 return Optional.empty();
             }
+            if (openedByBacking && (physical == null || physical.isEmpty())) return Optional.empty();
 
-            BlockPos accessPos = recent.pos.immutable();
+            BlockPos accessPos = openedByBacking
+                    ? physical.orElseThrow().accessPosition().immutable() : recent.pos.immutable();
             BackingContextKind backing;
             String stableContextKey;
             if (selection.adapter() instanceof VanillaEnderChestMenuAdapter) {
-                if (!player.level().getBlockState(accessPos).is(Blocks.ENDER_CHEST)) {
+                if (openedByBacking || !VanillaEnderChestMenuAdapter.isActiveChestAt(player, player.level(), accessPos)) {
                     return Optional.empty();
                 }
                 backing = BackingContextKind.PLAYER_BOUND;
                 stableContextKey = "minecraft:ender_chest:" + player.getUUID();
             } else if (selection.adapter().usesHandlerBackedView()) {
-                if (!matchesResolvedPhysicalTarget(recent, adapterPhysicalTarget)
+                if (openedByBacking
+                        || !matchesResolvedPhysicalTarget(recent, adapterPhysicalTarget)
                         || player.level().getBlockEntity(accessPos) == null
                         || handlerBacking.isEmpty()
                         || !handlerBacking.orElseThrow().durableAccessIdentity()
@@ -4082,9 +4105,11 @@ public final class UniversalContainerTracker {
             String technicalId = canonicalBlockId(player, accessPos);
             if (technicalId == null) return Optional.empty();
             ContainerTarget target = ContainerTarget.block(
-                    recent.dimension.location().toString(),
+                    openedByBacking ? player.level().dimension().location().toString()
+                            : recent.dimension.location().toString(),
                     accessPos,
-                    chosenLabel(adapterLabel, () -> containerAccessDisplayLabel(player, accessPos, recent.label)),
+                    chosenLabel(adapterLabel, () -> containerAccessDisplayLabel(
+                            player, accessPos, openedByBacking ? null : recent.label)),
                     backing,
                     stableContextKey);
             if (physicalLocation.isPresent()) {
