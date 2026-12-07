@@ -1837,6 +1837,9 @@ public final class PlayerActionScopes {
             if (entity instanceof ItemEntity item) {
                 joined(open.frame, event.getLevel(), false,
                         BlockPos.containing(item.getX(), item.getY(), item.getZ()));
+                DirectStoreActions.noteSpill(open.directStore, item, event.getLevel(),
+                        BlockPos.containing(item.getX(), item.getY(), item.getZ()),
+                        CommandCreditGuard.active() || open.frame.foreign() || open.frame.suspended());
             } else if (entity instanceof PrimedTnt tnt) {
                 joined(open.frame, event.getLevel(), true, tnt.blockPosition());
             }

@@ -99,6 +99,8 @@
     "create.CreateOrientedMotionMixin",
     "create.CreateCarriageMotionMixin",
     "create.CreateStorageCallSiteMixin",
+    "create.CreateOrderPackagerMixin",
+    "create.CreateOrderRequestMixin",
     "create.SophisticatedMountedMenuCarrierMixin",
     "create.SophisticatedMountedOpenPacketMixin",
     "storagemotion.StorageInMotionMotionMixin",

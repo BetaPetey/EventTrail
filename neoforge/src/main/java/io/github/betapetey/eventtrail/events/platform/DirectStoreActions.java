@@ -27,6 +27,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.Item;
@@ -70,7 +71,8 @@ import java.util.function.Predicate;
  * bridge or adapter owns it, Owner Q523); no loot table still to roll; no menu open; the exact 41-slot player
  * inventory; the stores, the inventory, the cursor and the location binding read. At close, from the scope: no claim
  * while the watch was open; no other player's nested action and no mod's later-tick ticket work (Advisor M1); no
- * item entity joined (spills are part E2); no container, drop or pickup row and no block row by another writer while the scope was open, and no GF-SCOPE row planned at the
+ * item entity joined unless a generic use-on spill exactly balances the store's loss; no container, drop or pickup
+ * row and no block row by another writer while the scope was open, and no GF-SCOPE row planned at the
  * clicked position (the observer runs first at the close); the clicked position not owned by a bridge; no block change
  * other than at the clicked position, none masked and none unchecked. From the world ({@link #worldGuards}): the same player, still in the game mode of begin, the same
  * inventory and menu and cursor; the same block entity object at the position, not removed, of the same Block; still
@@ -166,15 +168,19 @@ public final class DirectStoreActions {
      * {@code Inventory.add}, which for a player with infinite materials deletes a stack none of which fits and returns
      * true (Inventory.java:248-250 for a damaged stack, :265-267 otherwise), so :172's drop does not run. The other put
      * stores give nothing to the player by a click: the record pops out as an item entity (JukeboxBlockEntity.java:57-59,
-     * refused as ITEM_DROPPED), the lectern's book leaves through its menu (LecternBlock.java:291), and the pot and the
-     * campfire have no take-out click (DecoratedPotBlock.java:157-162).
+     * logged as the clicking player's withdrawal in either game mode when {@link #acceptSpill} accepts the spill and
+     * {@link #spillBalance} balances it; an unaccepted spill keeps the ITEM_DROPPED fault, and an accepted one that
+     * does not balance is UNBALANCED), the lectern's book leaves through its menu (LecternBlock.java:291), and the pot
+     * and the campfire have no take-out click (DecoratedPotBlock.java:157-162).
      */
     static final Set<Class<?>> CREATIVE_DELETED_TAKE_STORES = Set.of(ChiseledBookShelfBlockEntity.class);
 
     /**
      * FU-300 C1 (own check NIT-2): why a creative watch's store-side proof gave no row, by {@link CreativeStoreMoves}
      * outcome; {@link #CREATIVE_NOT_AUDITED} counts a block entity outside the audited classes. Each is also counted
-     * UNBALANCED.
+     * UNBALANCED, except when {@link #acceptSpill} accepted the watch's spill: {@link #spillBalance} then decides the
+     * click after this count, UNBALANCED only when the spill does not balance; so a creative jukebox eject is counted
+     * here and, when its spill balances, still logged as the clicking player's withdrawal.
      */
     private static final Map<CreativeStoreMoves.Outcome, LongAdder> CREATIVE_REFUSALS =
             new EnumMap<>(CreativeStoreMoves.Outcome.class);
@@ -371,6 +377,8 @@ public final class DirectStoreActions {
         final String blockName;
         final String blockTranslationKey;
         final boolean useOn;
+        final Spills spills = new Spills();
+        boolean spillAccepted;
         boolean vanishing;
         final long when = System.currentTimeMillis();
         boolean ended;
@@ -571,6 +579,57 @@ public final class DirectStoreActions {
         }
     }
 
+    private record Spill(Object level, BlockPos cell, ItemStack stack) {
+    }
+
+    /** A bounded snapshot of the item joins during the watch. One refused join invalidates the whole spill. */
+    static final class Spills {
+        static final int MAX_STACKS = 32;
+
+        private final List<Spill> entries = new ArrayList<>();
+        private boolean overflowed;
+
+        void note(Object level, BlockPos cell, ItemStack stack, boolean masked) {
+            if (overflowed) return;
+            if (masked || level == null || cell == null || stack == null || entries.size() >= MAX_STACKS) {
+                overflowed = true;
+                return;
+            }
+            entries.add(new Spill(level, cell.immutable(), stack.copy()));
+        }
+    }
+
+    /** Keeps the item join for the spill proof. A command, a masked join or an unreadable stack fails closed. */
+    static void noteSpill(Watch watch, ItemEntity item, Object level, BlockPos cell, boolean masked) {
+        if (watch == null || watch.ended || watch.spills.overflowed) return;
+        try {
+            watch.spills.note(level, cell, masked || item == null ? null : item.getItem(), masked);
+        } catch (Throwable failure) {
+            watch.spills.overflowed = true;
+            failed("spill", failure);
+        }
+    }
+
+    /** Clears only the drop fault for a generic use-on that saw all its spills within a one-block cube. */
+    static ScopeEvidence acceptSpill(boolean useOn, boolean genericStore, Object level, BlockPos position,
+                                    ScopeEvidence evidence, Spills spills) {
+        if (!useOn || !genericStore || level == null || position == null || evidence == null
+                || !evidence.dropped() || evidence.foreign() || evidence.itemRows() || evidence.blockRows()
+                || evidence.bridgeOwned() || evidence.otherBlockChange()
+                || spills == null || spills.overflowed || spills.entries.isEmpty()) {
+            return evidence;
+        }
+        for (Spill spill : spills.entries) {
+            BlockPos cell = spill.cell();
+            if (spill.level() != level || Math.abs((long) cell.getX() - position.getX()) > 1
+                    || Math.abs((long) cell.getY() - position.getY()) > 1
+                    || Math.abs((long) cell.getZ() - position.getZ()) > 1) {
+                return evidence;
+            }
+        }
+        return new ScopeEvidence(false, false, false, false, false, false);
+    }
+
     /** Closes {@code watch} once and writes its rows when every guard passes. Never throws. */
     static Refusal finish(Watch watch, ScopeEvidence evidence) {
         if (watch == null || watch.ended) return null;
@@ -580,6 +639,10 @@ public final class DirectStoreActions {
             boolean claimed = DirectStoreClaims.endWatch(watch.claims)
                     || DirectStoreClaims.claimed(watch.level, watch.position)
                     || (!watch.position.equals(watch.clicked) && DirectStoreClaims.claimed(watch.level, watch.clicked));
+            ScopeEvidence accepted = acceptSpill(watch.useOn, watch.answer == null, watch.level, watch.position,
+                    evidence, watch.spills);
+            watch.spillAccepted = accepted != evidence;
+            evidence = accepted;
             refusal = scopeGuards(claimed, evidence);
             if (refusal == null) refusal = record(watch);
         } catch (Throwable failure) {
@@ -677,6 +740,8 @@ public final class DirectStoreActions {
                         watch.blockEntity.getClass(), storeBefore, watch.playerBefore, storeAfter, playerAfter,
                         item -> !CreativeStoreMoves.hasRoomFor(watch.inventory, item));
             }
+            if (watch.spillAccepted) balanced = spillBalance(storeBefore, watch.playerBefore, storeAfter, playerAfter,
+                    watch.spills);
             if (balanced == null) return Refusal.UNBALANCED;
             transfers = balanced;
             destroyed = List.of();
@@ -747,6 +812,24 @@ public final class DirectStoreActions {
                 Optional.empty());
         if (!result.accepted() || result.nextEscrow().isPresent()) return null;
         return result.transfers();
+    }
+
+    /** Exact store loss to the spilled stacks, with no gain in the store and no player inventory movement. */
+    static List<PhysicalInventoryActionCorrelator.Transfer> spillBalance(Map<InventoryItemIdentity, Long> storeBefore,
+                                                                         Map<InventoryItemIdentity, Long> playerBefore,
+                                                                         Map<InventoryItemIdentity, Long> storeAfter,
+                                                                         Map<InventoryItemIdentity, Long> playerAfter,
+                                                                         Spills spills) {
+        if (!playerBefore.equals(playerAfter) || spills == null || spills.overflowed || spills.entries.isEmpty()) {
+            return null;
+        }
+        Map<InventoryItemIdentity, Long> spilled = new LinkedHashMap<>();
+        for (Spill spill : spills.entries) {
+            ItemStack stack = spill.stack();
+            if (stack.isEmpty()) return null;
+            spilled.merge(InventoryItemIdentity.of(stack), (long) stack.getCount(), Long::sum);
+        }
+        return balance(storeBefore, Map.of(), storeAfter, spilled);
     }
 
     /** E3: the held vessels a serving click may use up (consumption is not custody). */

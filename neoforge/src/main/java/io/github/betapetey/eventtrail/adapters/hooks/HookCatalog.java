@@ -176,7 +176,9 @@ public final class HookCatalog {
                 "create.CreateControlledMotionMixin",
                 "create.CreateOrientedMotionMixin",
                 "create.CreateCarriageMotionMixin",
-                "create.CreateStorageCallSiteMixin");
+                "create.CreateStorageCallSiteMixin",
+                "create.CreateOrderPackagerMixin",
+                "create.CreateOrderRequestMixin");
         one(rows, SOPHISTICATED_STORAGE_CREATE,
                 "create.SophisticatedMountedMenuCarrierMixin",
                 "create.SophisticatedMountedOpenPacketMixin");
