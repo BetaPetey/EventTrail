@@ -33,6 +33,7 @@ import org.apache.logging.log4j.LogManager;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -124,6 +125,7 @@ public final class FunctionalStorageDirectActions {
                     || packet.finished == null || !enabled(packet.player)) return;
             Action action = packet.finished;
             if (!action.current() || !action.after.equals(action.snapshot())) return;
+            if (action.oneSided() && !action.afterCells.equals(action.drawerCells())) return;
             Optional<ContainerTarget> target = action.location.currentTarget();
             if (target.isEmpty() || packet.player.gameMode.getGameModeForPlayer() != packet.openingMode) return;
             // A2-44: the entire bounded set is assembled into one batch and handed to storage once, all or none. A
@@ -175,6 +177,7 @@ public final class FunctionalStorageDirectActions {
                 return null;
             }
             action.before = action.snapshot();
+            if (action.oneSided()) action.beforeCells = action.drawerCells();
             packet.active = action;
             return action;
         } catch (Throwable failure) {
@@ -195,7 +198,13 @@ public final class FunctionalStorageDirectActions {
                 return;
             }
             action.after = action.snapshot();
-            action.transfers = verify(action.before, action.after, action.collector.commit());
+            var committed = action.collector.commit();
+            if (action.oneSided()) {
+                action.afterCells = action.drawerCells();
+                action.transfers = verifyUpgraded(action, committed);
+            } else {
+                action.transfers = verify(action.before, action.after, committed);
+            }
             packet.finished = action;
         } catch (Throwable failure) {
             packet.valid = false;
@@ -289,6 +298,48 @@ public final class FunctionalStorageDirectActions {
                 t.direction(), t.item(), t.quantity())).toList();
     }
 
+    private static List<AuthoritativeTransactionCollector.Transfer> verifyUpgraded(
+            Action action, List<AuthoritativeTransactionCollector.Transfer> committed) {
+        if (committed.isEmpty()) return List.of();
+        TransactionDirection direction = action.packet.direction;
+        Map<InventoryItemIdentity, Long> quantities = new LinkedHashMap<>();
+        for (var transfer : committed) {
+            if (transfer.direction() != direction) return List.of();
+            quantities.merge(transfer.item(), transfer.quantity(), Math::addExact);
+        }
+        Map<InventoryItemIdentity, Long> expectedPlayer = new HashMap<>(action.before.player());
+        for (var entry : quantities.entrySet()) {
+            long change = direction == TransactionDirection.DEPOSIT ? -entry.getValue() : entry.getValue();
+            long amount = expectedPlayer.merge(entry.getKey(), change, Math::addExact);
+            if (amount < 0) return List.of();
+            if (amount == 0) expectedPlayer.remove(entry.getKey());
+        }
+        if (!expectedPlayer.equals(action.after.player())) return List.of();
+
+        // Creative stock is fixed. Only Void deposits can keep some of the committed items.
+        boolean drawerAgrees = action.creativeDrawer
+                ? action.beforeCells.equals(action.afterCells)
+                : verifyVoidDeposit(action, quantities);
+        if (!drawerAgrees) return List.of();
+        return quantities.entrySet().stream().map(entry -> new AuthoritativeTransactionCollector.Transfer(
+                direction, entry.getKey(), entry.getValue())).toList();
+    }
+
+    private static boolean verifyVoidDeposit(Action action, Map<InventoryItemIdentity, Long> quantities) {
+        // The native calls all target the clicked face. Stock on another face cannot explain a short deposit.
+        for (int i = 0; i < action.slots; i++) {
+            if (i != action.slot && !action.beforeCells.get(i).equals(action.afterCells.get(i))) return false;
+        }
+        DrawerCell before = action.beforeCells.get(action.slot);
+        DrawerCell after = action.afterCells.get(action.slot);
+        if (quantities.size() != 1 || after.item() == null
+                || before.amount() > 0 && !after.item().equals(before.item())) return false;
+        Long committed = quantities.get(after.item());
+        long kept = (long) after.amount() - before.amount();
+        return committed != null && kept >= 0 && kept <= committed
+                && (kept == committed || after.amount() == action.handler.getSlotLimit(action.slot));
+    }
+
     static boolean ordinary(Object tile) {
         return tile != null && (tile.getClass() == DrawerTile.class || tile.getClass() == FramedDrawerTile.class);
     }
@@ -324,9 +375,13 @@ public final class FunctionalStorageDirectActions {
     }
 
     static Map<InventoryItemIdentity, Long> storageTotals(BigInventoryHandler handler, int slots) {
-        if (slots != 1 && slots != 2 && slots != 4 || handler.isVoid() || handler.isCreative()
-                || handler.getSlots() != slots || handler.getStoredStacks().size() != slots) {
-            throw new IllegalArgumentException("Unsupported drawer backing");
+        if (slots != 1 && slots != 2 && slots != 4) throw new IllegalArgumentException("Unsupported drawer backing");
+        int exposedSlots = handler.getSlots();
+        int storedCells = handler.getStoredStacks().size();
+        // Void can expose a virtual slot. Only the physical faces have raw storage cells.
+        if (storedCells != slots || (exposedSlots != slots && (!handler.isVoid() || exposedSlots != slots + 1))) {
+            throw new IllegalArgumentException("Unsupported drawer backing: " + slots + " faces, "
+                    + storedCells + " stored cells, " + exposedSlots + " exposed slots");
         }
         Map<InventoryItemIdentity, Long> totals = new HashMap<>();
         for (int i = 0; i < slots; i++) {
@@ -398,11 +453,15 @@ public final class FunctionalStorageDirectActions {
         final IItemHandler utilityUpgradeHandler;
         final float multiplier;
         final boolean locked;
+        final boolean voidDrawer;
+        final boolean creativeDrawer;
         final BlockPos controller;
         final PhysicalContainerLocationBinding location;
         final AuthoritativeTransactionCollector collector = new AuthoritativeTransactionCollector();
         Snapshot before;
         Snapshot after;
+        List<DrawerCell> beforeCells;
+        List<DrawerCell> afterCells;
         List<AuthoritativeTransactionCollector.Transfer> transfers = List.of();
 
         private Action(Packet packet, DrawerTile tile, int slot) throws ReflectiveOperationException {
@@ -427,6 +486,8 @@ public final class FunctionalStorageDirectActions {
             this.utilityUpgrades = copyStacks(utilityUpgradeHandler, 3);
             this.multiplier = tile.getStorageMultiplier();
             this.locked = tile.isLocked();
+            this.voidDrawer = tile.isVoid();
+            this.creativeDrawer = tile.isCreative();
             this.controller = tile.getControllerPos();
             ContainerTarget nativeTarget = ContainerTarget.block(packet.level.dimension().location().toString(), packet.pos,
                     state.getBlock().getName().getString(), BackingContextKind.WORLD_BLOCK,
@@ -446,7 +507,8 @@ public final class FunctionalStorageDirectActions {
                     || packet.level.getBlockState(packet.pos) != state || !(state.getBlock() instanceof Drawer<?>)
                     || tile.getHandler() != handler
                     || tile.getStorage() != handler || tile.getDrawerType().getSlots() != slots
-                    || tile.isVoid() || tile.isCreative() || !Float.isFinite(multiplier) || multiplier <= 0
+                    || tile.isVoid() != voidDrawer || tile.isCreative() != creativeDrawer
+                    || !Float.isFinite(multiplier) || multiplier <= 0
                     || tile.getStorageMultiplier() != multiplier || tile.isLocked() != locked
                     || !java.util.Objects.equals(controller, tile.getControllerPos())
                     || tile.getStorageUpgrades() != storageUpgradeHandler || tile.getUtilityUpgrades() != utilityUpgradeHandler
@@ -456,6 +518,17 @@ public final class FunctionalStorageDirectActions {
             if (handler.getStoredStacks().size() != cells.size()) return false;
             for (int i = 0; i < cells.size(); i++) if (handler.getStoredStacks().get(i) != cells.get(i)) return false;
             return true;
+        }
+
+        boolean oneSided() {
+            return creativeDrawer || (voidDrawer && packet.direction == TransactionDirection.DEPOSIT);
+        }
+
+        List<DrawerCell> drawerCells() {
+            return cells.stream().map(cell -> {
+                int amount = cell.getAmount();
+                return new DrawerCell(amount == 0 ? null : InventoryItemIdentity.of(cell.getStack()), amount);
+            }).toList();
         }
 
         Snapshot snapshot() {
@@ -471,6 +544,8 @@ public final class FunctionalStorageDirectActions {
             return Snapshot.withoutCursor(storageTotals(handler, slots), player);
         }
     }
+
+    private record DrawerCell(InventoryItemIdentity item, int amount) {}
 
     private record TransferKey(TransactionDirection direction, InventoryItemIdentity item) {}
 }
