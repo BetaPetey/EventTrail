@@ -319,8 +319,10 @@ final class PlayerActionScopeFrame {
         if (touches.containsKey(key)) return false;
         // GF-SCOPE-TICKET: a ticket's frame keeps a first touch only in its origin's level, near the origin; any other
         // unmasked change in its call is counted once per position (own check 1 NIT-1; past MAX_TOUCHES positions each
-        // change is counted), never credited.
-        if (kind == PlayerActionScopeRules.Kind.TICKET && !nearTicketOrigin(key)) {
+        // change is counted), never credited. G-SCOPE-IMPACT: a projectile impact's frame takes the same reach rule
+        // around its hit block.
+        if ((kind == PlayerActionScopeRules.Kind.TICKET || kind == PlayerActionScopeRules.Kind.IMPACT)
+                && !nearTicketOrigin(key)) {
             if (outsideTicketSeen.size() >= MAX_TOUCHES || outsideTicketSeen.add(key)) outsideTicket++;
             return false;
         }

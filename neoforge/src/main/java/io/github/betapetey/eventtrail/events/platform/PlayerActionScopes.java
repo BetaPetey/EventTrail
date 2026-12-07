@@ -43,6 +43,7 @@ import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
@@ -53,6 +54,8 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.capabilities.Capabilities;
@@ -746,6 +749,119 @@ public final class PlayerActionScopes {
     static String useTickDetail(ItemStack used) {
         if (used == null || used.isEmpty()) return "player action";
         return "using " + BuiltInRegistries.ITEM.getKey(used.getItem());
+    }
+
+    // ----- G-SCOPE-IMPACT: a proven player projectile's own block hit (openImpact) ----------------------------------
+
+    /**
+     * G-SCOPE-IMPACT: the one {@code onHit} call of {@code Projectile#hitTargetOrDeflectSelf}
+     * (PlayerActionScopeImpactMixin). Opens an IMPACT scope for the projectile's launcher only when {@link #impact}
+     * answers {@link Impact#OPENS}: a block hit, no command, a tick bracket open on this thread, a launch mark naming a
+     * player inside its bound, depth 0, never at rest, that player online, real and listed, the projectile's owner that
+     * very player or none, and the projectile in that player's level. The launch proof is read only
+     * (NeoForgeLaunchEvidence is never changed); an entity hit or a miss opens nothing (kill credit stays as it is).
+     * The scope's clicked block is the hit block, its detail {@link #impactDetail}; then {@link #open}'s own guards
+     * decide (server thread, nesting, FakePlayer, gadget, admitted). Never throws.
+     */
+    public static Scope openImpact(Projectile projectile, HitResult result) {
+        try {
+            // Own check 1 NIT-3: an entity hit or a miss (every hit but a block's) leaves before any allocation;
+            // guard a below then always passes here and stays for the rule function's own order.
+            if (projectile == null || !(result instanceof BlockHitResult blockHit)
+                    || blockHit.getType() != HitResult.Type.BLOCK) {
+                return NOOP;
+            }
+            UUID[] launcher = new UUID[1];
+            ServerPlayer[] player = new ServerPlayer[1];
+            Impact impact = impact(
+                    () -> result instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK,
+                    CommandCreditGuard::active,
+                    NeoForgeLaunchEvidence::bracketOpen,
+                    () -> (launcher[0] = NeoForgeLaunchEvidence.launcherOf(projectile)) != null,
+                    () -> projectile instanceof LaunchEvidenceCarrier carrier && carrier.eventtrail$launchDepth() == 0,
+                    () -> ((LaunchEvidenceCarrier) projectile).eventtrail$launchRest() == null,
+                    () -> (player[0] = impactPlayer(projectile.level(), launcher[0])) != null,
+                    () -> {
+                        Entity owner = projectile.getOwner();
+                        return owner == null || owner == player[0];
+                    },
+                    () -> projectile.level() == player[0].serverLevel());
+            if (impact != Impact.OPENS) return NOOP;
+            return openImpact(player[0], blockHit.getBlockPos(), impactDetail(projectile.getType()));
+        } catch (Throwable failure) {
+            report("open", failure);
+            return NOOP;
+        }
+    }
+
+    /**
+     * G-SCOPE-IMPACT: the IMPACT scope of an already proven player at the hit block, through {@link #open}'s guards
+     * (package-private: the row tests open it directly, since their harness has no tick bracket).
+     */
+    static Scope openImpact(ServerPlayer player, BlockPos hit, String detail) {
+        if (player == null || hit == null) return NOOP;
+        return open(PlayerActionScopeRules.Kind.IMPACT, player, hit, null, detail);
+    }
+
+    /** The detail of an IMPACT scope's rows: {@code "shot <entity type id>"}. */
+    static String impactDetail(EntityType<?> type) {
+        return "shot " + BuiltInRegistries.ENTITY_TYPE.getKey(type);
+    }
+
+    /**
+     * The PlayerList's own player for {@code playerId}, not removed, not a FakePlayer and listed
+     * (NeoForgeLaunchEvidence's onlinePlayer test, restated: that one is private there), or null.
+     */
+    private static ServerPlayer impactPlayer(Level level, UUID playerId) {
+        if (!(level instanceof ServerLevel serverLevel) || playerId == null) return null;
+        MinecraftServer server = serverLevel.getServer();
+        if (server == null || server.getPlayerList() == null) return null;
+        ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+        return player != null && !player.isRemoved() && !NeoForgePlayerProvenance.isSynthetic(player)
+                && NeoForgePlayerProvenance.isListedPlayer(player) ? player : null;
+    }
+
+    /** How {@link #impact} answers, in its guard order (the first guard that fails names the refusal). */
+    enum Impact {
+        OPENS,
+        /** Guard a: an entity hit or a miss (the entity side is kill credit and stays as it is). */
+        NOT_A_BLOCK_HIT,
+        /** Guard b: a command is running. */
+        COMMAND,
+        /** Guard c: no tick bracket is open on this thread (a passenger, or a tick outside tickNonPassenger). */
+        NO_BRACKET,
+        /** Guard d: the projectile carries no mark, or its mark is past the bound. */
+        UNMARKED,
+        /** Guard e: a child (depth 1) of another proven projectile's tick. */
+        CHILD,
+        /** Guard f: the projectile came to rest. */
+        AT_REST,
+        /** Guard g: the launcher is offline, removed, a FakePlayer or not listed. */
+        NOT_ONLINE,
+        /** Guard h: the projectile's owner is someone else. */
+        OTHER_OWNER,
+        /** Guard i: the projectile is in another level than its launcher. */
+        OTHER_LEVEL
+    }
+
+    /**
+     * Guards a to i of an IMPACT scope, in order, each asked only when the ones before it passed: a block hit; no
+     * command; a tick bracket open; a mark naming a player; depth 0; not at rest; that player online and real; the owner
+     * that player or none; the same level.
+     */
+    static Impact impact(BooleanSupplier blockHit, BooleanSupplier command, BooleanSupplier bracket,
+                         BooleanSupplier marked, BooleanSupplier depthZero, BooleanSupplier moving,
+                         BooleanSupplier online, BooleanSupplier ownerOrNone, BooleanSupplier sameLevel) {
+        if (!blockHit.getAsBoolean()) return Impact.NOT_A_BLOCK_HIT;
+        if (command.getAsBoolean()) return Impact.COMMAND;
+        if (!bracket.getAsBoolean()) return Impact.NO_BRACKET;
+        if (!marked.getAsBoolean()) return Impact.UNMARKED;
+        if (!depthZero.getAsBoolean()) return Impact.CHILD;
+        if (!moving.getAsBoolean()) return Impact.AT_REST;
+        if (!online.getAsBoolean()) return Impact.NOT_ONLINE;
+        if (!ownerOrNone.getAsBoolean()) return Impact.OTHER_OWNER;
+        if (!sameLevel.getAsBoolean()) return Impact.OTHER_LEVEL;
+        return Impact.OPENS;
     }
 
     /** GF-SCOPE-PAYLOAD: payload tasks whose sender was gone when they ran (nothing opened), since this started. */
@@ -1904,9 +2020,15 @@ public final class PlayerActionScopes {
         }
         if (frame.outsideTicket() > 0) {
             NOT_CHECKED.add(frame.outsideTicket());
-            warn("{} block changes in one later-tick ticket scope were in another level or more than {} blocks from"
-                    + " its origin (never credited); not recorded", frame.outsideTicket(),
-                    LaterTickPlacements.MAX_REACH);
+            if (frame.kind == PlayerActionScopeRules.Kind.IMPACT) {
+                warn("{} block changes in one projectile impact scope were in another level or more than {} blocks"
+                        + " from its hit block (never credited); not recorded", frame.outsideTicket(),
+                        LaterTickPlacements.MAX_REACH);
+            } else {
+                warn("{} block changes in one later-tick ticket scope were in another level or more than {} blocks from"
+                        + " its origin (never credited); not recorded", frame.outsideTicket(),
+                        LaterTickPlacements.MAX_REACH);
+            }
         }
         if (frame.touchCount() == 0) return false;
         Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains = open.inventoryBefore == null

@@ -72,6 +72,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "PayloadInputCountMixin",
             "PlayerActionScopeButtonMixin",
             "PlayerActionScopeChunkTaskMixin",
+            "PlayerActionScopeImpactMixin",
             "PlayerActionScopeInteractMixin",
             "PlayerActionScopeLevelMixin",
             "PlayerActionScopeMoveVehicleMixin",

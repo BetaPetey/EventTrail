@@ -95,7 +95,10 @@ final class PlayerActionScopeRules {
      * withdrawal, no right-click harvest), so it writes place and break rows only. GF-SCOPE-PAYLOAD: PAYLOAD (the one
      * main-thread task of a server-bound custom payload), MENU_BUTTON (a menu's clickMenuButton) and USE_TICK (an
      * item's use tick, finish or release) are no use scopes either: no inventory snapshot, no withdrawal, no
-     * right-click harvest.
+     * right-click harvest. G-SCOPE-IMPACT: IMPACT is a proven player projectile's own block hit (a real, online,
+     * listed player's depth-0 marked projectile inside its tick bracket): no use scope (no inventory snapshot, no
+     * withdrawal, no right-click harvest); it writes place and break rows only, in the hit's level and within the
+     * ticket reach of the hit block.
      */
     enum Kind {
         USE,
@@ -108,7 +111,8 @@ final class PlayerActionScopeRules {
         TICKET,
         PAYLOAD,
         MENU_BUTTON,
-        USE_TICK;
+        USE_TICK,
+        IMPACT;
 
         boolean isUse() {
             return this == USE || this == USE_ON;
