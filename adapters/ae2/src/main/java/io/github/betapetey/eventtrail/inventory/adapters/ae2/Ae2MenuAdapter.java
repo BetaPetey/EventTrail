@@ -1,9 +1,14 @@
 package io.github.betapetey.eventtrail.inventory.adapters.ae2;
 
+import appeng.api.parts.IPartHost;
 import appeng.helpers.WirelessTerminalMenuHost;
 import appeng.items.contents.PortableCellMenuHost;
 import appeng.menu.me.common.MEStorageMenu;
 import appeng.parts.AEBasePart;
+import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.inventory.access.AccessPointMembers;
+import io.github.betapetey.eventtrail.inventory.access.AccessPointTargets;
+import io.github.betapetey.eventtrail.inventory.access.GameAccessPoints;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -14,6 +19,7 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
@@ -21,13 +27,16 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /** Exact committed-operation adapter for AE2 19.2.17 item storage menus. */
 public final class Ae2MenuAdapter implements MenuTransactionAdapter {
     public static final String STORAGE_MENU_BASE = "appeng.menu.me.common.MEStorageMenu";
     static final String AE2WTLIB_WCT_MENU = "de.mari_023.ae2wtlib.wct.WCTMenu";
+    private static final String ACCESS_SITE = AccessPointTargets.site(Ae2MenuAdapter.class.getName(), "accessPoint");
     private static final Set<String> PROVEN_MENU_CLASSES = Set.of(
             STORAGE_MENU_BASE,
             "appeng.menu.me.items.BasicCellChestMenu",
@@ -72,15 +81,17 @@ public final class Ae2MenuAdapter implements MenuTransactionAdapter {
         if (match(context) != AdapterMatch.SUPPORTED) {
             return Optional.empty();
         }
+        MEStorageMenu menu = (MEStorageMenu) context.menu();
+        Object target = menu.getTarget();
+        if (!(target instanceof WirelessTerminalMenuHost<?>)) {
+            return resolveAccessPoint(context, target);
+        }
         return resolveProvenAccessTarget(context, null);
     }
 
     /**
-     * Resolves only identities that remain authoritative beyond one menu ID.
-     * Wired grids expose no durable network identifier in AE2 19.2.17, and
-     * portable cells expose no immutable instance identifier, so both fail
-     * closed for public access history while their transaction paths remain
-     * unchanged.
+     * Resolves a linked wireless terminal's durable link. Wired terminals, including parts and the ME Chest,
+     * and portable cells are access points resolved by {@link #resolveAccessPoint} through the shared builder.
      */
     static Optional<MenuAccessTarget> resolveProvenAccessTarget(
             MenuAdapterContext context, String exactLabel) {
@@ -174,6 +185,63 @@ public final class Ae2MenuAdapter implements MenuTransactionAdapter {
                 AccessKind.WIRED_NETWORK,
                 BackingContextKind.NETWORK,
                 "ae2:wired:" + dimension + '@' + pos.getX() + ',' + pos.getY() + ',' + pos.getZ()));
+    }
+
+    private static Optional<MenuAccessTarget> resolveAccessPoint(MenuAdapterContext context, Object target) {
+        return AccessPointTargets.resolve(AdapterKey.AE2, ACCESS_SITE, context.player(), context.menu(), player -> {
+            if (!AccessMembers.PRESENT) {
+                return AccessPointTargets.refuse(AdapterKey.AE2, ACCESS_SITE, AccessPointTargets.MEMBER_MISSING);
+            }
+            if (target instanceof PortableCellMenuHost<?> host) {
+                return GameAccessPoints.carried(AdapterKey.AE2, ACCESS_SITE, "ae2",
+                        player, host.getPlayer(), host.getItemStack());
+            }
+            if (target instanceof BlockEntity blockEntity) {
+                return GameAccessPoints.block(AdapterKey.AE2, ACCESS_SITE, "ae2",
+                        blockEntity, BackingContextKind.NETWORK);
+            }
+            if (target instanceof AEBasePart part) {
+                return GameAccessPoints.part(AdapterKey.AE2, ACCESS_SITE, "ae2",
+                        part.getBlockEntity(), part.getSide(), part.getPartItem(), BackingContextKind.NETWORK);
+            }
+            return AccessPointTargets.refuse(AdapterKey.AE2, ACCESS_SITE, AccessPointTargets.READ_FAILED);
+        });
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureAccessPointGuard(MenuAdapterContext context) {
+        if (match(context) != AdapterMatch.SUPPORTED
+                || !(context.player() instanceof ServerPlayer player)
+                || !AccessMembers.PRESENT) {
+            return Optional.empty();
+        }
+
+        Object target = ((MEStorageMenu) context.menu()).getTarget();
+        if (target instanceof PortableCellMenuHost<?> host) {
+            return GameAccessPoints.carriedGuard(player, host::getPlayer,
+                    () -> host.isValid() ? host.getItemStack() : null, host.getItemStack());
+        }
+        if (target instanceof BlockEntity blockEntity) {
+            return GameAccessPoints.blockGuard(blockEntity);
+        }
+        if (target instanceof AEBasePart part) {
+            IPartHost partHost = part.getHost();
+            Direction side = part.getSide();
+            if (partHost == null) return Optional.empty();
+            return GameAccessPoints.partGuard(part.getBlockEntity(), () -> partHost.getPart(side) == part);
+        }
+        return Optional.empty();
+    }
+
+    private static final class AccessMembers {
+        static final boolean PRESENT = AccessPointMembers.present(Ae2MenuAdapter.class.getClassLoader(), List.of(
+                AccessPointMembers.Member.of("appeng.parts.AEBasePart", "getSide"),
+                AccessPointMembers.Member.of("appeng.parts.AEBasePart", "getHost"),
+                AccessPointMembers.Member.of("appeng.parts.AEBasePart", "getPartItem"),
+                AccessPointMembers.Member.of("appeng.api.parts.IPartHost", "getPart", "net.minecraft.core.Direction"),
+                AccessPointMembers.Member.of("appeng.api.implementations.menuobjects.ItemMenuHost", "getPlayer"),
+                AccessPointMembers.Member.of("appeng.api.implementations.menuobjects.ItemMenuHost", "isValid"),
+                AccessPointMembers.Member.of("appeng.api.implementations.menuobjects.ItemMenuHost", "getItemStack")));
     }
 
     /** Keeps the base AE2 adapter and the exact addon adapter single-owned. */

@@ -4,6 +4,9 @@ import com.refinedmods.refinedstorage.common.api.storage.StorageContainerItem;
 import com.refinedmods.refinedstorage.common.grid.AbstractGridContainerMenu;
 import com.refinedmods.refinedstorage.common.grid.WirelessGridItem;
 import com.refinedmods.refinedstorage.common.storage.portablegrid.PortableGridBlockItem;
+import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.inventory.access.AccessPointTargets;
+import io.github.betapetey.eventtrail.inventory.access.GameAccessPoints;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -24,6 +27,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /** Exact committed-operation adapter for Refined Storage 2.0.9 grid menus. */
 public final class RefinedStorageMenuAdapter implements MenuTransactionAdapter {
@@ -41,6 +45,8 @@ public final class RefinedStorageMenuAdapter implements MenuTransactionAdapter {
             "com.refinedmods.refinedstorage.common.storage.portablegrid.PortableGridBlockContainerMenu";
     static final String PORTABLE_ITEM_MENU =
             "com.refinedmods.refinedstorage.common.storage.portablegrid.PortableGridItemContainerMenu";
+    private static final String ACCESS_SITE =
+            AccessPointTargets.site(RefinedStorageMenuAdapter.class.getName(), "accessPoint");
 
     private static final Set<String> PROVEN_MENU_CLASSES = Set.of(
             GRID_MENU,
@@ -134,11 +140,30 @@ public final class RefinedStorageMenuAdapter implements MenuTransactionAdapter {
             return placedPortableAccess(physicalAccess.eventtrail$getAccessBlockEntity());
         }
 
-        // RS 2.0.9 exposes the wired Grid block but no durable network ID.
-        // Never promote Network.hashCode()/debugNetworkId or controller guesses
-        // into public access history. Committed transaction attribution remains
-        // on resolveAuthoritativeTarget above.
+        // Wired grids name the Grid block as the access point.
+        if (isWiredGrid(menuClass) && menu instanceof RefinedStoragePhysicalMenuAccess physicalAccess) {
+            return AccessPointTargets.resolve(AdapterKey.REFINED_STORAGE, ACCESS_SITE, player, menu,
+                    p -> GameAccessPoints.block(AdapterKey.REFINED_STORAGE, ACCESS_SITE, "refinedstorage",
+                            physicalAccess.eventtrail$getAccessBlockEntity(), BackingContextKind.NETWORK));
+        }
         return Optional.empty();
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureAccessPointGuard(MenuAdapterContext context) {
+        if (match(context) == AdapterMatch.SUPPORTED
+                && context.player() instanceof ServerPlayer
+                && isWiredGrid(context.menu().getClass().getName())
+                && context.menu() instanceof RefinedStoragePhysicalMenuAccess physicalAccess) {
+            return GameAccessPoints.blockGuard(physicalAccess.eventtrail$getAccessBlockEntity());
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isWiredGrid(String menuClass) {
+        return GRID_MENU.equals(menuClass)
+                || CRAFTING_GRID_MENU.equals(menuClass)
+                || PATTERN_GRID_MENU.equals(menuClass);
     }
 
     private static Optional<MenuAccessTarget> resolveWirelessAccess(
