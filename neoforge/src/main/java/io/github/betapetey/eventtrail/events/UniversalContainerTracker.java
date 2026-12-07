@@ -76,8 +76,10 @@ import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HasCustomInventoryScreen;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.inventory.RecipeBookMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.block.Block;
@@ -2528,6 +2530,35 @@ public final class UniversalContainerTracker {
         } catch (Throwable failure) {
             entryFailed("failed menu action", token.player, failure);
         }
+    }
+
+    /**
+     * GF-MENUBUTTON: a menu button's moves between the player and the open container are indirect,
+     * like a shift-click with no clicked slot. The lectern take watch owns every lectern screen.
+     */
+    public static ActionToken beforeMenuButton(Player player, AbstractContainerMenu menu) {
+        try {
+            if (!(player instanceof ServerPlayer serverPlayer) || menu == null) return null;
+            if (serverPlayer.containerMenu != menu) return null;
+            if (serverPlayer.server == null || !serverPlayer.server.isSameThread() || serverPlayer.isSpectator()) {
+                return null;
+            }
+            if (menu instanceof LecternMenu) return null;
+            Session session = SESSIONS.get(serverPlayer.getUUID());
+            if (session == null || session.menu != menu
+                    || session.strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL) {
+                return null;
+            }
+            return captureMenuAction(serverPlayer, menu, AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, ClickType.QUICK_MOVE);
+        } catch (Throwable failure) {
+            entryFailed("menu button capture", player instanceof ServerPlayer sp ? sp : null, failure);
+            return null;
+        }
+    }
+
+    public static void afterMenuButton(Player player, AbstractContainerMenu menu, ActionToken token) {
+        if (token == null) return;
+        afterSuccessfulMenuAction(player instanceof ServerPlayer sp ? sp : null, menu, token);
     }
 
     /**

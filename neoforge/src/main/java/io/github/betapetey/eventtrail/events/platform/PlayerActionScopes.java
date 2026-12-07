@@ -688,7 +688,7 @@ public final class PlayerActionScopes {
     public static Scope openMenuButton(Player player, AbstractContainerMenu menu) {
         try {
             if (!(player instanceof ServerPlayer serverPlayer)) return NOOP;
-            if (menu != null && menu.getClass() == LecternMenu.class) {
+            if (menu != null && (menu.getClass() == LecternMenu.class || LecternTakes.namedModLecternScreen(menu))) {
                 Scope scope = open(PlayerActionScopeRules.Kind.MENU_BUTTON, serverPlayer, null, null, menuButtonDetail(menu));
                 watchLecternTake(scope, (LecternMenu) menu);
                 return scope;

@@ -70,6 +70,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "LaunchStrikeMixin",
             "LaunchTickBracketMixin",
             "LivingEntityDeathMixin",
+            "MenuButtonCaptureMixin",
             "PayloadInputCountMixin",
             "PlayerActionScopeButtonMixin",
             "PlayerActionScopeChunkTaskMixin",

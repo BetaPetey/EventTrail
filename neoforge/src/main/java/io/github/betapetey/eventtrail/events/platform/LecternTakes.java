@@ -22,7 +22,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Watches the one vanilla lectern holding the book displayed in the player's menu. The existing direct-store
+ * Watches the one vanilla lectern holding the book displayed in the player's menu. The screen is the vanilla
+ * LecternMenu or one of the two named mod lectern screens (MOD_LECTERN_SCREENS); the lectern stays the one exact
+ * vanilla class. The existing direct-store
  * writer handles the withdrawal when the button scope closes. A page turn leaves the store at NO_CHANGE.
  * A refused claim, an unreadable store and a failure are counted in the direct-store counts, as
  * DirectStoreActions.begin counts them. An unreadable store is counted, not warned.
@@ -31,6 +33,15 @@ final class LecternTakes {
     private static final RateLimitedDiagnosticGate FAILURES = new RateLimitedDiagnosticGate(60_000);
 
     private LecternTakes() {
+    }
+
+    /** The two mod lectern screens the Owner named (2:14 PM 12-05), each matched by its exact class name. */
+    static final List<String> MOD_LECTERN_SCREENS = List.of(
+            "net.mehvahdjukaar.amendments.common.LecternEditMenu",
+            "io.github.mortuusars.scholar.menu.LecternSpreadMenu");
+
+    static boolean namedModLecternScreen(Object menu) {
+        return menu instanceof LecternMenu && MOD_LECTERN_SCREENS.contains(menu.getClass().getName());
     }
 
     static String refusal(boolean ownMenu, GameType mode, boolean exactInventory, boolean bookPresent) {
@@ -60,7 +71,7 @@ final class LecternTakes {
 
     static DirectStoreActions.Watch begin(ServerPlayer player, LecternMenu menu) {
         try {
-            if (player == null || menu == null || menu.getClass() != LecternMenu.class) return null;
+            if (player == null || menu == null || (menu.getClass() != LecternMenu.class && !namedModLecternScreen(menu))) return null;
             GameType mode = player.gameMode.getGameModeForPlayer();
             Inventory inventory = player.getInventory();
             ItemStack book = menu.getBook();

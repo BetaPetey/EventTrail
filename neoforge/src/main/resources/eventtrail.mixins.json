@@ -30,6 +30,7 @@
     "LaunchStrikeMixin",
     "LaunchTickBracketMixin",
     "LivingEntityDeathMixin",
+    "MenuButtonCaptureMixin",
     "PayloadInputCountMixin",
     "PlayerActionScopeButtonMixin",
     "PlayerActionScopeChunkTaskMixin",
