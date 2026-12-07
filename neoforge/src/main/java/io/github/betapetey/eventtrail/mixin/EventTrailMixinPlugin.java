@@ -48,6 +48,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
     /** The hooks on vanilla and NeoForge classes only: always handed to Mixin. */
     static final Set<String> CORE_HOOKS = Set.of(
             "AbstractContainerMenuItemOverrideMixin",
+            "ArrowPickupMixin",
             "BeingHurtStackMixin",
             "CommandEngineCreditMixin",
             "CommandEntryCountMixin",

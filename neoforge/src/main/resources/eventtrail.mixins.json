@@ -6,6 +6,7 @@
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "AbstractContainerMenuItemOverrideMixin",
+    "ArrowPickupMixin",
     "ArsEngineCreditMixin",
     "BeingHurtStackMixin",
     "CommandEngineCreditMixin",
