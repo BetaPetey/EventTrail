@@ -212,6 +212,18 @@ public final class EntityRemovalKills {
         return frame != null && !frame.closed && frame.diedInFrame.contains(entityId);
     }
 
+    /** The player of this thread's open, unclosed ATTACK frame when its target is {@code target} (identity), else null. Read-only; never throws. */
+    static ServerPlayer attackingNow(Entity target) {
+        if (OPEN.get() == 0 || target == null) return null;
+        try {
+            Frame frame = ACTIVE.get();
+            return frame != null && !frame.closed && frame.kind == Kind.ATTACK && frame.target == target ? frame.player : null;
+        } catch (Throwable failure) {
+            report("attacking", failure);
+            return null;
+        }
+    }
+
     /** How a frame open answers, in its guard order. */
     enum Admission {
         OPEN,

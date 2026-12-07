@@ -66,6 +66,11 @@ public final class NeoForgeExplosionActorProvenance {
                         ActorProvenance.Causality.IMMEDIATE_SECONDARY,
                         sourceName(direct) + " caused by player");
             }
+            // The Owner's ghast rule: exact proof names the player who set off the crystal or cart.
+            Player contact = NeoForgeLaunchEvidence.contactExplosionActor(direct);
+            if (contact != null) {
+                return playerActor(contact, ActorProvenance.Causality.IMMEDIATE_SECONDARY, sourceName(direct) + " caused by player");
+            }
         }
 
         // GF-LAUNCH rule 4 and E8: a null-source explosion set off inside a player's own action scope or his proven

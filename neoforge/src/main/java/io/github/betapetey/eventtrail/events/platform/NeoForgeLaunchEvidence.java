@@ -21,9 +21,11 @@ import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.OwnableEntity;
 import net.minecraft.world.entity.TraceableEntity;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.vehicle.MinecartTNT;
 import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.EntityHitResult;
@@ -80,6 +82,8 @@ import java.util.concurrent.atomic.LongAdder;
  * reader may take ACTING_SCOPES, a DESTROY frame or rule 4 as his own click or tick. E7 b credits entityless
  * explosion damage only to the entities of a vanilla explosion whose provenance rule 4 resolved to the launcher in the
  * same bracket (read at its {@code ExplosionEvent.Detonate}).</p>
+ *
+ * <p>An end crystal or TNT minecart's own blast names a player on its block rows only with exact attack or projectile hit proof.</p>
  *
  * <p>No kill credit ever comes from Minecraft's kill credit (p2gf-13 F3). Every hook-facing method catches
  * {@link Throwable}, counts it and answers "not proven", so the game's call always runs.</p>
@@ -428,6 +432,33 @@ public final class NeoForgeLaunchEvidence {
             return ExplosionRemovalAudit.removingBlocksNow(level) ? null : player;
         } catch (Throwable failure) {
             report("explosion", failure);
+            return null;
+        }
+    }
+
+    /**
+     * An end crystal's or TNT minecart's own explosion (exact vanilla classes): the player of his own unsuspended tick
+     * bracket whose projectile hit that very entity, or, with no bracket, the player of his open packet-bound attack
+     * frame on it; never inside a command (either form: the guard's depth or the mod-command depth, as
+     * CommandPresence.inCommand() reads them), a hit-back, a masked launch or while another explosion removes blocks.
+     * Anything else is nobody (the ghast rule). Never throws.
+     */
+    static ServerPlayer contactExplosionActor(Entity direct) {
+        try {
+            if (direct == null || (direct.getClass() != EndCrystal.class && direct.getClass() != MinecartTNT.class)) return null;
+            if (CommandPresence.inCommand() || RetaliationScope.hitBackOpen()) return null;
+            Bracket bracket = OPEN.get() == 0 ? null : innermost();
+            ServerPlayer player;
+            if (bracket != null) {
+                if (bracket.kind != Bracket.Kind.TICK || !bracket.proves() || !bracket.hit(direct)) return null;
+                player = onlinePlayer(bracket.level.getServer(), bracket.launcherId);
+            } else {
+                player = EntityRemovalKills.attackingNow(direct);
+            }
+            if (player == null || !realPlayer(player) || PlayerActionScopes.masksLaunch(player.getUUID())) return null;
+            return ExplosionRemovalAudit.removingBlocksNow(direct.level()) ? null : player;
+        } catch (Throwable failure) {
+            report("contact", failure);
             return null;
         }
     }
