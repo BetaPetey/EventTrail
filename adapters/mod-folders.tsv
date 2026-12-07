@@ -35,6 +35,8 @@ io.github.betapetey.eventtrail.events.spells.IronsCastAuditBridge	irons	irons_sp
 io.github.betapetey.eventtrail.events.spells.IronsEngineCreditGuard	irons	irons_spellbooks	support
 io.github.betapetey.eventtrail.events.spells.IronsSpellAuditRuntime	irons	irons_spellbooks	support
 io.github.betapetey.eventtrail.events.submarine.CreateSubmarineMineBlasts	createsubmarine	create_submarine	support
+io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MachineMenuAdapter	ae2	ae2	support
+io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MachineMenuProof	ae2	ae2	support
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MenuAdapter	ae2	ae2	adapter
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2WtlibMenuAdapter	ae2	ae2wtlib	adapter
 io.github.betapetey.eventtrail.inventory.adapters.aeroworks.AeroworksDirectActions	aeroworks	aeroworks	support
