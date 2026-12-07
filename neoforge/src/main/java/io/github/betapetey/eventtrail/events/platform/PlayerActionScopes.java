@@ -1,5 +1,6 @@
 package io.github.betapetey.eventtrail.events.platform;
 
+import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditAction;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
@@ -61,6 +62,7 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.common.util.BlockSnapshot;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import net.neoforged.neoforge.event.entity.player.BonemealEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.items.IItemHandler;
@@ -192,6 +194,10 @@ public final class PlayerActionScopes {
         DirectStoreActions.Watch directStore;
         /** GF-VANILLA-ENTITY: the entity-store watch of the clicked entity, or null. */
         EntityStoreActions.Watch entityStore;
+        /** GF-PICKUP-DIRECT: the click's kept takes, in order. */
+        final List<PlayerActionScopePickups.Taken> taken = new ArrayList<>();
+        /** GF-PICKUP-DIRECT: takes over the cap, counted and never credited. */
+        int takenNotKept;
         /**
          * FC-1 (FU-220): the cart a pulled scope ({@link #openPulled}) was opened for, set once right after the open;
          * null for every other scope. A sow permit names it ({@link #pulledActor}).
@@ -343,7 +349,7 @@ public final class PlayerActionScopes {
     }
 
     /**
-     * Registers the scope's three listeners. Place ownership and dropped produce skip cancelled events (a cancelled
+     * Registers the scope's four listeners. Place ownership and dropped produce skip cancelled events (a cancelled
      * place is undone; a cancelled join dropped nothing). Bone meal hears cancelled events too: a cancelled use may be
      * a mod's own growth, and after bone meal only the blocks that grow in his own USE_ON click are credited, with
      * place and swap rows only (G-BONEMEAL).
@@ -351,6 +357,7 @@ public final class PlayerActionScopes {
     public static void register(IEventBus bus) {
         bus.addListener(EventPriority.LOWEST, false, BlockEvent.EntityPlaceEvent.class, PlayerActionScopes::onPlace);
         bus.addListener(EventPriority.LOWEST, false, EntityJoinLevelEvent.class, PlayerActionScopes::onEntityJoin);
+        bus.addListener(EventPriority.LOWEST, false, EntityLeaveLevelEvent.class, PlayerActionScopes::onEntityLeave);
         bus.addListener(EventPriority.LOWEST, true, BonemealEvent.class, PlayerActionScopes::onBoneMeal);
         // D3: the sequence cleanup listeners (the same four events).
         SequenceTickets.register(bus);
@@ -1858,6 +1865,40 @@ public final class PlayerActionScopes {
         else frame.dropAt(key);
     }
 
+    static void onEntityLeave(EntityLeaveLevelEvent event) {
+        Open open = active();
+        if (open == null) return;
+        try {
+            if (event.getEntity() instanceof ItemEntity item) {
+                took(open, event.getLevel(), item.getX(), item.getY(), item.getZ(),
+                        item.getUUID(), item.getItem(), item.getRemovalReason());
+            }
+        } catch (Throwable failure) {
+            report("take", failure);
+        }
+    }
+
+    static void took(Open open, Level level, double x, double y, double z, UUID entityId, ItemStack stack,
+                     Entity.RemovalReason reason) {
+        if (!PlayerActionScopePickups.keepsTake(open.frame.kind.isUse(), open.inventoryBefore != null,
+                open.ticket != null, open.frame.suspended(), open.frame.foreign(), level == open.player.level(),
+                reason, stack, () -> takeDistanceSquared(open.player, x, y, z),
+                CommandPresence::inCommand, () -> ExplosionRemovalAudit.removingBlocksNow(level))) return;
+        if (open.taken.size() < PlayerActionScopePickups.MAX_TAKEN) {
+            AuditLocation location = new AuditLocation(level.dimension().location(), BlockPos.containing(x, y, z));
+            open.taken.add(new PlayerActionScopePickups.Taken(entityId, location, stack.copy()));
+        } else {
+            open.takenNotKept++;
+        }
+    }
+
+    private static double takeDistanceSquared(ServerPlayer player, double x, double y, double z) {
+        double dx = x - player.getX();
+        double dy = y - player.getY();
+        double dz = z - player.getZ();
+        return dx * dx + dy * dy + dz * dz;
+    }
+
     /**
      * p2gf-4 #7: a part-removal use action is open at the clicked position, so it is that bridge's (its AE2,
      * Integrated Dynamics and Ender IO readers write the rows); the observer writes none there.
@@ -2033,6 +2074,7 @@ public final class PlayerActionScopes {
                         LaterTickPlacements.MAX_REACH);
             }
         }
+        if (frame.touchCount() == 0 && !open.taken.isEmpty()) offerTakenAlone(open);
         if (frame.touchCount() == 0) return false;
         Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains = open.inventoryBefore == null
                 ? Map.of()
@@ -2064,7 +2106,7 @@ public final class PlayerActionScopes {
                         + " counted, not recorded", plan.liquidLevel());
             }
         }
-        if (plan.rows().isEmpty()) return clickedRow;
+        if (plan.rows().isEmpty() && open.taken.isEmpty()) return clickedRow;
         if (!EventTrailManager.getInstance().admitCapture()) return clickedRow;
 
         long now = System.currentTimeMillis();
@@ -2123,6 +2165,7 @@ public final class PlayerActionScopes {
             }
         }
         groups.addAll(withdrawals(open, vanished, gains, now));
+        groups.addAll(directPickups(open, plan, vanished, gains, now));
         // GF-SCOPE-TICKET: a ticket's scopes share its stamp's row limit with its later places.
         int max = rowLimit(MAX_ROWS, open.ticket == null ? -1 : open.ticket.rowsLeft());
         Capped<AuditRecord> capped = capWhole(groups, max);
@@ -2316,6 +2359,79 @@ public final class PlayerActionScopes {
         } catch (Throwable unreadable) {
             return false;
         }
+    }
+
+    private static List<PlayerActionScopePickups.Target> targets(Open open, PlayerActionScopeFrame.Plan plan) {
+        List<PlayerActionScopePickups.Target> targets = new ArrayList<>();
+        for (PlayerActionScopeFrame.Planned planned : plan.rows()) {
+            switch (planned.outcome()) {
+                case BREAK, SWAP, HARVEST -> {
+                    try {
+                        PlayerActionScopeFrame.Touch touch = planned.touch();
+                        Optional<AuditLocation> location = location(touch);
+                        if (location.isEmpty() || !(touch.key.level() instanceof Level level)) continue;
+                        Set<Item> kinds = PlayerActionScopePickups.dropKinds(level, touch.key.position(),
+                                touch.before, planned.after(), open.player);
+                        if (!kinds.isEmpty()) targets.add(new PlayerActionScopePickups.Target(location.get(), kinds));
+                    } catch (Throwable failure) {
+                        report("pickup target", failure);
+                    }
+                }
+                default -> { }
+            }
+        }
+        return targets;
+    }
+
+    private static List<List<AuditRecord>> directPickups(
+            Open open, PlayerActionScopeFrame.Plan plan, List<PlayerActionScopeGains.Vanished> vanished,
+            Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains, long now) {
+        if (gains.isEmpty() || !open.frame.kind.isUse() || open.inventoryBefore == null || open.ticket != null
+                || open.frame.hadBreakSession() || open.itemRows || !open.withdrawalsWritten.isEmpty()
+                || open.directStore != null || open.entityStore != null || open.frame.foreignWrites() != 0
+                || open.frame.ticketWorkWrites() != 0 || open.frame.ticketWorkSeen()
+                || open.frame.touchesNotChecked() != 0 || open.takenNotKept != 0 || !pickupsEnabled()) {
+            return List.of();
+        }
+        Optional<ActorProvenance> actor = ActorProvenance.forPlayerIdentity(
+                open.playerId, open.playerName, false, ActorProvenance.Causality.DIRECT, null);
+        if (actor.isEmpty()) return List.of();
+        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> left = PlayerActionScopePickups.leftover(
+                gains, PlayerActionScopeGains.allocate(vanished, gains));
+        if (left.isEmpty()) return List.of();
+        List<PlayerActionScopePickups.Credit> credits = PlayerActionScopePickups.allocate(
+                open.taken, left, () -> plan == null ? List.of() : targets(open, plan));
+        List<List<AuditRecord>> groups = new ArrayList<>();
+        for (PlayerActionScopePickups.Credit credit : credits) {
+            groups.add(PlayerActionScopePickups.rows(credit, actor.get(), now,
+                    EventTrailManager.getInstance().canAcceptAuditWrite()));
+        }
+        return groups;
+    }
+
+    private static boolean pickupsEnabled() {
+        try {
+            return EventTrailConfig.TRACK_ITEM_PICKUPS.get();
+        } catch (Throwable unreadable) {
+            return false;
+        }
+    }
+
+    private static void offerTakenAlone(Open open) {
+        if (open.inventoryBefore == null) return;
+        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains =
+                PlayerActionScopeGains.gains(open.inventoryBefore, inventory(open.player));
+        List<List<AuditRecord>> groups = directPickups(open, null, List.of(), gains, System.currentTimeMillis());
+        if (groups.isEmpty()) return;
+        Capped<AuditRecord> capped = capWhole(groups, MAX_ROWS);
+        if (capped.dropped() > 0) {
+            ROWS_OVER_CAP.add(capped.dropped());
+            warn("{} rows of one player action were over the {}-row limit and were not recorded (a harvest's"
+                    + " break and place rows are kept or dropped together)", capped.dropped(), MAX_ROWS);
+        }
+        if (capped.kept().isEmpty()) return;
+        if (!EventTrailManager.getInstance().admitCapture()) return;
+        EventTrailManager.getInstance().tryLogAll(capped.kept());
     }
 
     // ----- counters -------------------------------------------------------------------------------------------------

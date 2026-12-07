@@ -65,6 +65,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.PLONK;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSFER_LABELS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.MANTLE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.FARM_AND_CHARM;
 
 /**
  * The hook-to-key table: which adapter keys own each optional-mod hook class (work map R4-wire). Rows are appended in
@@ -435,6 +436,8 @@ public final class HookCatalog {
         one(rows, TRANSFER_LABELS, "transferlabels.TransferLabelsPlayerPacketMixin", "transferlabels.TransferLabelsStorageMixin", "transferlabels.TransferLabelsLabelBlockMixin");
         // Mantle: the take-book payload of a lectern (a direct withdrawal and the player's overflow drop; no menu opens).
         one(rows, MANTLE, "mantle.MantleLecternBookMixin");
+        // Let's Do Farm & Charm: the plow and seeder carts a player pulls on foot (row farm_and_charm#6).
+        one(rows, FARM_AND_CHARM, "farmandcharm.FarmAndCharmCartAccessor", "farmandcharm.FarmAndCharmPendingSowAccessor", "farmandcharm.FarmAndCharmPlowCartPullMixin", "farmandcharm.FarmAndCharmSeederCartPullMixin", "farmandcharm.FarmAndCharmPendingSowMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

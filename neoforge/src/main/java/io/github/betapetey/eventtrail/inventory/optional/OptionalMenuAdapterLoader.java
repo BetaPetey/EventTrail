@@ -79,7 +79,7 @@ public final class OptionalMenuAdapterLoader {
                     "Lootr",
                     "1.21.1-1.11.38.124",
                     Map.of(),
-                    "Exact Lootr 1.21.1-1.11.38.124, .126 or .127 personal block inventories and manual menu custody; .126/.127 require team loot disabled",
+                    "Exact Lootr 1.21.1-1.11.38.124, .126 or .127 personal block inventories and manual menu custody; .126/.127 team block inventories require Lootr's team-key resolver",
                     Set.of("noobanidus.mods.lootr.common.data.LootrInventory", "noobanidus.mods.lootr.common.api.data.inventory.ILootrInventory"),
                     false,
                     "lootr-",

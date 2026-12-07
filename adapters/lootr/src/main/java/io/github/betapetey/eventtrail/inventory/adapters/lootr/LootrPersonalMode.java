@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.adapters.lootr;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.FailureClassifier;
+import net.minecraft.world.entity.player.Player;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -10,7 +11,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 /**
- * Exact personal-storage contracts; team storage is deliberately excluded.
+ * Exact Lootr storage contracts. Team storage requires Lootr's own resolved key and the adapter's exact-object check.
  *
  * <p>The behaviour path is chosen by what is present (build B R1d/Row A; no version is read). Any build that cannot
  * be placed, or whose team mode cannot be read, is OFF: never the always-personal path. Row A evidence (class tables
@@ -63,12 +64,12 @@ final class LootrPersonalMode {
             () -> Class.forName(SAVED_DATA, false, LootrPersonalMode.class.getClassLoader());
     /** Built ahead so the VirtualMachineError branch allocates nothing. */
     private static final LootrPersonalMode VM_ERROR_MODE =
-            new LootrPersonalMode(Path.CONCEPT_UNUSABLE, null, OFF_ID, VM_ERROR_LOOKED_FOR, false);
+            new LootrPersonalMode(Path.CONCEPT_UNUSABLE, null, null, OFF_ID, VM_ERROR_LOOKED_FOR, false);
     private static volatile LootrPersonalMode installed;
 
     /** Only TEAM_API and NO_TEAM_API record; the other two switch the key OFF at first use with one warning. */
     enum Path {
-        /** {@code isTeamLoot} is declared with the exact contract: personal only while team loot is off. */
+        /** {@code isTeamLoot} has the exact contract. Team storage also requires the exact resolver. */
         TEAM_API,
         /** LootrAPI present without {@code isTeamLoot}, no team class family, and the pre-team override: always personal. */
         NO_TEAM_API,
@@ -88,13 +89,16 @@ final class LootrPersonalMode {
 
     private final Path path;
     private final Method teamLoot;
+    private final Method teamKeyResolver;
     private final String adapterId;
     private final String lookedFor;
     private final boolean cacheable;
 
-    private LootrPersonalMode(Path path, Method teamLoot, String adapterId, String lookedFor, boolean cacheable) {
+    private LootrPersonalMode(Path path, Method teamLoot, Method teamKeyResolver, String adapterId, String lookedFor,
+            boolean cacheable) {
         this.path = path;
         this.teamLoot = teamLoot;
+        this.teamKeyResolver = teamKeyResolver;
         this.adapterId = adapterId;
         this.lookedFor = lookedFor;
         this.cacheable = cacheable;
@@ -122,7 +126,7 @@ final class LootrPersonalMode {
         } catch (VirtualMachineError transientFailure) {
             return VM_ERROR_MODE;
         } catch (Throwable unprobed) {
-            return new LootrPersonalMode(Path.CONCEPT_UNUSABLE, null, OFF_ID, probeFailed(unprobed), true);
+            return new LootrPersonalMode(Path.CONCEPT_UNUSABLE, null, null, OFF_ID, probeFailed(unprobed), true);
         }
     }
 
@@ -139,10 +143,12 @@ final class LootrPersonalMode {
         Selection selection = select(apiClass != null, concept, () -> (exact[0] = exactTeamLoot(apiClass)) != null,
                 () -> loadOrNull(teamResolver) != null, () -> preTeamOverrideDeclared(savedData));
         Path path = selection.path();
-        if (path != Path.TEAM_API) return new LootrPersonalMode(path, null, adapterId(path, false), selection.lookedFor(), true);
-        // The label lookup reads the same declared-method table the concept lookup has just resolved.
-        return new LootrPersonalMode(path, exact[0], adapterId(path, declaredZeroArgument(apiClass, "getSyncedConfig")),
-                null, true);
+        if (path != Path.TEAM_API) {
+            return new LootrPersonalMode(path, null, null, adapterId(path, false), selection.lookedFor(), true);
+        }
+        // The label and resolver lookups read the same declared-method table as the concept lookup.
+        return new LootrPersonalMode(path, exact[0], exactTeamKeyResolver(apiClass),
+                adapterId(path, declaredZeroArgument(apiClass, "getSyncedConfig")), null, true);
     }
 
     /**
@@ -225,6 +231,17 @@ final class LootrPersonalMode {
         }
     }
 
+    /** The current key in LootrSavedData.inventories, or null when there is no authoritative key. */
+    UUID inventoryKey(Player player) {
+        if (isPersonal()) return player.getUUID();
+        if (teamKeyResolver == null) return null;
+        try {
+            return (UUID) teamKeyResolver.invoke(null, player);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            throw new IllegalStateException("Lootr team-key observation unavailable", failure);
+        }
+    }
+
     private static Class<?> loadOrNull(ApiLookup lookup) {
         try {
             return lookup.load();
@@ -253,6 +270,18 @@ final class LootrPersonalMode {
         }
         return Modifier.isPublic(api.getModifiers()) && Modifier.isPublic(method.getModifiers())
                 && Modifier.isStatic(method.getModifiers()) && method.getReturnType() == boolean.class ? method : null;
+    }
+
+    /** The exact team key resolver, or null if this API does not offer it. */
+    private static Method exactTeamKeyResolver(Class<?> api) {
+        Method method;
+        try {
+            method = api.getDeclaredMethod("resolveServerPlayerTeam", Player.class);
+        } catch (NoSuchMethodException unusable) {
+            return null;
+        }
+        return Modifier.isPublic(api.getModifiers()) && Modifier.isPublic(method.getModifiers())
+                && Modifier.isStatic(method.getModifiers()) && method.getReturnType() == UUID.class ? method : null;
     }
 
     /**

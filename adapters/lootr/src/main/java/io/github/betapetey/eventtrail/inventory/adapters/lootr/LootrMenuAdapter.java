@@ -32,7 +32,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
-/** Exact Lootr personal block storage; the path (team-mode API or not) is chosen by what is present, never by version. */
+/** Exact Lootr block storage; team storage requires the exact inventory object under Lootr's own resolved key. */
 public final class LootrMenuAdapter implements MenuTransactionAdapter {
     private static final int CELLS = 27;
     private static final Map<Class<?>, String> PROVIDERS = Map.of(
@@ -98,11 +98,11 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
         if (context == null || context.player() == null || context.player().containerMenu != context.menu()
                 || EventTrailEventHandler.isFakePlayer(context.player()) || context.player().isSpectator()
                 || context.player().isRemoved() || match(context) != AdapterMatch.SUPPORTED) return Optional.empty();
-        // A broken team-mode API (team-API path) must reach the caller's fail-safe (a counted skip; LOOTR stays on).
-        // A readable team mode simply withholds this personal-storage contract.
-        if (!personalMode.isPersonal()) return Optional.empty();
+        // A broken mode or resolver reaches the caller's fail-safe as a counted skip.
+        ServerPlayer player = context.player();
+        UUID inventoryKey = personalMode.inventoryKey(player);
+        if (inventoryKey == null) return Optional.empty();
         try {
-            ServerPlayer player = context.player();
             ChestMenu menu = (ChestMenu) context.menu();
             LootrInventory inventory = (LootrInventory) menu.getContainer();
             if (menu.getRowCount() != 3 || menu.slots.size() != CELLS + 36
@@ -137,7 +137,7 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
                     || !key.equals(ILootrInfo.generateInfoKey(providerId))
                     || info.getInfoNewType() == null || info.getInfoNewType() != provider.getInfoNewType()) return Optional.empty();
             Object map = INVENTORIES.get(saved);
-            if (!(map instanceof Map<?, ?> inventories) || inventories.get(player.getUUID()) != inventory
+            if (!(map instanceof Map<?, ?> inventories) || inventories.get(inventoryKey) != inventory
                     || player.server == null || player.server.overworld() == null) return Optional.empty();
             DimensionDataStorage storage = player.server.overworld().getDataStorage();
             Object cache = DATA_CACHE.get(storage);
@@ -151,7 +151,7 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
                         || slot.getContainerSlot() != cell) return Optional.empty();
             }
             return Optional.of(new Anchor(inventory, saved, map, storage, cache, block,
-                    providerId, player.getUUID(), position.immutable(), PROVIDERS.get(block.getClass())));
+                    providerId, inventoryKey, position.immutable(), PROVIDERS.get(block.getClass())));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError invalid) {
             AdapterFailSafe.report(AdapterKey.LOOTR, "adapter:LootrMenuAdapter.current", invalid);
             return Optional.empty();
@@ -194,8 +194,10 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
 
     private static ContainerTarget target(ServerPlayer player, Anchor anchor) {
         String label = DisplayNameResolver.blockDisplayName(anchor.provider().getBlockState().getBlock());
+        UUID inventoryKey = anchor.inventoryKey();
+        String ownerKind = inventoryKey.equals(player.getUUID()) ? ":player:" : ":team:";
         return ContainerTarget.block(player.level().dimension().location().toString(), anchor.position(), label,
-                BackingContextKind.PLAYER_BOUND, "lootr:provider:" + anchor.providerId() + ":player:" + anchor.playerId());
+                BackingContextKind.PLAYER_BOUND, "lootr:provider:" + anchor.providerId() + ownerKind + inventoryKey);
     }
 
     @Override
@@ -218,5 +220,5 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
 
     private record Anchor(LootrInventory inventory, LootrSavedData saved, Object map,
             DimensionDataStorage storage, Object cache, BlockEntity provider, UUID providerId,
-            UUID playerId, BlockPos position, String targetId) {}
+            UUID inventoryKey, BlockPos position, String targetId) {}
 }

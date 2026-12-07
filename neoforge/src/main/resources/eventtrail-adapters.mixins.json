@@ -185,7 +185,12 @@
     "transferlabels.TransferLabelsPlayerPacketMixin",
     "transferlabels.TransferLabelsStorageMixin",
     "transferlabels.TransferLabelsLabelBlockMixin",
-    "mantle.MantleLecternBookMixin"
+    "mantle.MantleLecternBookMixin",
+    "farmandcharm.FarmAndCharmCartAccessor",
+    "farmandcharm.FarmAndCharmPendingSowAccessor",
+    "farmandcharm.FarmAndCharmPlowCartPullMixin",
+    "farmandcharm.FarmAndCharmSeederCartPullMixin",
+    "farmandcharm.FarmAndCharmPendingSowMixin"
   ],
   "injectors": {
     "defaultRequire": 0

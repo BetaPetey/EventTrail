@@ -7,27 +7,36 @@ import io.github.betapetey.eventtrail.events.evidence.CommittedItemDropEvidence;
 import io.github.betapetey.eventtrail.events.evidence.ForcedCloseDropAuditSession;
 import io.github.betapetey.eventtrail.events.evidence.ItemDropAuditSession;
 import io.github.betapetey.eventtrail.events.evidence.ItemDropEvidenceNormalizer;
+import io.github.betapetey.eventtrail.events.evidence.ScopedDropCustody;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.inventory.TransientCraftingContainer;
 import net.minecraft.world.item.ItemStack;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
- * NeoForge 1.21.1 boundary for explicit player discards admitted to a world.
- * State exists only on the server thread around one synchronous packet/menu
- * operation; unscoped programmatic item spawns cannot create player rows.
- * deathdrop-fix-01: a close of the player's open screen is the one other
- * operation that opens it ({@link #beginForcedCloseDrop}).
+ * NeoForge 1.21.1 boundary for world-admitted player drops. One synchronous
+ * server-thread operation owns each window: an explicit discard, a screen
+ * close, a non-discard menu click, or the player's payload work.
  */
 public final class NeoForgeItemDropAuditBridge {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
@@ -46,7 +55,11 @@ public final class NeoForgeItemDropAuditBridge {
         return beginExplicitDiscard(player, selected.copyWithCount(count));
     }
 
-    /** Captures the exact slot/cursor quantity owned by a vanilla discard click. */
+    /**
+     * Captures the exact slot/cursor quantity owned by a vanilla discard click. Any other click opens the player's
+     * scoped drop window instead: a toss the click makes is kept only when the same item and components left the
+     * player's inventory, cursor or vanilla crafting grid during the click.
+     */
     public static Boundary beginMenuDiscard(
             ServerPlayer player,
             AbstractContainerMenu menu,
@@ -54,7 +67,7 @@ public final class NeoForgeItemDropAuditBridge {
             int button,
             ClickType clickType) {
         if (!isExplicitMenuDiscard(menu, slot, button, clickType)) {
-            return INACTIVE;
+            return beginScopedDrop(player, menu, PRODUCTION_CLOSE_IO);
         }
         ItemStack source;
         int count;
@@ -93,7 +106,9 @@ public final class NeoForgeItemDropAuditBridge {
      * same player (Player.remove calls doCloseContainer) joins the outer window. Another operation already active
      * (an explicit discard) follows the nesting rule when every leftover falls (the player is not alive or has
      * disconnected): it is rejected. A live close inside it is left to that operation's own rules, as before. Nothing
-     * opens in either case.</p>
+     * opens in either case. An open scoped window (a non-discard click or a payload task) is not such an operation: it
+     * is stepped aside first, which ends it with nothing written, and the close then opens its own window and writes
+     * only its own rows.</p>
      */
     public static Boundary beginForcedCloseDrop(ServerPlayer player) {
         return beginForcedCloseDrop(player, PRODUCTION_CLOSE_IO);
@@ -103,6 +118,7 @@ public final class NeoForgeItemDropAuditBridge {
     static Boundary beginForcedCloseDrop(ServerPlayer player, ForcedCloseIo io) {
         if (player == null || io == null) return INACTIVE;
         ActiveOperation existing = ACTIVE.get();
+        existing = stepAside(existing);
         if (existing != null) {
             if (existing.forcedClose() && existing.player == player) {
                 return INACTIVE; // joins the outer window, which owns every toss until it ends
@@ -150,6 +166,7 @@ public final class NeoForgeItemDropAuditBridge {
             ServerPlayer player,
             ItemStack expectedStack) {
         ActiveOperation existing = ACTIVE.get();
+        existing = stepAside(existing);
         if (existing != null) {
             existing.rejectNested();
             return INACTIVE;
@@ -186,6 +203,114 @@ public final class NeoForgeItemDropAuditBridge {
     }
 
     /**
+     * Opens the scoped drop window of a player's own non-discard menu click or PAYLOAD task. It opens only when no
+     * operation is active on this thread (an active one is left exactly as it is: never rejected, never joined), the
+     * menu is the player's open menu, on the server thread, with drop tracking on, outside any command, and for a
+     * listed real player. The custody snapshot is taken here; the window opens through the forced-close begin with a
+     * scoped holder, so at the end a toss is kept only when custody pays for it.
+     */
+    static Boundary beginScopedDrop(ServerPlayer player, AbstractContainerMenu menu, ForcedCloseIo io) {
+        if (ACTIVE.get() != null || player == null || menu == null || menu != player.containerMenu || io == null) {
+            return INACTIVE;
+        }
+        try {
+            if (!(player.level() instanceof ServerLevel level)
+                    || !level.getServer().isSameThread()
+                    || !EventTrailConfig.TRACK_ITEM_DROPS.get()
+                    || CommandPresence.inCommand()
+                    || NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null).isEmpty()) {
+                return INACTIVE;
+            }
+            return beginForcedCloseDrop(player, new ScopedDropIo(menu, possession(player, menu), io));
+        } catch (RuntimeException | LinkageError failure) {
+            ACTIVE.remove();
+            logFailure("begin scoped item drop", failure);
+            return INACTIVE;
+        }
+    }
+
+    /**
+     * Ends an open scoped window so that an explicit discard or a close can open its own window: the scoped session
+     * is aborted with nothing written and the thread's operation is cleared. Returns null in that case, otherwise the
+     * operation unchanged.
+     */
+    private static ActiveOperation stepAside(ActiveOperation existing) {
+        if (existing != null && existing.closeIo instanceof ScopedDropIo) {
+            existing.abortSession();
+            ACTIVE.remove();
+            return null;
+        }
+        return existing;
+    }
+
+    private static ScopedDropCustody.Snapshot possession(ServerPlayer player, AbstractContainerMenu menu) {
+        Inventory inventory = player.getInventory();
+        List<ItemStack> stacks = new ArrayList<>();
+        for (int index = 0; index < inventory.getContainerSize(); index++) {
+            stacks.add(inventory.getItem(index));
+        }
+        stacks.add(menu.getCarried());
+        Set<TransientCraftingContainer> grids = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Slot slot : menu.slots) {
+            if (slot.container.getClass() == TransientCraftingContainer.class) {
+                TransientCraftingContainer grid = (TransientCraftingContainer) slot.container;
+                if (grids.add(grid)) {
+                    for (int index = 0; index < grid.getContainerSize(); index++) {
+                        stacks.add(grid.getItem(index));
+                    }
+                }
+            }
+        }
+        return ScopedDropCustody.snapshot(stacks);
+    }
+
+    /** Brackets the task only when it executes in the owning player's PAYLOAD scope. */
+    public static Runnable payloadDrops(Runnable task) {
+        if (task == null) return null;
+        return () -> {
+            ServerPlayer player = PlayerActionScopes.launchActor(EnumSet.of(PlayerActionScopeRules.Kind.PAYLOAD));
+            if (player == null) {
+                task.run();
+                return;
+            }
+            Boundary boundary = beginScopedDrop(player, player.containerMenu, PRODUCTION_CLOSE_IO);
+            boolean completedNormally = false;
+            try {
+                task.run();
+                completedNormally = true;
+            } finally {
+                if (completedNormally) {
+                    finish(boundary);
+                } else {
+                    abort(boundary);
+                }
+            }
+        };
+    }
+
+    /** Brackets value-returning work in the same way as {@link #payloadDrops(Runnable)}. */
+    public static <T> Supplier<T> payloadDrops(Supplier<T> task) {
+        if (task == null) return null;
+        return () -> {
+            ServerPlayer player = PlayerActionScopes.launchActor(EnumSet.of(PlayerActionScopeRules.Kind.PAYLOAD));
+            if (player == null) return task.get();
+            Boundary boundary = beginScopedDrop(player, player.containerMenu, PRODUCTION_CLOSE_IO);
+            boolean completedNormally = false;
+            try {
+                T result = task.get();
+                completedNormally = true;
+                return result;
+            } finally {
+                if (completedNormally) {
+                    finish(boundary);
+                } else {
+                    abort(boundary);
+                }
+            }
+        };
+    }
+
+    /**
      * The one place ACTIVE is set (both begins return its result straight away). The boundary is built before ACTIVE
      * is set, so nothing that can fail lies between setting ACTIVE and handing out the only object that ends it.
      * Otherwise a failure there would leave ACTIVE set with no boundary, and every later operation on this thread would
@@ -207,6 +332,9 @@ public final class NeoForgeItemDropAuditBridge {
         try {
             ActorProvenance candidateActor = player == operation.player ? operation.actor() : null;
             if (operation.forcedClose()) {
+                if (operation.closeIo instanceof ScopedDropIo && CommandPresence.inCommand()) {
+                    candidateActor = null;
+                }
                 operation.closeSession.acceptCandidate(candidateActor, candidateStack);
             } else {
                 operation.session.acceptCandidate(candidateActor, candidateStack);
@@ -283,6 +411,10 @@ public final class NeoForgeItemDropAuditBridge {
                 operation.abortSession();
                 return;
             }
+            if (operation.closeIo instanceof ScopedDropIo scoped) {
+                finishScopedDrop(operation, scoped);
+                return;
+            }
             if (operation.forcedClose()) {
                 finishForcedClose(operation);
                 return;
@@ -326,6 +458,25 @@ public final class NeoForgeItemDropAuditBridge {
         ACTIVE.remove();
         for (CommittedItemDropEvidence evidence : completion.evidence()) {
             operation.closeIo.write(evidence);
+        }
+    }
+
+    private static void finishScopedDrop(ActiveOperation operation, ScopedDropIo scoped) {
+        boolean completedNormally = operation.player.level() == operation.level
+                && operation.level.getServer().isSameThread()
+                && operation.player.containerMenu == scoped.menu;
+        ForcedCloseDropAuditSession.Completion completion = operation.closeSession.complete(
+                completedNormally,
+                operation.closeSession.actor(),
+                operation.level.dimension().location());
+        ACTIVE.remove();
+        if (completion.evidence().isEmpty()) return;
+
+        ScopedDropCustody.Decision decision = ScopedDropCustody.decide(
+                scoped.before, possession(operation.player, scoped.menu), completion.evidence());
+        if (decision.kept().isEmpty() || !scoped.admitCapture()) return;
+        for (CommittedItemDropEvidence evidence : decision.kept()) {
+            scoped.write(evidence);
         }
     }
 
@@ -400,8 +551,34 @@ public final class NeoForgeItemDropAuditBridge {
     };
 
     /**
-     * One active operation: an explicit discard ({@code session}, one expected stack) or, deathdrop-fix-01, a screen
-     * close window ({@code closeSession} and {@code closeIo}, any number of tosses). Exactly one session is set.
+     * The scoped window's holder: the menu that must still be open when the window ends, the custody snapshot taken
+     * when it opened, and the capture gate and row writer every kept toss is handed to.
+     */
+    private static final class ScopedDropIo implements ForcedCloseIo {
+        private final AbstractContainerMenu menu;
+        private final ScopedDropCustody.Snapshot before;
+        private final ForcedCloseIo delegate;
+
+        private ScopedDropIo(AbstractContainerMenu menu, ScopedDropCustody.Snapshot before, ForcedCloseIo delegate) {
+            this.menu = menu;
+            this.before = before;
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean admitCapture() {
+            return delegate.admitCapture();
+        }
+
+        @Override
+        public void write(CommittedItemDropEvidence evidence) {
+            delegate.write(evidence);
+        }
+    }
+
+    /**
+     * One active operation: an explicit discard for one expected stack, or a screen close or scoped window with any
+     * number of tosses. Exactly one session is set.
      */
     private record ActiveOperation(
             ServerPlayer player,

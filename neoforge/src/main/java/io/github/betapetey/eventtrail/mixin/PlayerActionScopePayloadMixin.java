@@ -2,6 +2,7 @@ package io.github.betapetey.eventtrail.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.PlayerActionScopes;
 import net.neoforged.neoforge.network.handling.ServerPayloadContext;
 import org.spongepowered.asm.mixin.Mixin;
@@ -28,7 +29,7 @@ abstract class PlayerActionScopePayloadMixin {
     private CompletableFuture<Void> eventtrail$payloadScope(Runnable task,
             Operation<CompletableFuture<Void>> original) {
         ServerPayloadContext context = (ServerPayloadContext) (Object) this;
-        return original.call(PlayerActionScopes.payloadWork(context.listener(), context.payloadId(), task));
+        return original.call(PlayerActionScopes.payloadWork(context.listener(), context.payloadId(), NeoForgeItemDropAuditBridge.payloadDrops(task)));
     }
 
     @WrapMethod(method = "enqueueWork(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;",
@@ -36,6 +37,6 @@ abstract class PlayerActionScopePayloadMixin {
     private <T> CompletableFuture<T> eventtrail$payloadValueScope(Supplier<T> task,
             Operation<CompletableFuture<T>> original) {
         ServerPayloadContext context = (ServerPayloadContext) (Object) this;
-        return original.call(PlayerActionScopes.payloadWork(context.listener(), context.payloadId(), task));
+        return original.call(PlayerActionScopes.payloadWork(context.listener(), context.payloadId(), NeoForgeItemDropAuditBridge.payloadDrops(task)));
     }
 }
