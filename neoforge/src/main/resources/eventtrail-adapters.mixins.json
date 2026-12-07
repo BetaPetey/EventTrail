@@ -184,7 +184,8 @@
     "plonk.PlonkPlaceItemMixin",
     "transferlabels.TransferLabelsPlayerPacketMixin",
     "transferlabels.TransferLabelsStorageMixin",
-    "transferlabels.TransferLabelsLabelBlockMixin"
+    "transferlabels.TransferLabelsLabelBlockMixin",
+    "mantle.MantleLecternBookMixin"
   ],
   "injectors": {
     "defaultRequire": 0

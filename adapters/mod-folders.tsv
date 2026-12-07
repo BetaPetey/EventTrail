@@ -90,6 +90,7 @@ io.github.betapetey.eventtrail.inventory.adapters.irregularimplements.IrregularI
 io.github.betapetey.eventtrail.inventory.adapters.legendarymonuments.LegendaryMonumentsMenuAdapter	legendarymonuments	legendarymonuments	adapter
 io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrMenuAdapter	lootr	lootr	adapter
 io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrPersonalMode	lootr	lootr	support
+io.github.betapetey.eventtrail.inventory.adapters.mantle.MantleLecternActions	mantle	mantle	support
 io.github.betapetey.eventtrail.inventory.adapters.megashowdown.MegaShowdownMenuAdapter	megashowdown	mega_showdown	adapter
 io.github.betapetey.eventtrail.inventory.adapters.mekanism.MekanismMenuAdapter	mekanism	mekanism	adapter
 io.github.betapetey.eventtrail.inventory.adapters.metalbarrels.MetalBarrelsMenuAdapter	metalbarrels	metalbarrels	adapter
@@ -286,6 +287,7 @@ io.github.betapetey.eventtrail.mixin.integrated.IntegratedTabAccessor	integrated
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalCurrentPacketMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalMenuMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalPacketMixin	integrated	integratedterminals	mixin
+io.github.betapetey.eventtrail.mixin.mantle.MantleLecternBookMixin	mantle	mantle	mixin
 io.github.betapetey.eventtrail.mixin.mekanism.MekanismMeltdownMixin	mekanism	mekanism	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierBlockMixin	mynethersdelight	mynethersdelight	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierEntityMixin	mynethersdelight	mynethersdelight	mixin

@@ -64,6 +64,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.CREATE_TWEAKED_
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_NETWORK;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.PLONK;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSFER_LABELS;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.MANTLE;
 
 /**
  * The hook-to-key table: which adapter keys own each optional-mod hook class (work map R4-wire). Rows are appended in
@@ -432,6 +433,8 @@ public final class HookCatalog {
         one(rows, PLONK, "plonk.PlonkPlaceItemMixin");
         // Transfer Labels: the label removal by the player's own left-click (row transfer_labels#2).
         one(rows, TRANSFER_LABELS, "transferlabels.TransferLabelsPlayerPacketMixin", "transferlabels.TransferLabelsStorageMixin", "transferlabels.TransferLabelsLabelBlockMixin");
+        // Mantle: the take-book payload of a lectern (a direct withdrawal and the player's overflow drop; no menu opens).
+        one(rows, MANTLE, "mantle.MantleLecternBookMixin");
 
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {

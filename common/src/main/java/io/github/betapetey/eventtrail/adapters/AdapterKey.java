@@ -173,7 +173,9 @@ public enum AdapterKey {
     /** Plonk placed-items deposit bridge key (one hook class, no menu). */
     PLONK(Kind.BRIDGE, "plonk", "Plonk"),
     /** Transfer Labels label-removal withdrawal bridge key (three hooks, no menu). */
-    TRANSFER_LABELS(Kind.BRIDGE, "transfer_labels", "Transfer Labels");
+    TRANSFER_LABELS(Kind.BRIDGE, "transfer_labels", "Transfer Labels"),
+    /** Mantle: the lectern take-book payload hook, a direct withdrawal and the player's own overflow drop (bridge key, no menu). */
+    MANTLE(Kind.BRIDGE, "mantle", "Mantle");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {
