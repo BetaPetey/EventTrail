@@ -3,10 +3,12 @@ package io.github.betapetey.eventtrail.audit;
 import io.github.betapetey.eventtrail.events.block.BlockEffectPayload;
 import io.github.betapetey.eventtrail.events.block.BlockEffectPayloadCodec;
 import io.github.betapetey.eventtrail.events.block.BlockEffectTruncation;
+import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import io.github.betapetey.eventtrail.events.block.CanonicalBlockStateSnapshot;
 import io.github.betapetey.eventtrail.events.block.ExplosionPartTag;
 import io.github.betapetey.eventtrail.events.block.ExplosionPartText;
 import io.github.betapetey.eventtrail.events.block.ExplosionTruncationText;
+import io.github.betapetey.eventtrail.events.block.TrackingLimitText;
 import io.github.betapetey.eventtrail.events.item.ItemAuditPayload;
 import io.github.betapetey.eventtrail.events.item.ItemAuditPayloadCodec;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessPayloadCodec;
@@ -281,7 +283,12 @@ public final class ProductionAuditPayloadCodec implements AuditPayloadCodec {
             if (tag == null) return null;
         }
         if (subjectKind == BlockEffectPayload.SubjectKind.OPERATION) {
+            if (action == AuditAction.BLOCK_PLACE || action == AuditAction.BLOCK_BREAK) {
+                return trackingLimitPresentation(payload, technicalSubject);
+            }
             if (action != AuditAction.EXPLOSION) return null;
+            // The tracking-limit reason belongs to the place/break summary row only, never to an explosion's rows.
+            if (payload.truncation() == BlockEffectTruncation.TRACKING_LIMIT) return null;
             if (tag != null) {
                 // A part row: exactly the text regenerated from its tag and reason code.
                 return tag.form() == ExplosionPartTag.Form.PART
@@ -300,8 +307,27 @@ public final class ProductionAuditPayloadCodec implements AuditPayloadCodec {
                 || payload.truncation() != BlockEffectTruncation.NONE)) {
             return null;
         }
+        // A block subject never carries the summary's reason: only the operation summary row does.
+        if (payload.truncation() == BlockEffectTruncation.TRACKING_LIMIT) return null;
         if (!CanonicalBlockStateSnapshot.isCanonicalStorageText(technicalSubject)) return null;
         return presentationIdentity;
+    }
+
+    /**
+     * A tracking-limit summary row (Owner rule, 10:13 PM 12-06; TrackingLimitText): accepted on a place or break
+     * row only with the summary's own operation identity, the tracking-limit reason, no explosion tag, absent
+     * block-entity metadata, a player actor, and exactly a text TrackingLimitText produces. Anything else is
+     * unavailable, so no other operation text can enter a place or break row.
+     */
+    private static String trackingLimitPresentation(BlockEffectPayload payload, String technicalSubject) {
+        return TrackingLimitText.TECHNICAL_IDENTITY.equals(technicalSubject)
+                && payload.truncation() == BlockEffectTruncation.TRACKING_LIMIT
+                && payload.explosionTag() == null
+                && payload.blockEntityEvidence().status() == BlockEntityEvidence.Status.ABSENT
+                && payload.actorKind() == BlockEffectPayload.ActorKind.PLAYER
+                && TrackingLimitText.isPresentation(payload.presentationIdentity())
+                ? payload.presentationIdentity()
+                : null;
     }
 
     private static AuditAttribution.IdentityKind identity(

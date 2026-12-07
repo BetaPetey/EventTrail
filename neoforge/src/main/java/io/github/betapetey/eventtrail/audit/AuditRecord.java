@@ -1,5 +1,7 @@
 package io.github.betapetey.eventtrail.audit;
 
+import io.github.betapetey.eventtrail.events.block.TrackingLimitText;
+
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -180,7 +182,8 @@ public final class AuditRecord {
 
         boolean subjectMatches = switch (evidence.kind()) {
             case BLOCK -> subject.kind() == AuditSubject.Kind.BLOCK
-                    || action == AuditAction.EXPLOSION && subject.kind() == AuditSubject.Kind.OPERATION;
+                    || action == AuditAction.EXPLOSION && subject.kind() == AuditSubject.Kind.OPERATION
+                    || isTrackingLimitSummary(action, subject);
             case ITEM -> subject.kind() == AuditSubject.Kind.ITEM;
             case ENTITY -> subject.kind() == AuditSubject.Kind.ENTITY;
             case CONTAINER_ACCESS, CONTAINER_TRANSFER -> subject.kind() == AuditSubject.Kind.CONTAINER;
@@ -208,6 +211,17 @@ public final class AuditRecord {
                 throw new IllegalArgumentException("Entity outcome does not match its action");
             }
         }
+    }
+
+    /**
+     * A tracking-limit summary (Owner rule, 10:13 PM 12-06): the one operation subject a place or break row may
+     * carry, only with the summary's own identity and exactly a text {@link TrackingLimitText#presentation} produces.
+     */
+    private static boolean isTrackingLimitSummary(AuditAction action, AuditSubject subject) {
+        return (action == AuditAction.BLOCK_PLACE || action == AuditAction.BLOCK_BREAK)
+                && subject.kind() == AuditSubject.Kind.OPERATION
+                && TrackingLimitText.TECHNICAL_IDENTITY.equals(subject.technicalIdentity())
+                && TrackingLimitText.isPresentation(subject.presentationIdentity());
     }
 
     @Override
