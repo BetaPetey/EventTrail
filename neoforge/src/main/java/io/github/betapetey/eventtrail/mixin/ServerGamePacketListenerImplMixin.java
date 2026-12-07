@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridg
 import io.github.betapetey.eventtrail.events.platform.NeoForgeProjectileActionAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeTntActionAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.PlayerActionScopes;
+import net.minecraft.network.protocol.game.ServerboundPlaceRecipePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
@@ -201,5 +202,28 @@ abstract class ServerGamePacketListenerImplMixin {
                 NeoForgeItemDropAuditBridge.abort(boundary);
             }
         }
+    }
+
+    // Keep the starting menu for the success check. On the network thread the token is null
+    // and the game's re-queue exception passes through unchanged.
+    @WrapMethod(
+            method = "handlePlaceRecipe(Lnet/minecraft/network/protocol/game/ServerboundPlaceRecipePacket;)V",
+            require = 1,
+            expect = 1,
+            allow = 1)
+    private void eventtrail$observeRecipePlacement(
+            ServerboundPlaceRecipePacket packet,
+            Operation<Void> original) {
+        ServerPlayer actor = this.player;
+        AbstractContainerMenu menu = actor.containerMenu;
+        UniversalContainerTracker.ActionToken token =
+                UniversalContainerTracker.beforeRecipePlacement(actor, menu);
+        try {
+            original.call(packet);
+        } catch (Throwable failure) {
+            UniversalContainerTracker.menuActionFailed(token);
+            throw failure;
+        }
+        UniversalContainerTracker.afterSuccessfulMenuAction(actor, menu, token);
     }
 }

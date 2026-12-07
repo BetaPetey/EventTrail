@@ -78,6 +78,7 @@ import net.minecraft.world.entity.HasCustomInventoryScreen;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.RecipeBookMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -1823,6 +1824,26 @@ public final class UniversalContainerTracker {
             return captureMenuAction(player, menu, clickedSlotIndex, clickType);
         } catch (Throwable failure) {
             entryFailed("container action capture", player, failure);
+            return null;
+        }
+    }
+
+    /**
+     * GF-RECIPEPLACE: A recipe-book placement is an indirect move, like a shift-click with no clicked slot.
+     */
+    public static ActionToken beforeRecipePlacement(ServerPlayer player, AbstractContainerMenu menu) {
+        try {
+            if (player == null || menu == null) return null;
+            if (player.server == null || !player.server.isSameThread() || player.isSpectator()) return null;
+            if (!(menu instanceof RecipeBookMenu<?, ?>)) return null;
+            Session session = SESSIONS.get(player.getUUID());
+            if (session == null || session.menu != menu
+                    || session.strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL) {
+                return null;
+            }
+            return captureMenuAction(player, menu, AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, ClickType.QUICK_MOVE);
+        } catch (Throwable failure) {
+            entryFailed("recipe placement capture", player, failure);
             return null;
         }
     }
