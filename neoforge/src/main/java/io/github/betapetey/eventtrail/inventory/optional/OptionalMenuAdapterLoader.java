@@ -322,7 +322,18 @@ public final class OptionalMenuAdapterLoader {
                     Set.of("dev.aaronhowser.mods.irregular_implements.menu.ender_mailbox.EnderMailboxMenu"),
                     false,
                     "irregular_implements-",
-                    "io.github.betapetey.eventtrail.inventory.adapters.irregularimplements.IrregularImplementsMenuAdapter"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.irregularimplements.IrregularImplementsMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.PROJECTE,
+                    "projecte",
+                    "ProjectE",
+                    "PE1.1.0",
+                    Map.of(),
+                    "ProjectE PE1.1.0 Alchemical Bag menu: the player's own bag store, proven at every action",
+                    Set.of("moze_intel.projecte.gameObjs.container.AlchBagContainer"),
+                    false,
+                    "projecte-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.projecte.ProjectEMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();

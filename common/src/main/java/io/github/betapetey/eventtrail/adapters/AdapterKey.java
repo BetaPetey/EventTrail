@@ -177,7 +177,9 @@ public enum AdapterKey {
     /** Mantle: the lectern take-book payload hook, a direct withdrawal and the player's own overflow drop (bridge key, no menu). */
     MANTLE(Kind.BRIDGE, "mantle", "Mantle"),
     /** Let's Do Farm & Charm: the plow and seeder carts a player pulls on foot (the pulled scope and the sow permit); no menu. */
-    FARM_AND_CHARM(Kind.BRIDGE, "farm_and_charm", "Let's Do Farm & Charm");
+    FARM_AND_CHARM(Kind.BRIDGE, "farm_and_charm", "Let's Do Farm & Charm"),
+    /** Menu key added with the ProjectE Alchemical Bag adapter. */
+    PROJECTE(Kind.MENU, "projecte", "ProjectE");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {
