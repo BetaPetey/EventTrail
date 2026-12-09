@@ -4787,6 +4787,36 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
     }
 
+    /**
+     * G2 for a retention batch: {@code connection} may still hold an open delete transaction (a failed rollback) or
+     * an unknown auto-commit mode (a failed restore), so it is never logically closed; it goes through the backend's
+     * {@link #discardUncertainWriteConnection} (SQLite: eviction under the native scope; MySQL and PostgreSQL:
+     * abort, then eviction). The SQLException handed to it is {@code failure} when it is one, else
+     * {@code cleanupFailure} when that is one, else a new one with {@code unconfirmedMessage}, suppressed on
+     * {@code failure}. When the discard is not confirmed, one ERROR line; the pass still ends as its failure says.
+     */
+    private void discardUncertainRetentionConnection(Connection connection, Throwable failure, Throwable cleanupFailure,
+                                                     String unconfirmedMessage, String notDiscardedLog) {
+        SQLException sqlFailure;
+        if (failure instanceof SQLException batchSql) {
+            sqlFailure = batchSql;
+        } else if (cleanupFailure instanceof SQLException cleanupSql) {
+            sqlFailure = cleanupSql;
+        } else {
+            sqlFailure = new SQLException(unconfirmedMessage);
+            addSuppressedFailure(failure, sqlFailure);
+        }
+        boolean discarded;
+        try {
+            discarded = discardUncertainWriteConnection(connection, sqlFailure);
+        } catch (Error discardError) {
+            // The generic discard lets an Error escape; the batch failure stays visible on it.
+            addSuppressedFailure(discardError, failure);
+            throw discardError;
+        }
+        if (!discarded) LOGGER.error(notDiscardedLog, EventTrailDiagnostics.safeFailureSummary(failure));
+    }
+
     /** Seam: true when {@code connection} is a HikariCP proxy (the same class test HikariCP applies). */
     boolean takesPoolBranch(Connection connection) {
         return connection.getClass().getName().startsWith("com.zaxxer.hikari");
@@ -5745,57 +5775,71 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
     @Override
     public final List<AuditRecord> queryPosition(BlockPos pos, String world, int limit) {
-        StringBuilder sql = selectBase().append(" WHERE ");
-        List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params, "lg.");
-        appendWorldRef(sql, params, world);
-        sql.append(" AND pos_x = ? AND pos_y = ? AND pos_z = ? ORDER BY timestamp DESC, id DESC LIMIT ?");
-        params.add(pos.getX());
-        params.add(pos.getY());
-        params.add(pos.getZ());
-        params.add(limit);
-        return readEntries(sql.toString(), params);
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+        return readEntries(() -> {
+            StringBuilder sql = selectBase().append(" WHERE ");
+            List<Object> params = new ArrayList<>();
+            appendServerFilter(sql, params, "lg.");
+            appendWorldRef(sql, params, world);
+            sql.append(" AND pos_x = ? AND pos_y = ? AND pos_z = ? ORDER BY timestamp DESC, id DESC LIMIT ?");
+            params.add(x);
+            params.add(y);
+            params.add(z);
+            params.add(limit);
+            return new ReadParts(sql.toString(), params);
+        });
     }
 
     @Override
     public final List<AuditRecord> queryRadius(BlockPos pos, String world, int radius, int limit) {
-        StringBuilder sql = selectBase().append(" WHERE ");
-        List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params, "lg.");
-        appendWorldRef(sql, params, world);
-        sql.append(" AND pos_x BETWEEN ? AND ? AND pos_y BETWEEN ? AND ? AND pos_z BETWEEN ? AND ? ")
-                .append("ORDER BY timestamp DESC, id DESC LIMIT ?");
-        params.add(pos.getX() - radius);
-        params.add(pos.getX() + radius);
-        params.add(pos.getY() - radius);
-        params.add(pos.getY() + radius);
-        params.add(pos.getZ() - radius);
-        params.add(pos.getZ() + radius);
-        params.add(limit);
-        return readEntries(sql.toString(), params);
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+        return readEntries(() -> {
+            StringBuilder sql = selectBase().append(" WHERE ");
+            List<Object> params = new ArrayList<>();
+            appendServerFilter(sql, params, "lg.");
+            appendWorldRef(sql, params, world);
+            sql.append(" AND pos_x BETWEEN ? AND ? AND pos_y BETWEEN ? AND ? AND pos_z BETWEEN ? AND ? ")
+                    .append("ORDER BY timestamp DESC, id DESC LIMIT ?");
+            params.add(x - radius);
+            params.add(x + radius);
+            params.add(y - radius);
+            params.add(y + radius);
+            params.add(z - radius);
+            params.add(z + radius);
+            params.add(limit);
+            return new ReadParts(sql.toString(), params);
+        });
     }
 
     @Override
     public final List<AuditRecord> queryPlayer(String playerUuid, int limit) {
-        StringBuilder sql = selectBase().append(" WHERE ");
-        List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params, "lg.");
-        appendPlayerUuidRefs(sql, params, playerUuid);
-        sql.append(" ORDER BY timestamp DESC, id DESC LIMIT ?");
-        params.add(limit);
-        return readEntries(sql.toString(), params);
+        return readEntries(() -> {
+            StringBuilder sql = selectBase().append(" WHERE ");
+            List<Object> params = new ArrayList<>();
+            appendServerFilter(sql, params, "lg.");
+            appendPlayerUuidRefs(sql, params, playerUuid);
+            sql.append(" ORDER BY timestamp DESC, id DESC LIMIT ?");
+            params.add(limit);
+            return new ReadParts(sql.toString(), params);
+        });
     }
 
     @Override
     public final List<AuditRecord> queryTimeRange(long startTime, long endTime, int limit) {
-        StringBuilder sql = selectBase().append(" WHERE ");
-        List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params, "lg.");
-        sql.append("timestamp BETWEEN ? AND ? ORDER BY timestamp DESC, id DESC LIMIT ?");
-        params.add(startTime);
-        params.add(endTime);
-        params.add(limit);
-        return readEntries(sql.toString(), params);
+        return readEntries(() -> {
+            StringBuilder sql = selectBase().append(" WHERE ");
+            List<Object> params = new ArrayList<>();
+            appendServerFilter(sql, params, "lg.");
+            sql.append("timestamp BETWEEN ? AND ? ORDER BY timestamp DESC, id DESC LIMIT ?");
+            params.add(startTime);
+            params.add(endTime);
+            params.add(limit);
+            return new ReadParts(sql.toString(), params);
+        });
     }
 
     @Override
@@ -5817,19 +5861,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     @Override
     public final List<AuditRecord> explosionParts(long partTimestamp, long maxIdInclusive, int limit) {
         if (limit < 1) throw new IllegalArgumentException("limit must be positive");
-        ReadParts query = buildExplosionPartsQuery(partTimestamp, maxIdInclusive, limit);
         return runRead(() -> {
             List<AuditRecord> entries = new ArrayList<>();
-            try (Connection connection = connection();
-                 PreparedStatement ps = connection.prepareStatement(query.sql())) {
-                int readLimitSeconds = lookupReadTimeLimit(ps);
-                bind(ps, query.params());
-                withActiveReadStatement(ps, readLimitSeconds, () -> {
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) entries.add(mapRow(rs));
-                        return null;
-                    }
-                });
+            try (Connection connection = connection()) {
+                // Built after the borrow, which forgets cached ids on a new physical connection (see readEntries).
+                ReadParts query = buildExplosionPartsQuery(partTimestamp, maxIdInclusive, limit);
+                try (PreparedStatement ps = connection.prepareStatement(query.sql())) {
+                    int readLimitSeconds = lookupReadTimeLimit(ps);
+                    bind(ps, query.params());
+                    withActiveReadStatement(ps, readLimitSeconds, () -> {
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) entries.add(mapRow(rs));
+                            return null;
+                        }
+                    });
+                }
             }
             return entries;
         }, EXPLOSION_PART_READ_WAIT_LIMIT_MILLIS);
@@ -5855,16 +5901,18 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     record ReadParts(String sql, List<Object> params) {}
 
     private long executeHighWaterMarkQuery() throws Exception {
-        HighWaterParts highWater = buildHighWaterQuery();
-        try (Connection connection = connection();
-             PreparedStatement statement = connection.prepareStatement(highWater.sql)) {
-            int readLimitSeconds = lookupReadTimeLimit(statement);
-            bind(statement, highWater.params);
-            return withActiveReadStatement(statement, readLimitSeconds, () -> {
-                try (ResultSet result = statement.executeQuery()) {
-                    return result.next() ? Math.max(0L, result.getLong(1)) : 0L;
-                }
-            });
+        try (Connection connection = connection()) {
+            // Built after the borrow, which forgets cached ids on a new physical connection (see readEntries).
+            HighWaterParts highWater = buildHighWaterQuery();
+            try (PreparedStatement statement = connection.prepareStatement(highWater.sql)) {
+                int readLimitSeconds = lookupReadTimeLimit(statement);
+                bind(statement, highWater.params);
+                return withActiveReadStatement(statement, readLimitSeconds, () -> {
+                    try (ResultSet result = statement.executeQuery()) {
+                        return result.next() ? Math.max(0L, result.getLong(1)) : 0L;
+                    }
+                });
+            }
         }
     }
 
@@ -5874,19 +5922,22 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      */
     @Override
     public final java.util.OptionalLong newestTimestamp() {
-        ReadParts newest = buildNewestTimestampQuery();
         return runRead(() -> {
-            try (Connection connection = connection();
-                 PreparedStatement statement = connection.prepareStatement(newest.sql())) {
-                int readLimitSeconds = lookupReadTimeLimit(statement);
-                bind(statement, newest.params());
-                return withActiveReadStatement(statement, readLimitSeconds, () -> {
-                    try (ResultSet result = statement.executeQuery()) {
-                        if (!result.next()) return java.util.OptionalLong.empty();
-                        long value = result.getLong(1);
-                        return result.wasNull() ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(value);
-                    }
-                });
+            try (Connection connection = connection()) {
+                // Built after the borrow, which forgets cached ids on a new physical connection (see readEntries).
+                ReadParts newest = buildNewestTimestampQuery();
+                try (PreparedStatement statement = connection.prepareStatement(newest.sql())) {
+                    int readLimitSeconds = lookupReadTimeLimit(statement);
+                    bind(statement, newest.params());
+                    return withActiveReadStatement(statement, readLimitSeconds, () -> {
+                        try (ResultSet result = statement.executeQuery()) {
+                            if (!result.next()) return java.util.OptionalLong.empty();
+                            long value = result.getLong(1);
+                            return result.wasNull() ? java.util.OptionalLong.empty()
+                                    : java.util.OptionalLong.of(value);
+                        }
+                    });
+                }
             }
         });
     }
@@ -5912,8 +5963,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     private AdvancedQueryResult executeAdvancedQuery(AdvancedQuery query) throws Exception {
-        WhereParts where = buildAdvancedWhere(query);
         try (Connection connection = connection()) {
+            // Built after the borrow, which forgets cached ids on a new physical connection (see readEntries).
+            WhereParts where = buildAdvancedWhere(query);
             boolean originalAutoCommit = connection.getAutoCommit();
             int originalIsolation = connection.getTransactionIsolation();
             Exception queryFailure = null;
@@ -7079,19 +7131,26 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 .replace("_", "!_");
     }
 
-    private List<AuditRecord> readEntries(String sql, List<Object> params) {
+    /**
+     * Runs the read {@code builder} makes. The builder is called after the borrow: connection() forgets every cached
+     * id on the first use of a new physical connection, so the SQL binds this server's ids in the database as it is
+     * now, never ids cached from a database replaced since.
+     */
+    private List<AuditRecord> readEntries(java.util.function.Supplier<ReadParts> builder) {
         return runRead(() -> {
             List<AuditRecord> entries = new ArrayList<>();
-            try (Connection connection = connection();
-                 PreparedStatement ps = connection.prepareStatement(sql)) {
-                int readLimitSeconds = lookupReadTimeLimit(ps);
-                bind(ps, params);
-                withActiveReadStatement(ps, readLimitSeconds, () -> {
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) entries.add(mapRow(rs));
-                        return null;
-                    }
-                });
+            try (Connection connection = connection()) {
+                ReadParts read = builder.get();
+                try (PreparedStatement ps = connection.prepareStatement(read.sql())) {
+                    int readLimitSeconds = lookupReadTimeLimit(ps);
+                    bind(ps, read.params());
+                    withActiveReadStatement(ps, readLimitSeconds, () -> {
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) entries.add(mapRow(rs));
+                            return null;
+                        }
+                    });
+                }
             }
             return entries;
         });
@@ -7156,60 +7215,110 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 outcome = RetentionResult.Outcome.BUDGET_EXHAUSTED;
                 break;
             }
-            ReadParts select = buildRetentionSelectBatchQuery(
-                    cutoffTimestamp, pace.batchSize());
             int deleted = 0;
             boolean committed = false;
             try (AuxiliaryMutationOperation operation = admitAuxiliaryMutation();
-                 MutationScope mutation = beginMutation(MutationKind.RETENTION, deadlineNanos);
-                 Connection connection = connection()) {
-                mutation.enterNative();
-                int timeoutSeconds = EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get();
-                boolean autoCommit = connection.getAutoCommit();
-                // Name-column design 3: the batch's IDs, then their keys, then the rows by the same IDs, in one
-                // transaction, so no key outlives its row and no row is deleted without its keys.
-                connection.setAutoCommit(false);
+                 MutationScope mutation = beginMutation(MutationKind.RETENTION, deadlineNanos)) {
+                // G2 (the pattern of insertLogRowsForTest): borrowed outside
+                // try-with-resources, so a connection whose delete transaction is not proven ended is discarded and
+                // never logically closed. It is closed or discarded before the mutation scope and the operation
+                // close, so on SQLite that still happens under the RETENTION native scope.
+                Connection connection = connection();
+                Throwable primaryFailure = null;
+                boolean releaseConnection = true;
                 try {
-                    List<Long> ids = new ArrayList<>();
-                    PreparedStatement statement = connection.prepareStatement(select.sql());
-                    try (statement) {
-                        operation.statement.register(statement);
-                        statement.setQueryTimeout(timeoutSeconds);
-                        bind(statement, select.params());
-                        // A join may have arrived while mutation admission or the pool borrow waited.
-                        // This is the final batch-admission point; admitted finite SQL is allowed to settle.
-                        if (!mayStartBatch.getAsBoolean()) {
-                            outcome = RetentionResult.Outcome.YIELDED;
-                            break;
+                    mutation.enterNative();
+                    int timeoutSeconds = EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get();
+                    // Built after the borrow: connection() forgets every cached id on a new physical connection, so
+                    // the select binds this server's id in the database as it is now, never one cached from a
+                    // database replaced since (the key and row deletes are built after the borrow too).
+                    ReadParts select = buildRetentionSelectBatchQuery(cutoffTimestamp, pace.batchSize());
+                    boolean autoCommit = connection.getAutoCommit();
+                    // Name-column design 3: the batch's IDs, then their keys, then the rows by the same IDs, in one
+                    // transaction, so no key outlives its row and no row is deleted without its keys.
+                    connection.setAutoCommit(false);
+                    // True only while the transaction is proven ended (committed, or rolled back by a rollback that
+                    // returned normally) or never begun (the yield exit): only then is auto-commit restored, because
+                    // switching it on during an open transaction commits that transaction (JDBC).
+                    boolean restoreAutoCommit = true;
+                    Throwable batchFailure = null;
+                    try {
+                        List<Long> ids = new ArrayList<>();
+                        PreparedStatement statement = connection.prepareStatement(select.sql());
+                        try (statement) {
+                            operation.statement.register(statement);
+                            statement.setQueryTimeout(timeoutSeconds);
+                            bind(statement, select.params());
+                            // A join may have arrived while mutation admission or the pool borrow waited.
+                            // This is the final batch-admission point; admitted finite SQL is allowed to settle.
+                            if (!mayStartBatch.getAsBoolean()) {
+                                outcome = RetentionResult.Outcome.YIELDED;
+                                break;
+                            }
+                            try (ResultSet batchRows = statement.executeQuery()) {
+                                while (batchRows.next()) ids.add(batchRows.getLong(1));
+                            }
+                        } finally {
+                            operation.statement.clear(statement);
                         }
-                        try (ResultSet batchRows = statement.executeQuery()) {
-                            while (batchRows.next()) ids.add(batchRows.getLong(1));
+                        if (!ids.isEmpty()) {
+                            executeRetentionDelete(connection, operation.statement, buildRetentionKeyDelete(ids),
+                                    timeoutSeconds);
+                            deleted = executeRetentionDelete(connection, operation.statement,
+                                    buildRetentionRowDelete(ids), timeoutSeconds);
                         }
+                        connection.commit();
+                        committed = true;
+                        markDatabaseSuccess();
+                    } catch (SQLException | RuntimeException | Error failure) {
+                        batchFailure = failure;
+                        if (!committed) {
+                            try {
+                                connection.rollback();
+                            } catch (SQLException | RuntimeException | Error rollbackFailure) {
+                                // The delete may still be open: no auto-commit restore, no further statement and no
+                                // logical close (HikariCP's reset could recycle it open); the backend discards it.
+                                restoreAutoCommit = false;
+                                addSuppressedFailure(failure, rollbackFailure);
+                                releaseConnection = false;
+                                discardUncertainRetentionConnection(connection, failure, rollbackFailure,
+                                        "EventTrail retention rollback not confirmed",
+                                        "EventTrail retention could not confirm that a connection with an unfinished"
+                                                + " delete was discarded ({}).");
+                            }
+                        }
+                        throw failure;
                     } finally {
-                        operation.statement.clear(statement);
-                    }
-                    if (!ids.isEmpty()) {
-                        executeRetentionDelete(connection, operation.statement, buildRetentionKeyDelete(ids),
-                                timeoutSeconds);
-                        deleted = executeRetentionDelete(connection, operation.statement,
-                                buildRetentionRowDelete(ids), timeoutSeconds);
-                    }
-                    connection.commit();
-                    committed = true;
-                    markDatabaseSuccess();
-                } catch (SQLException | RuntimeException batchFailure) {
-                    if (!committed) {
-                        try {
-                            connection.rollback();
-                        } catch (SQLException rollbackFailure) {
-                            batchFailure.addSuppressed(rollbackFailure);
+                        if (restoreAutoCommit) {
+                            try {
+                                connection.setAutoCommit(autoCommit);
+                            } catch (SQLException | RuntimeException | Error restoreFailure) {
+                                // A failure here after the commit reaches the catch below, which keeps the committed
+                                // count; the connection's mode is unknown, so it is discarded the same way.
+                                Throwable primary = batchFailure == null ? restoreFailure : batchFailure;
+                                addSuppressedFailure(primary, restoreFailure);
+                                releaseConnection = false;
+                                discardUncertainRetentionConnection(connection, primary, restoreFailure,
+                                        "EventTrail retention auto-commit restore not confirmed",
+                                        "EventTrail retention could not confirm that a connection with an unknown"
+                                                + " auto-commit mode was discarded ({}).");
+                                if (batchFailure == null) throw restoreFailure;
+                            }
                         }
                     }
-                    throw batchFailure;
+                } catch (SQLException | RuntimeException | Error failure) {
+                    primaryFailure = failure;
+                    throw failure;
                 } finally {
-                    // The pool also restores the mode when the connection returns; a failure here after the commit
-                    // reaches the catch below, which keeps the committed count.
-                    connection.setAutoCommit(autoCommit);
+                    if (releaseConnection) {
+                        try {
+                            connection.close();
+                        } catch (SQLException | RuntimeException | Error closeFailure) {
+                            // A logical close may already have recycled the pool entry before throwing.
+                            if (primaryFailure == null) throw closeFailure;
+                            addSuppressedFailure(primaryFailure, closeFailure);
+                        }
+                    }
                 }
             } catch (Exception failure) {
                 // A confirmed commit keeps this finite batch's count. Cleanup/close failures must not erase it.
