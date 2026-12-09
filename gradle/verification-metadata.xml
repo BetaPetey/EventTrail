@@ -340,7 +340,10 @@
       </component>
       <component group="curse.maven" name="berry-pouch-1246510" version="8887308">
          <artifact name="berry-pouch-1246510-8887308.jar">
-            <sha256 value="c6161a919efd89f8dfdebdd6d16daad70b739db2b84520575b2e07779f15186a" origin="EventTrail pin (internal-testing real-jar test BERRY_POUCH); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="c6161a919efd89f8dfdebdd6d16daad70b739db2b84520575b2e07779f15186a" origin="EventTrail pin (internal-testing real-jar test BERRY_POUCH); equals the hash-checked jar-round-02 copy"/>
+         </artifact>
+         <artifact name="berry-pouch-1246510-8887308.pom">
+            <sha256 value="df3691f7cdff3d81988ac41aa1069ed395a6c6d7f37d70ef544370d8434ad16e" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="biolith-852512" version="8435635">
@@ -384,7 +387,10 @@
       </component>
       <component group="curse.maven" name="cobblemon-687131" version="9341850">
          <artifact name="cobblemon-687131-9341850.jar">
-            <sha256 value="89306baca7b4332fc4dcc448507b45ca0133254c70f77990a63c500ed9a7b863" origin="EventTrail pin (internal-testing real-jar tests, Cobblemon 1.8.4); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="89306baca7b4332fc4dcc448507b45ca0133254c70f77990a63c500ed9a7b863" origin="EventTrail pin (internal-testing real-jar tests, Cobblemon 1.8.4); equals the hash-checked jar-round-01 copy"/>
+         </artifact>
+         <artifact name="cobblemon-687131-9341850.pom">
+            <sha256 value="f1164767bbe2158546adfbbdb6bd39dfb0685f6d9f494bfec65dcdb169ab678e" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="cobblemon-mega-showdown-1189523" version="9343427">
@@ -438,7 +444,10 @@
       </component>
       <component group="curse.maven" name="create-deep-seas-1533137" version="9601142">
          <artifact name="create-deep-seas-1533137-9601142.jar">
-            <sha256 value="fbba14e1fd94420903f6515820378fd76eba935edef6914f36faa42db84816ef" origin="EventTrail pin (internal-testing real-jar test CREATE_SUBMARINE); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="fbba14e1fd94420903f6515820378fd76eba935edef6914f36faa42db84816ef" origin="EventTrail pin (internal-testing real-jar test CREATE_SUBMARINE); equals the hash-checked jar-round-02 copy"/>
+         </artifact>
+         <artifact name="create-deep-seas-1533137-9601142.pom">
+            <sha256 value="b90aa6c5e82c5a8b0c993517f20a1cd8328e0e228f66cbc48c8e8cc3a8b27e4a" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="create-diesel-generators-869316" version="8542167">
@@ -624,12 +633,18 @@
       </component>
       <component group="curse.maven" name="my-nethers-delight-1003673" version="8854319">
          <artifact name="my-nethers-delight-1003673-8854319.jar">
-            <sha256 value="4ad1462d5826e66569574cd0353dc8f7d10e54ac2a86fcb6350895861d0964e8" origin="EventTrail pin (internal-testing real-jar test MY_NETHERS_DELIGHT); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="4ad1462d5826e66569574cd0353dc8f7d10e54ac2a86fcb6350895861d0964e8" origin="EventTrail pin (internal-testing real-jar test MY_NETHERS_DELIGHT); equals the hash-checked jar-round-01 copy"/>
+         </artifact>
+         <artifact name="my-nethers-delight-1003673-8854319.pom">
+            <sha256 value="87773b40504af562ae647188993b607d80f53b31c4b4c2830aeff0d69fe1489c" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="nether-chested-857971" version="7255815">
          <artifact name="nether-chested-857971-7255815.jar">
-            <sha256 value="a1bf829366a4d6f489c5fa40ddefe8bc65d2f267f81a5bf18fc91d1f0e7aab80" origin="EventTrail pin (internal-testing real-jar test NETHER_CHESTED); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+            <sha256 value="a1bf829366a4d6f489c5fa40ddefe8bc65d2f267f81a5bf18fc91d1f0e7aab80" origin="EventTrail pin (internal-testing real-jar test NETHER_CHESTED); equals the hash-checked jar-round-01 copy"/>
+         </artifact>
+         <artifact name="nether-chested-857971-7255815.pom">
+            <sha256 value="89727f2011fdc33122966aa0f95c34cbd5664cd9e77d27bf87afe997ab60a835" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="openblocks-elevator-250832" version="6199696">
@@ -723,7 +738,10 @@
       </component>
       <component group="curse.maven" name="snow-real-magic-308663" version="8988910">
          <artifact name="snow-real-magic-308663-8988910.jar">
-            <sha256 value="7077cd92e2e6402bedaea25350d077cf77107b00917151eb65cb25ffa994ad72" origin="EventTrail pin (internal-testing real-jar test SNOW_REAL_MAGIC); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
+            <sha256 value="7077cd92e2e6402bedaea25350d077cf77107b00917151eb65cb25ffa994ad72" origin="EventTrail pin (internal-testing real-jar test SNOW_REAL_MAGIC); equals the hash-checked jar-round-02 copy"/>
+         </artifact>
+         <artifact name="snow-real-magic-308663-8988910.pom">
+            <sha256 value="63fd2c5b15777994419ee5df0ccced492b35648e6b4a79652911cd4321fb7d90" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="snowy-spirit-566142" version="9413916">
