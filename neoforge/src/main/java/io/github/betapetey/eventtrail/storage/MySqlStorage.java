@@ -45,12 +45,23 @@ public final class MySqlStorage extends AbstractJdbcStorage {
             WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = ? AND c.COLUMN_NAME = 'id'
             """;
     /**
+     * M-3 (Owner 9:44 PM 12-03, decision 6 B: shared databases are supported): the server's log-id index keeps the
+     * log ids in order within each server, so this server's newest log id (the high-water read before every lookup,
+     * {@code MAX(id)} for this server) is read from the end of its own part of the index while the statement is
+     * planned, for every server that shares the database, whatever the other servers wrote after it. Without it
+     * MySQL reads that id through every one of this server's entries. The read keeps its {@code MAX(id)} form: an
+     * {@code ORDER BY id DESC LIMIT 1} form can be planned as a backward primary-key scan through the other servers'
+     * newer rows instead of this index. A database made before it is refused at start as missing a required index,
+     * never changed.
+     */
+    static final IndexSpec SERVER_LOG_ID_INDEX = indexSpec("idx_eventtrail_server_log_id", "server_ref", "id");
+    /**
      * DB size A: the log row's list ids. One player index serves both the UUID and the name lookups (a player's
      * entries are found in the player list first). On MySQL the player index also holds the action after the time,
      * so a player's entries of chosen actions are counted from the index alone, and the position index also holds
      * the time, so an area search over a time window is counted from the index alone instead of reading every row
      * of the area. Each keeps the old index's columns as its leading columns, so every lookup the old one served it
-     * serves too.
+     * serves too. The server's log-id index ({@link #SERVER_LOG_ID_INDEX}, M-3) is required as well.
      */
     static final List<IndexSpec> REQUIRED_INDEXES = List.of(
             indexSpec("idx_eventtrail_server_time", "server_ref", "timestamp"),
@@ -59,7 +70,8 @@ public final class MySqlStorage extends AbstractJdbcStorage {
                     "server_ref", "world_ref", "pos_x", "pos_y", "pos_z", "timestamp"),
             indexSpec("idx_eventtrail_server_player_time_action",
                     "server_ref", "player_ref", "timestamp", "action_ref"),
-            indexSpec("idx_eventtrail_server_action_time", "server_ref", "action_ref", "timestamp"));
+            indexSpec("idx_eventtrail_server_action_time", "server_ref", "action_ref", "timestamp"),
+            SERVER_LOG_ID_INDEX);
     /** Every list text column's collation (DB size A, Owner 1:04 AM 12-03): byte for byte, NO PAD. */
     static final String LIST_TEXT_COLLATION = THING_KEY_COLLATION;
     private static final String LIST_COLUMN_COLLATION_SQL = """
@@ -719,9 +731,13 @@ public final class MySqlStorage extends AbstractJdbcStorage {
             String idExtra) {}
 
     /**
-     * Name-column design 3: the log rows go in as one batch and Connector/J reports every new ID through
-     * getGeneratedKeys. Without rewriteBatchedStatements (EventTrail never sets it) the batch runs one INSERT per row,
-     * so each ID is that row's own; the writer refuses the write unless there is exactly one ID per row.
+     * Name-column design 3: Connector/J reports every new ID through getGeneratedKeys. The log rows go in as
+     * multi-row INSERTs ({@link #multiRowLogInsert}; EventTrail still never sets rewriteBatchedStatements). For one
+     * such INSERT MySQL gives the rows consecutive IDs in row order (a "simple insert", whose row count is known:
+     * InnoDB reserves its auto-increment values in one step; MySQL documents gaps inside one statement only for bulk
+     * inserts such as INSERT ... SELECT), and Connector/J reports them as the first ID plus auto_increment_increment
+     * steps. The writer refuses the write unless the server reports exactly one row per row and the driver gives
+     * exactly one ID per row; DbSuiteMySqlLogIdsTest checks the IDs against the table under the server's defaults.
      */
     @Override
     protected boolean logIdsFromGeneratedKeys() {
@@ -729,8 +745,27 @@ public final class MySqlStorage extends AbstractJdbcStorage {
     }
 
     @Override
+    protected boolean multiRowLogInsert() {
+        return true;
+    }
+
+    /**
+     * The session's max_allowed_packet: MySQL fixes a session's value when the connection is made (the session value
+     * is read-only), so this reads exactly the limit of the connection that sends the log INSERTs.
+     */
+    @Override
+    protected String packetLimitSql() {
+        return "SELECT @@SESSION.max_allowed_packet";
+    }
+
+    @Override
     protected PreparedStatement prepareLogInsert(Connection connection) throws SQLException {
-        return connection.prepareStatement(insertSql(), java.sql.Statement.RETURN_GENERATED_KEYS);
+        return prepareLogInsert(connection, 1);
+    }
+
+    @Override
+    protected PreparedStatement prepareLogInsert(Connection connection, int rows) throws SQLException {
+        return connection.prepareStatement(insertSql(rows), java.sql.Statement.RETURN_GENERATED_KEYS);
     }
 
     @Override

@@ -26,6 +26,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLRecoverableException;
 import java.sql.SQLException;
+import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTimeoutException;
 import java.sql.SQLTransientConnectionException;
 import java.sql.SQLTransientException;
@@ -58,6 +59,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -4616,18 +4618,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             }
             if (!batch.isEmpty()) {
             int queryTimeoutSeconds = writeQueryTimeoutSeconds();
-            long[] ids;
-            PreparedStatement statement = prepareLogInsert(connection);
-            try (statement) {
-                if (forceWriterStop) activeWriteOperation.cancel();
-                activeWriteOperation.register(statement, connection);
-                statement.setQueryTimeout(queryTimeoutSeconds);
-                // Every row of every group, in admission order: one transaction holds whole groups only.
-                ids = insertLogRows(connection, statement, rows, refs,
-                        activeWriteOperation.diagnosticExecution(statement), queryTimeoutSeconds);
-            } finally {
-                activeWriteOperation.clear(statement);
-            }
+            // Every row of every group, in admission order: one transaction holds whole groups only. The seam
+            // registers each log INSERT statement for cancellation (after the force-stop check), as before.
+            long[] ids = insertLogRowParts(connection, rows, refs, seam, activeWriteOperation::diagnosticExecution,
+                    queryTimeoutSeconds);
             if (hasThingKeys(keys)) {
                 insertThingKeys(connection, rows, keys, nameIds, ids, seam, queryTimeoutSeconds);
             }
@@ -4753,6 +4747,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * other than a proven discard returns false (fail closed: dropped, never retried).
      */
     protected boolean discardUncertainWriteConnection(Connection connection, SQLException failure) {
+        return discardUncertainConnection(connection, failure, false);
+    }
+
+    private boolean discardUncertainConnection(Connection connection, Throwable failure, boolean retainCleanupErrors) {
         if (connection == null) return true;
         try {
             if (takesPoolBranch(connection)) {
@@ -4761,6 +4759,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 try {
                     connection.abort(Runnable::run);
                 } catch (SQLException | RuntimeException abortFailure) {
+                    addSuppressedFailure(failure, abortFailure);
+                } catch (Error abortFailure) {
+                    if (!retainCleanupErrors) throw abortFailure;
                     addSuppressedFailure(failure, abortFailure);
                 }
                 try {
@@ -4778,6 +4779,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             return result.closed();
         } catch (RuntimeException unexpected) {
             addSuppressedFailure(failure, unexpected);
+            return false;
+        } catch (Error cleanupError) {
+            if (!retainCleanupErrors) throw cleanupError;
+            addSuppressedFailure(failure, cleanupError);
             return false;
         }
     }
@@ -4851,10 +4856,23 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     String insertSql() {
-        return "INSERT INTO " + tableName() + " (" +
-                (usesServerIdColumn() ? "server_ref, " : "") +
-                "timestamp, action_ref, player_ref, world_ref, pos_x, pos_y, pos_z, block_ref, extra_data) " +
-                "VALUES (" + placeholders(usesServerIdColumn() ? 10 : 9) + ")";
+        return insertSql(1);
+    }
+
+    /** The log INSERT of {@code rows} rows: one {@code (?, ...)} group per row (more than one only for MySQL). */
+    String insertSql(int rows) {
+        StringBuilder sql = new StringBuilder("INSERT INTO ").append(tableName()).append(" (")
+                .append(usesServerIdColumn() ? "server_ref, " : "")
+                .append("timestamp, action_ref, player_ref, world_ref, pos_x, pos_y, pos_z, block_ref, extra_data) ")
+                .append("VALUES ");
+        String row = "(" + placeholders(logInsertColumns()) + ")";
+        for (int index = 0; index < rows; index++) sql.append(index == 0 ? "" : ", ").append(row);
+        return sql.toString();
+    }
+
+    /** Bound values per log row (see {@link #bindLogRow}). */
+    private int logInsertColumns() {
+        return usesServerIdColumn() ? 10 : 9;
     }
 
     private void resolvePending(List<PendingGroup> writes, WriteResolution resolution) {
@@ -5047,15 +5065,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     int to = Math.min(rows.size(), from + DIRECT_INSERT_CHUNK_ROWS);
                     List<SchemaV1Row> part = rows.subList(from, to);
                     List<List<String>> partKeys = keys.subList(from, to);
-                    long[] ids;
-                    PreparedStatement ps = prepareLogInsert(connection);
-                    try (ps) {
-                        operation.statement.register(ps);
-                        ps.setQueryTimeout(timeoutSeconds);
-                        ids = insertLogRows(connection, ps, part, refs.slice(from, to), null, timeoutSeconds);
-                    } finally {
-                        operation.statement.clear(ps);
-                    }
+                    long[] ids = insertLogRowParts(connection, part, refs.slice(from, to), seam, statement -> null,
+                            timeoutSeconds);
                     if (!hasThingKeys(partKeys)) continue;
                     insertThingKeys(connection, part, partKeys, nameIds, ids, seam, timeoutSeconds);
                 }
@@ -5093,6 +5104,304 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     /** Prepares the log INSERT so that the IDs of its new rows can be read ({@link #logIdsFromGeneratedKeys}). */
     protected PreparedStatement prepareLogInsert(Connection connection) throws SQLException {
         return connection.prepareStatement(insertSql());
+    }
+
+    /**
+     * Prepares the log INSERT for {@code rows} rows. This default (SQLite, PostgreSQL): the one-row INSERT of
+     * {@link #prepareLogInsert(Connection)}, run once per row as one JDBC batch. MySQL: one multi-row INSERT.
+     */
+    protected PreparedStatement prepareLogInsert(Connection connection, int rows) throws SQLException {
+        return prepareLogInsert(connection);
+    }
+
+    /**
+     * True (MySQL): a write's log rows go in as multi-row INSERTs ({@link #logInsertParts}), one statement each, so
+     * the server gets one statement per part instead of one per row. Connector/J without rewriteBatchedStatements
+     * sends a JDBC batch as one INSERT per row (12-06: about 1,650 rows a second against PostgreSQL's 20,000);
+     * EventTrail does not set rewriteBatchedStatements, so the Connector/J settings stay as they were. False, this
+     * default: one JDBC batch of one-row INSERTs.
+     */
+    protected boolean multiRowLogInsert() {
+        return false;
+    }
+
+    /** At most this many rows per multi-row log INSERT (the writer's own batch size). */
+    static final int MULTI_ROW_INSERT_MAX_ROWS = WRITE_BATCH_SIZE;
+    /**
+     * At most about this many bytes of row text per multi-row log INSERT, by {@link #multiRowInsertBytes}, even on a
+     * server whose max_allowed_packet is larger (64 MiB by default); on a smaller one the budget is smaller still
+     * ({@link #multiRowPartBudget}). A row larger than the budget goes in alone, as every row did before.
+     */
+    static final long MULTI_ROW_INSERT_MAX_BYTES = 1024L * 1024L;
+
+    /**
+     * The row-text budget of one multi-row log INSERT on a connection whose server takes messages of at most
+     * {@code packetLimit} bytes (MySQL's max_allowed_packet, read on that connection by {@link #sessionPacketLimit}):
+     * half the limit, and never more than {@link #MULTI_ROW_INSERT_MAX_BYTES}. Zero when the limit is unknown
+     * ({@code packetLimit <= 0}), which makes every row its own statement, as before multi-row INSERTs.
+     * <p>
+     * Why half (Owner OD-20261208-1826, item 1: "Cap each database message by the server's own limit ..., with a
+     * margin"): {@link #multiRowInsertBytes} already counts every row as an upper bound of what the driver sends for
+     * it (Connector/J sends client-side prepared statements as escaped literals: 3 bytes per UTF-16 unit covers both
+     * 3-byte UTF-8 and a doubled escape; the log INSERT binds no binary value; the 256 per row covers its nine other
+     * values and its share of the SQL text). The other half is left for what is not counted per row: the INSERT's
+     * column list (about 150 bytes) and the protocol's packet header. Half is far more than those need at any limit
+     * MySQL allows (1 KiB and up), so the rule stays simple and safe rather than tight. A row over the budget goes
+     * alone; if it is too big for the server even alone, it fails exactly as a one-row INSERT did before.
+     */
+    static long multiRowPartBudget(long packetLimit) {
+        if (packetLimit <= 0L) return 0L;
+        return Math.min(MULTI_ROW_INSERT_MAX_BYTES, packetLimit / 2L);
+    }
+
+    /**
+     * The SQL that reads the server's message size limit on the connection that runs the log INSERTs, or null (this
+     * default: SQLite and PostgreSQL send one-row INSERTs in a JDBC batch, so no limit is read).
+     */
+    protected String packetLimitSql() {
+        return null;
+    }
+
+    /** The first unreadable limit of this storage is a warning; later ones are debug lines (see sessionPacketLimit). */
+    private final AtomicBoolean packetLimitUnreadWarned = new AtomicBoolean();
+
+    /**
+     * The server's message size limit as {@code connection}'s own session sees it ({@link #packetLimitSql}), read on
+     * every multi-row write: one small extra statement per write of two rows or more, in the write's transaction, so
+     * the value can never be one taken before this connection was borrowed or from another physical connection.
+     * Returns -1 when there is no such SQL, or the read gives no positive value, or the prepare, the read or a close
+     * fails (a close failure after a positive value too); the write then goes on with one row per statement
+     * ({@link #multiRowPartBudget}). Except: a failure that leaves the connection or the transaction unusable
+     * ({@link #packetLimitReadEndsTheWrite}) is thrown, with the other failures of this read suppressed on it, so the
+     * caller rolls back and retries exactly as after a failed INSERT. A write that was stopped is still stopped here:
+     * the statement is registered with {@code seam} like any other, and a refused registration propagates.
+     */
+    final long sessionPacketLimit(Connection connection, NameStatements seam, int timeoutSeconds) throws SQLException {
+        String sql = packetLimitSql();
+        if (sql == null) return -1L;
+        List<SQLException> failures = new ArrayList<>(2);
+        PreparedStatement statement;
+        try {
+            statement = connection.prepareStatement(sql);
+        } catch (SQLException failure) {
+            failures.add(failure);
+            return packetLimitUnread(failures);
+        }
+        long limit = -1L;
+        try {
+            seam.register(statement);
+            try {
+                statement.setQueryTimeout(timeoutSeconds);
+                try (ResultSet result = statement.executeQuery()) {
+                    if (result.next()) {
+                        long value = result.getLong(1);
+                        if (!result.wasNull()) limit = value;
+                    }
+                }
+            } catch (SQLException failure) {
+                failures.add(failure); // includes a failed ResultSet close
+            }
+        } finally {
+            seam.clear(statement);
+            try {
+                statement.close();
+            } catch (SQLException closeFailure) {
+                failures.add(closeFailure);
+            }
+        }
+        if (failures.isEmpty() && limit > 0L) return limit;
+        return packetLimitUnread(failures);
+    }
+
+    /**
+     * True when a failure of the limit read ends the write instead of giving one row per statement: every failure
+     * the writer itself retries ({@link #isRetryableWriteFailure}: a lost connection, SQLState class 08 and 40, MySQL
+     * 1205 and 1213, time limits, database-wide refusals), and a connection closed for good
+     * ({@link SQLNonTransientConnectionException}). After those the transaction may already be rolled back or the
+     * connection gone, so going on could commit later rows without the earlier ones.
+     */
+    final boolean packetLimitReadEndsTheWrite(SQLException failure) {
+        if (isRetryableWriteFailure(failure)) return true;
+        for (Throwable current : EventTrailDiagnostics.failureChain(failure)) {
+            if (current instanceof SQLNonTransientConnectionException) return true;
+        }
+        return false;
+    }
+
+    /** Throws the first failure that ends the write (the others suppressed on it); else notes the unread limit, -1. */
+    private long packetLimitUnread(List<SQLException> failures) throws SQLException {
+        for (SQLException failure : failures) {
+            if (packetLimitReadEndsTheWrite(failure)) {
+                for (SQLException other : failures) {
+                    if (other != failure) failure.addSuppressed(other);
+                }
+                throw failure;
+            }
+        }
+        notePacketLimitUnread(failures.isEmpty() ? null : failures.get(0));
+        return -1L;
+    }
+
+    private void notePacketLimitUnread(SQLException failure) {
+        String why = failure == null ? "no value"
+                : EventTrailDiagnostics.safeFailureSummary(failure) + ", code " + failure.getErrorCode();
+        if (packetLimitUnreadWarned.compareAndSet(false, true)) {
+            LOGGER.warn("EventTrail could not read the database server's max_allowed_packet ({}), so this write sends"
+                    + " its log rows one per statement; later failures of this read are logged at debug level", why);
+        } else {
+            LOGGER.debug("EventTrail could not read the database server's max_allowed_packet ({}); one log row per"
+                    + " statement for this write", why);
+        }
+    }
+
+    /**
+     * A row's share of a multi-row INSERT, an upper bound: up to 3 bytes per UTF-16 unit of its payload (UTF-8, or a
+     * backslash escape), plus 256 for its other nine values and the SQL around them.
+     */
+    static long multiRowInsertBytes(SchemaV1Row row) {
+        String payload = row.evidencePayload();
+        return 256L + 3L * (payload == null ? 0 : payload.length());
+    }
+
+    /**
+     * The {@code [from, to)} row ranges of a write's log INSERT statements, in row order. One range for all rows
+     * (one JDBC batch) unless {@link #multiRowLogInsert}; then at most {@link #MULTI_ROW_INSERT_MAX_ROWS} rows and
+     * {@link #MULTI_ROW_INSERT_MAX_BYTES} per range, a row larger than that alone.
+     */
+    final List<int[]> logInsertParts(List<SchemaV1Row> rows) {
+        return logInsertParts(rows, MULTI_ROW_INSERT_MAX_BYTES);
+    }
+
+    /**
+     * As {@link #logInsertParts(List)}, with at most {@code budgetBytes} counted bytes per range
+     * ({@link #multiRowPartBudget}); a row over the budget, or every row when the budget is zero, goes alone.
+     */
+    final List<int[]> logInsertParts(List<SchemaV1Row> rows, long budgetBytes) {
+        if (!multiRowLogInsert()) return List.of(new int[]{0, rows.size()});
+        List<int[]> parts = new ArrayList<>();
+        int from = 0;
+        long bytes = 0L;
+        for (int index = 0; index < rows.size(); index++) {
+            long rowBytes = multiRowInsertBytes(rows.get(index));
+            if (index > from && (index - from == MULTI_ROW_INSERT_MAX_ROWS
+                    || bytes + rowBytes > budgetBytes)) {
+                parts.add(new int[]{from, index});
+                from = index;
+                bytes = 0L;
+            }
+            bytes += rowBytes;
+        }
+        if (from < rows.size()) parts.add(new int[]{from, rows.size()});
+        return parts;
+    }
+
+    /**
+     * Inserts {@code rows} (in the caller's transaction) as the log INSERT statements of {@link #logInsertParts}, each
+     * prepared, registered with {@code seam} for cancellation, timed, run and cleared in turn, and returns the new IDs
+     * in row order. Any failure throws, so the caller's transaction rolls back. With multi-row INSERTs and two rows or
+     * more, the parts' budget comes from the server's limit read on this same connection first
+     * ({@link #sessionPacketLimit}, {@link #multiRowPartBudget}).
+     */
+    private long[] insertLogRowParts(Connection connection, List<SchemaV1Row> rows, RowRefs refs, NameStatements seam,
+                                     Function<PreparedStatement, JdbcShutdownDiagnostics.Execution> execution,
+                                     int timeoutSeconds) throws SQLException {
+        long[] ids = new long[rows.size()];
+        long budget = MULTI_ROW_INSERT_MAX_BYTES;
+        if (multiRowLogInsert() && rows.size() > 1) {
+            budget = multiRowPartBudget(sessionPacketLimit(connection, seam, timeoutSeconds));
+        }
+        for (int[] part : logInsertParts(rows, budget)) {
+            boolean whole = part[0] == 0 && part[1] == rows.size();
+            PreparedStatement statement = prepareLogInsert(connection, part[1] - part[0]);
+            try (statement) {
+                seam.register(statement);
+                statement.setQueryTimeout(timeoutSeconds);
+                long[] partIds = insertLogRows(connection, statement,
+                        whole ? rows : rows.subList(part[0], part[1]), whole ? refs : refs.slice(part[0], part[1]),
+                        execution.apply(statement), timeoutSeconds);
+                System.arraycopy(partIds, 0, ids, part[0], partIds.length);
+            } finally {
+                seam.clear(statement);
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * Test seam: inserts {@code entries}' log rows (no searchable-name key rows) in one transaction on a pooled
+     * connection, exactly as a write's log INSERT statements do, and returns the IDs the driver gave, in row order.
+     * Nothing is committed unless every statement gave exactly one ID per row.
+     */
+    final long[] insertLogRowsForTest(List<AuditRecord> entries) throws SQLException {
+        List<SchemaV1Row> rows = new ArrayList<>(entries.size());
+        for (AuditRecord record : entries) rows.add(SchemaV1RowCodec.encode(record));
+        NameStatements none = new NameStatements() {
+            @Override
+            public void register(PreparedStatement statement) {
+            }
+
+            @Override
+            public void clear(PreparedStatement statement) {
+            }
+        };
+        Connection connection = connection();
+        Throwable primaryFailure = null;
+        boolean releaseConnection = true;
+        try {
+            int timeoutSeconds = writeQueryTimeoutSeconds();
+            RowRefs refs = resolveRowRefs(connection, rows, none, timeoutSeconds);
+            boolean oldAutoCommit = connection.getAutoCommit();
+            boolean restoreAutoCommit = false;
+            Throwable writeFailure = null;
+            try {
+                connection.setAutoCommit(false);
+                restoreAutoCommit = true;
+                long[] ids = insertLogRowParts(connection, rows, refs, none, statement -> null, timeoutSeconds);
+                connection.commit();
+                return ids;
+            } catch (SQLException | RuntimeException | Error failure) {
+                writeFailure = failure;
+                if (restoreAutoCommit) {
+                    try {
+                        connection.rollback();
+                    } catch (SQLException | RuntimeException | Error rollbackFailure) {
+                        restoreAutoCommit = false;
+                        addSuppressedFailure(failure, rollbackFailure);
+                    }
+                }
+                if (!restoreAutoCommit) {
+                    // A logical close could return an uncertain transaction to the pool.
+                    releaseConnection = false;
+                    discardUncertainConnection(connection, failure, true);
+                }
+                throw failure;
+            } finally {
+                if (restoreAutoCommit) {
+                    try {
+                        connection.setAutoCommit(oldAutoCommit);
+                    } catch (SQLException | RuntimeException | Error restoreFailure) {
+                        releaseConnection = false;
+                        Throwable failure = writeFailure == null ? restoreFailure : writeFailure;
+                        addSuppressedFailure(failure, restoreFailure);
+                        discardUncertainConnection(connection, failure, true);
+                        if (writeFailure == null) throw restoreFailure;
+                    }
+                }
+            }
+        } catch (SQLException | RuntimeException | Error failure) {
+            primaryFailure = failure;
+            throw failure;
+        } finally {
+            if (releaseConnection) {
+                try {
+                    connection.close();
+                } catch (SQLException | RuntimeException | Error closeFailure) {
+                    // A logical close may already have recycled the pool entry before throwing.
+                    if (primaryFailure == null) throw closeFailure;
+                    addSuppressedFailure(primaryFailure, closeFailure);
+                }
+            }
+        }
     }
 
     /**
@@ -5298,28 +5607,46 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     /**
-     * Inserts {@code rows} with {@code statement} (from {@link #prepareLogInsert}, already registered and timed) and
-     * returns their new IDs in row order. Throws, so the transaction rolls back, unless the driver gives exactly one
-     * ID per row.
+     * Inserts {@code rows} with {@code statement} (from {@link #prepareLogInsert(Connection, int)} for this many rows,
+     * already registered and timed) and returns their new IDs in row order: one multi-row INSERT when
+     * {@link #multiRowLogInsert}, else one JDBC batch. Throws, so the transaction rolls back, unless the database
+     * reports exactly one row per row and the driver gives exactly one ID per row. Package-private for tests.
      */
-    private long[] insertLogRows(Connection connection, PreparedStatement statement, List<SchemaV1Row> rows,
-                                 RowRefs refs, JdbcShutdownDiagnostics.Execution execution, int timeoutSeconds)
+    long[] insertLogRows(Connection connection, PreparedStatement statement, List<SchemaV1Row> rows,
+                         RowRefs refs, JdbcShutdownDiagnostics.Execution execution, int timeoutSeconds)
             throws SQLException {
         long[] ids = new long[rows.size()];
-        int[] results;
+        int[] results = null;
+        int inserted = -1;
+        boolean multiRow = multiRowLogInsert();
         JdbcShutdownDiagnostics.enter(execution, timeoutSeconds);
         try {
-            for (int index = 0; index < rows.size(); index++) {
-                bindLogRow(statement, rows.get(index), refs, index);
-                statement.addBatch();
+            if (multiRow) {
+                int parameter = 1;
+                for (int index = 0; index < rows.size(); index++) {
+                    parameter = bindLogRow(statement, rows.get(index), refs, index, parameter);
+                }
+                inserted = statement.executeUpdate();
+            } else {
+                for (int index = 0; index < rows.size(); index++) {
+                    bindLogRow(statement, rows.get(index), refs, index, 1);
+                    statement.addBatch();
+                }
+                results = statement.executeBatch();
             }
-            results = statement.executeBatch();
         } catch (SQLException | RuntimeException | Error failure) {
             JdbcShutdownDiagnostics.returned(execution, failure);
             throw failure;
         }
         JdbcShutdownDiagnostics.returned(execution, null);
-        requireNoFailedElement(results);
+        if (multiRow) {
+            if (inserted != rows.size()) {
+                throw new SQLException("EventTrail write reported " + inserted + " of " + rows.size()
+                        + " rows, so the write was rolled back");
+            }
+        } else {
+            requireNoFailedElement(results);
+        }
         if (!logIdsFromGeneratedKeys()) return lastInsertedIds(connection, rows.size(), timeoutSeconds);
         int read = 0;
         try (ResultSet generated = statement.getGeneratedKeys()) {
@@ -5339,10 +5666,13 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 + "), so the write was rolled back");
     }
 
-    /** One log row: its list ids from the list step ({@link #resolveRowRefs}), its position, time and payload. */
-    private void bindLogRow(PreparedStatement statement, SchemaV1Row row, RowRefs refs, int index)
+    /**
+     * One log row from parameter {@code first} on: its list ids from the list step ({@link #resolveRowRefs}), its
+     * position, time and payload. Returns the next row's first parameter.
+     */
+    private int bindLogRow(PreparedStatement statement, SchemaV1Row row, RowRefs refs, int index, int first)
             throws SQLException {
-        int i = 1;
+        int i = first;
         if (usesServerIdColumn()) statement.setLong(i++, refs.server());
         statement.setLong(i++, row.timestamp());
         statement.setInt(i++, Math.toIntExact(refs.action()[index]));
@@ -5353,7 +5683,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         statement.setInt(i++, row.z());
         if (refs.block()[index] < 0L) statement.setNull(i++, Types.INTEGER);
         else statement.setLong(i++, refs.block()[index]);
-        statement.setString(i, row.evidencePayload());
+        statement.setString(i++, row.evidencePayload());
+        return i;
     }
 
     /** Key rows per multi-row INSERT of {@link #insertThingKeys} (3 bound values each). */
