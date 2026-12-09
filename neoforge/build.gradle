@@ -644,7 +644,15 @@ dependencies {
 // Item 21i fold 1 (review M1): the jarJar sqlite-jdbc range above stays declared, because it is written into the
 // jarjar metadata, but only the preferred version may be selected for it. The rule reads the candidate id alone, so
 // Gradle fetches no pom of any other release in the range.
+// Resolving a range makes Gradle read sqlite-jdbc's maven-metadata.xml version listing, so resolution is pinned to the
+// exact preferred version and no listing is read. The declared range is still the one written into the jarjar metadata.
 configurations.named('jarJar') {
+    resolutionStrategy.eachDependency { DependencyResolveDetails details ->
+        if (details.requested.group == 'org.xerial' && details.requested.name == 'sqlite-jdbc') {
+            details.useVersion(eventtrailSqliteJdbcPreferredVersion)
+            details.because('EventTrail bundles org.xerial:sqlite-jdbc 3.53.2.1 only')
+        }
+    }
     resolutionStrategy.componentSelection {
         withModule('org.xerial:sqlite-jdbc') { ComponentSelection selection ->
             if (selection.candidate.version != '3.53.2.1') {
