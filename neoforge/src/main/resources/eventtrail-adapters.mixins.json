@@ -101,6 +101,8 @@
     "create.CreateStorageCallSiteMixin",
     "create.CreateOrderPackagerMixin",
     "create.CreateOrderRequestMixin",
+    "create.CreateToolboxEquipMixin",
+    "create.CreateToolboxDisposeMixin",
     "create.SophisticatedMountedMenuCarrierMixin",
     "create.SophisticatedMountedOpenPacketMixin",
     "storagemotion.StorageInMotionMotionMixin",
