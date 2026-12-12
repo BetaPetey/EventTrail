@@ -428,6 +428,15 @@ public class SQLiteStorage extends AbstractJdbcStorage {
     }
 
     /**
+     * R8 item 8: on the direct insert path SQLite discards an uncertain connection by eviction only, with no abort
+     * (the physical close runs under the native gate, as above).
+     */
+    @Override
+    protected boolean abortBeforeWriteOwnerEviction() {
+        return false;
+    }
+
+    /**
      * SQLite's own database-wide refusals, compared only on SQLite: result code 13 SQLITE_FULL and 8
      * SQLITE_READONLY (writer-01 2.7). Replaces the MySQL/PostgreSQL list, so their vendor numbers are never
      * compared with SQLite result codes.

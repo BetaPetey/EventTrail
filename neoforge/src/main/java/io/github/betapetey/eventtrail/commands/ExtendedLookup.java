@@ -431,8 +431,15 @@ public final class ExtendedLookup {
             lines.add("§7Commit-confirmed writes: §f" + stats.written());
             lines.add("§7Pending writes (volatile): §f" + stats.pending()
                     + " §8(" + stats.pendingPayloadBytes() + " estimated payload bytes)");
+            // R8 C1: in-doubt rows stay inside permanentFailed but are never counted as discarded or lost.
             lines.add("§7Discarded without commit confirmation: §f"
-                    + (stats.permanentFailed() + stats.shutdownLost()));
+                    + (stats.discardedNotInDoubt() + stats.shutdownLost()));
+            if (stats.inDoubtWrites() > 0L) {
+                lines.add("§7In doubt (may already be stored, never written twice): §e" + stats.inDoubtWrites());
+            }
+            if (stats.parkedWrites() > 0) {
+                lines.add("§7Waiting for a stored-or-absent check after an unconfirmed save: §e" + stats.parkedWrites());
+            }
             lines.add("§7Dropped before admission (not stored): §f" + (stats.rejectedFull() + stats.rejectedPayload()
                     + stats.rejectedOversized() + stats.rejectedClosed()));
             lines.add("§7Uncertain outcomes may still have database rows; discard is not proof of absence.");
@@ -628,6 +635,14 @@ public final class ExtendedLookup {
         if (stats.lostOrRejected() > 0L) {
             lines.add("§7Rejected/discarded writes since startup: §c" + stats.lostOrRejected());
             lines.add("§7Discarded means not commit-confirmed; uncertain writes may still have database rows");
+        }
+        // R8 C1: in doubt is never counted as rejected or discarded (lostOrRejected subtracts it).
+        if (stats.inDoubtWrites() > 0L) {
+            lines.add("§7In doubt since startup (may already be stored, never written twice): §e"
+                    + stats.inDoubtWrites());
+        }
+        if (stats.parkedWrites() > 0) {
+            lines.add("§7Waiting for a stored-or-absent check: §e" + stats.parkedWrites());
         }
         return List.copyOf(lines);
     }

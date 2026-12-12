@@ -14,6 +14,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 /** MySQL backend using the official MySQL Connector/J driver. */
 public final class MySqlStorage extends AbstractJdbcStorage {
@@ -89,6 +90,11 @@ public final class MySqlStorage extends AbstractJdbcStorage {
     private final Path tlsTemporaryDirectory;
     private final String schemaLockName;
     private MySqlTlsTrustStore tlsTrustStore;
+    /**
+     * R8 test seam (N2, M1): applied to the finished pool configuration before the pool is made, so a same-package
+     * test can set a short {@code socketTimeout} or a DataSource-level JDBC wrapper. Null in production.
+     */
+    volatile Consumer<HikariConfig> poolConfigCustomizerForTest;
 
     public MySqlStorage(String serverId, String host, int port, String database, String username, String password, boolean ssl) {
         this(serverId, host, port, database, username, password, ssl, null);
@@ -164,6 +170,9 @@ public final class MySqlStorage extends AbstractJdbcStorage {
                     Integer.toString(EventTrailConfig.DATABASE_CONNECTION_TIMEOUT_MS.get()));
             config.addDataSourceProperty(
                     "socketTimeout", Integer.toString(configuredSocketTimeoutMillis()));
+            // R8 tests only (N2, M1): a short socket timeout, or a DataSource-level wrapper that HikariCP wraps.
+            Consumer<HikariConfig> customizer = poolConfigCustomizerForTest;
+            if (customizer != null) customizer.accept(config);
             tlsTrustStore = createdTrustStore;
             createdTrustStore = null;
             return config;
@@ -173,6 +182,22 @@ public final class MySqlStorage extends AbstractJdbcStorage {
         } finally {
             closeTrustStoreQuietly(createdTrustStore);
         }
+    }
+
+    /**
+     * R8 item 2 [F8]: a writer attempt's server session can be identified (CONNECTION_ID, server uuid, user and boot
+     * time), so an uncertain attempt is resolved by a gone-proof and a lookup; no Connector/J {@code autoReconnect}
+     * is set (item 3), so a lease never changes session under a captured identity.
+     */
+    @Override
+    protected boolean supportsSessionIdentity() {
+        return true;
+    }
+
+    /** R8 item 3: the one capture statement, validated; UNKNOWN on any SQLException or RuntimeException. */
+    @Override
+    protected SessionIdentity captureSessionIdentity(Connection connection, NameStatements seam, int timeoutSeconds) {
+        return readSessionIdentity(connection, seam, timeoutSeconds);
     }
 
     @Override

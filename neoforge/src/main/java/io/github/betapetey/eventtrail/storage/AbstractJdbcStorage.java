@@ -2,6 +2,7 @@ package io.github.betapetey.eventtrail.storage;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.pool.ProxyConnection;
 import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.audit.AuditAction;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransferPayloadCodec;
@@ -34,9 +35,11 @@ import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Types;
 import java.nio.charset.StandardCharsets;
+import java.net.SocketException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -45,6 +48,7 @@ import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -219,6 +223,32 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     private volatile boolean writerNativeWorkAcknowledged;
     /** S2 (writer-spool design-02 6.8): false while the active unit's last attempt may have reached the database. */
     private boolean activeUnitProvenAbsent = true;
+    /**
+     * R8 5b step 1 (writer thread): true while the active unit's last attempt, on a storage with session identity,
+     * failed without retry-safety (commit sent, failed rollback or failed switch); at a stop it resolves IN_DOUBT.
+     */
+    private boolean activeUnitInDoubt;
+    /** R8 item 7 (writer thread): the active unit's last uncertain attempt, for the in-doubt line; null when none. */
+    private UncertainAttempt activeUnitUncertain;
+    /** Whole groups from a retry-safe batch split, absent until selected by the writer. */
+    private final ArrayDeque<PendingGroup> isolatedGroups = new ArrayDeque<>();
+    /** R8 5a: units set aside without a gone-proof (writer thread only; never in writeQueue or the spool). */
+    private final List<ParkedUnit> parkedUnits = new ArrayList<>();
+    /** R8 5e: rows of {@link #parkedUnits}, a gauge read by the stats. */
+    private final AtomicInteger parkedRows = new AtomicInteger();
+    /** R8 5e (C1): rows resolved IN_DOUBT since startup; also inside {@link #permanentFailedWrites}. */
+    private final AtomicLong inDoubtWrites = new AtomicLong();
+    /**
+     * R8 item 3: physical connection -> the identity captured on it, weak keys; used only for the KILL refusal and
+     * never for an attempt's own identity.
+     */
+    private final Map<Connection, SessionIdentity> liveSessionIdentities =
+            Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    /**
+     * R8 5g (writer thread): uncertain leases of unknown identity left unclosed whose eviction threw, so each may
+     * still hold a pool slot; counted against the lease limit with the parked units whose eviction threw.
+     */
+    private int unknownIdentityLeasesHoldingSlots;
 
     // ---- disk spool (writer-spool design-02); null fields = no spool, today's behaviour byte for byte ----
     /** design-02 5.1 step 2 / L13 and 5.2: the bounded waits for the spool thread. */
@@ -339,11 +369,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         private long diagnosticsOmitted;
         /** The attempts of the latest drop: the one-batch line keeps the original text with them. */
         private int lastAttempts;
+        /** R8 item 7: the rows of this line's batches that may still be in the database (rows, ids, times). */
+        private final List<String> uncertainDetails = new ArrayList<>();
+        private long uncertainDetailsOmitted;
     }
 
     /** One drop line's figures, taken under the {@link DroppedBatchLog} lock and logged outside it. */
     private record DroppedBatchLine(long rows, long batches, long[] batchesByReason, List<String> diagnostics,
-                                    long diagnosticsOmitted, int lastAttempts) {}
+                                    long diagnosticsOmitted, int lastAttempts, List<String> uncertainDetails,
+                                    long uncertainDetailsOmitted) {}
 
     private final DroppedBatchLog droppedBatchLog = new DroppedBatchLog();
 
@@ -2372,7 +2406,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     protected final Connection connection() throws SQLException {
-        HikariDataSource source = dataSource;
+        return connection(dataSource);
+    }
+
+    private Connection connection(HikariDataSource source) throws SQLException {
         if (source == null) throw new SQLException("EventTrail datasource is not initialized");
         Connection connection = source.getConnection();
         try {
@@ -3848,6 +3885,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * thrown here is a commit whose outcome is unknown.
      */
     void beforeWriteCommit(boolean spoolUnit) throws SQLException {
+        CommitSeamForTest hook = beforeWriteCommitForTest;
+        if (hook != null) hook.beforeCommit(spoolUnit);
+    }
+
+    /**
+     * R8 tests only (lead decision 1530b): test only; never set in production. When set, {@link #beforeWriteCommit}
+     * runs it, so a same-package test can fault the commit of the final MySQL storage class. Null in production, where
+     * {@link #beforeWriteCommit} does nothing.
+     */
+    volatile CommitSeamForTest beforeWriteCommitForTest;
+
+    /** R8 tests only: the {@link #beforeWriteCommitForTest} hook. */
+    @FunctionalInterface
+    interface CommitSeamForTest {
+        void beforeCommit(boolean spoolUnit) throws SQLException;
     }
 
     /**
@@ -3969,7 +4021,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 writeBatchTransaction(groups, new SpoolAdvance(component, unit.from(), unit.through()));
                 markDatabaseSuccess();
                 logWriteRecoveryIfNeeded(attempts, unitRows);
-                retryingWrites.set(false);
+                clearRetryingUnlessParked();
                 publishWriteObservation();
                 SpoolKillPoint.reach(SpoolKillPoint.AFTER_TARGET_COMMIT);
                 resolveSpoolUnit(diskSpool, unit, unit.through(), expired);
@@ -4089,7 +4141,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 // R-1 (r9): only a re-read that did not answer keeps the bounded retry.
                 boolean retryable = !failure.retrySafe() || zeroRows
                         || reread.kind() == SpoolPosition.RereadKind.READ_FAILED
-                        || isRetryableWriteFailure(cause)
+                        || isRetryableWriteFailure(cause) || failure.packetLimitTransport()
                         || (failure.connectionLostBy() != null && !isDefiniteRowRefusal(cause));
                 if (retryable) {
                     retryingWrites.set(true);
@@ -4110,7 +4162,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     // charged only once that advance has committed; if the advance stops instead (out of step,
                     // refused, the deadline), the frame stays, uncharged, for the next start.
                     resetWriteRetryClock();
-                    retryingWrites.set(false);
+                    clearRetryingUnlessParked();
                     publishWriteObservation();
                     boolean keepGoing = attemptSpoolUnit(new SpoolUnit(unit.from(), unit.through(), List.of()), false);
                     if (spoolKnownPosition >= unit.through()) {
@@ -4243,31 +4295,37 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     /**
-     * The writer's terminal path. S2 (design-02 6.8): at a stop, groups still queued (never part of an attempt) and
-     * the active unit when its last attempt is proven absent move into the spool's staging, waiting for room until
-     * the shutdown deadline, and are resolved SAVED_AT_STOP; the rest are SHUTDOWN_LOST as today.
+     * The writer's terminal path (S2, design-02 6.8). Stage only groups proved absent, waiting for room until
+     * the shutdown deadline. Preserve the uncertainty of the exact attempted unit, separately from unsent groups.
      */
     private int saveOrDiscardPendingAtShutdown(List<PendingGroup> activeBatch) {
-        DiskSpool diskSpool = spool;
-        if (diskSpool == null || !closeStarted || diskSpool.state() != DiskSpool.State.READY
-                || !diskSpool.positionSettled() || diskSpool.damagedReason() != null) {
-            return discardPendingAtShutdown(activeBatch);
-        }
-        List<PendingGroup> queued = new ArrayList<>();
-        writeQueue.drainTo(queued);
+        List<PendingGroup> provenAbsentParked = resolveParkedUnitsInDoubtAtStop();
         List<PendingGroup> candidates = new ArrayList<>();
         int lost = 0;
         if (activeBatch != null && !activeBatch.isEmpty()) {
             if (activeUnitProvenAbsent) {
                 candidates.addAll(activeBatch);
+            } else if (activeUnitInDoubt) {
+                // R8 5f [F2] [F9]: an identity storage's uncertain active unit is in doubt, never lost.
+                resolveActiveUnitInDoubtAtStop(activeBatch);
             } else {
                 lost += rowCount(activeBatch);
                 resolvePending(activeBatch, WriteResolution.SHUTDOWN_LOST);
             }
             activeBatch.clear();
         }
-        candidates.addAll(queued);
-        boolean spoolTakes = true;
+        candidates.addAll(provenAbsentParked);
+        candidates.addAll(isolatedGroups);
+        isolatedGroups.clear();
+        writeQueue.drainTo(candidates);
+        DiskSpool diskSpool = spool;
+        boolean spoolTakes = diskSpool != null && closeStarted && diskSpool.state() == DiskSpool.State.READY
+                && diskSpool.positionSettled() && diskSpool.damagedReason() == null;
+        if (!spoolTakes) {
+            lost += rowCount(candidates);
+            resolvePending(candidates, WriteResolution.SHUTDOWN_LOST);
+            return lost;
+        }
         long deadline = writerShutdownDeadlineNanos;
         for (PendingGroup group : candidates) {
             List<PendingGroup> one = new ArrayList<>(List.of(group));
@@ -4298,14 +4356,52 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 // The existing bounded idle poll also observes backend revocation.
                 // No storage/native/cancellation lock is held while publishing below.
                 if (refreshBackendRestriction() != null) break;
+                // R8 5c: the parked units' proof tries (5 s apart, one resolver borrow, at most 1 s per pass). A unit
+                // proven gone and absent becomes this pass's active unit at once, so a stop below still finds it.
+                if (!parkedUnits.isEmpty()) {
+                    ParkedUnit resend = runParkedTries();
+                    if (resend != null) {
+                        activeBatch = resend.groups;
+                        selectProvenAbsentUnit();
+                    }
+                }
                 // design-02 5.2 / L6: at stop the writer replays memory, then the spool, until the deadline.
                 DiskSpool loopSpool = spool;
                 boolean spoolDue = loopSpool != null && spoolWriterHousekeeping(loopSpool);
-                if (writeShutdownRequested && pendingWrites.get() == 0 && !spoolDue && !spoolStagedAwaitingCommit()) break;
+                // Parked rows do not hold the stop open. Terminal cleanup preserves completed absence proofs.
+                if (writeShutdownRequested && pendingWrites.get() - parkedRows.get() == 0 && !spoolDue
+                        && !spoolStagedAwaitingCommit()) break;
                 if (shutdownDeadlineExpired()) break;
                 // af-1 F7: drops held back by the rate limit are reported once their interval has passed.
                 flushDroppedBatchLog(false);
                 warnDropsIfDue(false);
+
+                // R8 5c: the resend of a unit proven gone and absent (the landed classification, unchanged).
+                if (activeBatch != null) {
+                    if (!persistWithRetry(activeBatch)) break;
+                    activeBatch = null;
+                    continue;
+                }
+                // R8 5g: while a unit is held past the lease limit the writer takes no new unit (records go to the
+                // spool as in an outage); the held unit keeps its tries.
+                if (heldUnitPresent()) {
+                    try {
+                        Thread.sleep(WRITE_QUEUE_POLL_MS);
+                    } catch (InterruptedException e) {
+                        if (forceWriterStop || shutdownDeadlineExpired()) break;
+                    }
+                    continue;
+                }
+
+                // Finish splitting older memory groups before taking new work. A held lease can arise on
+                // any one of these attempts, so return to the resolver and its lease check after each group.
+                if (!isolatedGroups.isEmpty()) {
+                    activeBatch = new ArrayList<>(List.of(isolatedGroups.removeFirst()));
+                    selectProvenAbsentUnit();
+                    if (!persistWithRetry(activeBatch)) break;
+                    activeBatch = null;
+                    continue;
+                }
 
                 // design-01 7.1: memory first (it holds the older actions). Only while the group at the head of the
                 // memory queue was admitted past waiting frames (the exception row, MAJOR-1; N-3, r3: the queue is
@@ -4334,6 +4430,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 // larger on its own. A group that would cross the limit waits for the next batch.
                 activeBatch = new ArrayList<>();
                 activeBatch.add(first);
+                selectProvenAbsentUnit();
                 int batchRows = first.size();
                 while (batchRows < WRITE_BATCH_SIZE) {
                     PendingGroup next = writeQueue.peek();
@@ -4348,7 +4445,6 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 }
 
                 batchAssembled(Collections.unmodifiableList(activeBatch));
-                activeUnitProvenAbsent = true;
                 if (!persistWithRetry(activeBatch)) break;
                 activeBatch = null;
             }
@@ -4402,27 +4498,24 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         STOP
     }
 
+    private void selectProvenAbsentUnit() {
+        activeUnitProvenAbsent = true;
+        activeUnitInDoubt = false;
+        activeUnitUncertain = null;
+    }
+
     /**
-     * Returns false only when the writer must stop (shutdown deadline, forced stop, or a positively identified
-     * ownership/lifecycle refusal); the groups still in {@code batch} are then left for the terminal discard.
-     * A retry-safe failure that is not an outage, lock wait, time limit or database-wide refusal splits a batch
-     * of several groups into its groups, each written alone in admission order, so one refused action costs only
-     * its own rows (writer-01 3). Each group leaves {@code batch} in the call that resolves it.
+     * Returns false only when the writer must stop. Only groups in the current attempt remain in {@code batch}.
+     * After a retry-safe batch refusal, attempt the first group alone and hand the absent siblings back to the
+     * writer loop in admission order (writer-01 3). The loop honors a held lease before attempting any sibling.
      */
     private boolean persistWithRetry(List<PendingGroup> batch) {
         UnitOutcome outcome = attemptUnit(batch, batch.size() > 1);
-        if (outcome == UnitOutcome.STOP) return false;
-        if (outcome == UnitOutcome.ISOLATE) {
-            while (!batch.isEmpty()) {
-                int before = batch.size();
-                // resolvePending clears the sub-list, which removes that group from batch.
-                if (attemptUnit(batch.subList(0, 1), false) == UnitOutcome.STOP) return false;
-                if (batch.size() >= before) {
-                    throw new IllegalStateException("EventTrail isolated write group was not resolved");
-                }
-            }
+        if (outcome != UnitOutcome.ISOLATE) return outcome == UnitOutcome.DONE;
+        for (int index = batch.size() - 1; index > 0; index--) {
+            isolatedGroups.addFirst(batch.remove(index));
         }
-        return true;
+        return attemptUnit(batch, false) == UnitOutcome.DONE;
     }
 
     /**
@@ -4449,15 +4542,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             flushDroppedBatchLog(false);
             try {
                 activeUnitProvenAbsent = false;
+                activeUnitInDoubt = false;
+                activeUnitUncertain = null;
                 writeBatchTransaction(unit, null);
                 markDatabaseSuccess();
                 logWriteRecoveryIfNeeded(attempts, unitRows);
-                retryingWrites.set(false);
+                clearRetryingUnlessParked();
                 publishWriteObservation();
                 return UnitOutcome.DONE;
             } catch (BatchWriteFailure failure) {
                 // S2 (design-02 6.8): proven absent only when the attempt failed retry-safe (rolled back or discarded).
                 activeUnitProvenAbsent = failure.retrySafe();
+                // R8 5b step 1 [F2] [F9]: before the STOP returns, so a stop that meets the failure gives IN_DOUBT.
+                UncertainAttempt uncertain = failure.uncertain();
+                activeUnitInDoubt = uncertain != null;
+                activeUnitUncertain = uncertain;
                 if (forceWriterStop || shutdownDeadlineExpired()) return UnitOutcome.STOP;
                 // A positively identified ownership/lifecycle refusal is not a
                 // transient connectivity outage and cannot admit more audit data.
@@ -4466,21 +4565,54 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     synchronized (writeLifecycleLock) { writerFailure = identified.get(); }
                     return UnitOutcome.STOP;
                 }
-                boolean retryable = failure.retrySafe() && (isRetryableWriteFailure(failure.getCause())
-                        // fix-03 A: the rollback failed with a connection-exception state and no commit was sent, so
-                        // the attempt is an outage; a definite row refusal keeps the bounded path even then (hardening).
-                        || (failure.connectionLostBy() != null && !isDefiniteRowRefusal(failure.getCause())));
                 // Message-free (fix-03 C): states and vendor codes of the chain, and the lost connection if any.
                 String diagnostic = writeFailureDiagnostic(failure);
+                // R8 5b step 3 [F1]: the immediate proof try, before the landed classification, only with a known
+                // identity (an unknown one takes the floor below: in doubt at once, no resend).
+                boolean retrySafe = failure.retrySafe();
+                if (uncertain != null && uncertain.identity.isKnown()) {
+                    ProofTry proof = immediateProofTry(uncertain);
+                    if (proof.outcome() == ProofOutcome.GONE_PRESENT) {
+                        activeUnitInDoubt = false;
+                        activeUnitUncertain = null;
+                        resolvePending(unit, WriteResolution.WRITTEN);
+                        markDatabaseSuccess();
+                        logInDoubtFoundStored(unitRows, uncertain);
+                        logWriteRecoveryIfNeeded(attempts, unitRows);
+                        clearRetryingUnlessParked();
+                        publishWriteObservation();
+                        return UnitOutcome.DONE;
+                    }
+                    if (proof.outcome() == ProofOutcome.GONE_ABSENT) {
+                        // Session and lookup proof make this attempt retry-safe. Classify the original failure
+                        // below before choosing the next write attempt.
+                        retrySafe = true;
+                        selectProvenAbsentUnit();
+                    } else {
+                        // No proof: first what the retry branch does when the failure would be retryable as a
+                        // retry-safe one (C5), then set the unit aside (or hold it past the lease limit, 5g).
+                        if (wouldRetryAsRetrySafe(failure)) {
+                            retryingWrites.set(true);
+                            publishWriteObservation();
+                            logRetryableWriteFailure(unitRows, diagnostic);
+                        }
+                        parkUnit(unit, unitRows, uncertain, proof.gone(), failure.commitSent()
+                                ? DropReason.COMMIT_OUTCOME_UNKNOWN : DropReason.CONNECTION_NOT_PROVEN_DISCARDED);
+                        activeUnitInDoubt = false;
+                        activeUnitUncertain = null;
+                        return UnitOutcome.DONE;
+                    }
+                }
+                boolean retryable = retrySafe && wouldRetryAsRetrySafe(failure);
                 if (retryable) {
                     retryingWrites.set(true);
                     publishWriteObservation();
                     logRetryableWriteFailure(unitRows, diagnostic);
-                } else if (failure.retrySafe() && mayIsolate) {
+                } else if (retrySafe && mayIsolate) {
                     // The failed attempt left nothing (rolled back, or its connection discarded), so writing its
                     // groups again one by one cannot duplicate a row (writer-01 3).
                     return UnitOutcome.ISOLATE;
-                } else if (failure.retrySafe() && ++boundedAttempts < MAX_PERMANENT_ERROR_ATTEMPTS) {
+                } else if (retrySafe && ++boundedAttempts < MAX_PERMANENT_ERROR_ATTEMPTS) {
                     retryingWrites.set(true);
                     publishWriteObservation();
                     if (claimDiagnostic(OperationalDiagnostic.BOUNDED_BATCH_RETRY)) LOGGER.error(
@@ -4489,15 +4621,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                             getBackendName(), boundedAttempts, MAX_PERMANENT_ERROR_ATTEMPTS, unitRows,
                             unitRows == 1 ? "y" : "ies", diagnostic);
                 } else {
-                    resolvePending(unit, WriteResolution.PERMANENT_FAILED);
+                    // R8 5b step 4: an identity storage's uncertain unit whose identity is unknown is in doubt at
+                    // once (the floor): never resent, never counted lost.
+                    boolean inDoubt = activeUnitInDoubt;
+                    String uncertainDetail = inDoubt && uncertain != null ? uncertain.detail(unitRows) : null;
+                    resolvePending(unit, inDoubt ? WriteResolution.IN_DOUBT : WriteResolution.PERMANENT_FAILED);
+                    activeUnitInDoubt = false;
+                    activeUnitUncertain = null;
                     // The unit ended without a commit: a later retry starts its own stall clock (review-01 NIT-3).
                     resetWriteRetryClock();
-                    retryingWrites.set(false);
+                    clearRetryingUnlessParked();
                     publishWriteObservation();
                     // af-1 F7: every drop is reported (rate-limited), not only the first of the run.
-                    recordDroppedBatch(unitRows, attempts, failure.retrySafe() ? DropReason.BOUNDED_TRIES_USED
+                    recordDroppedBatch(unitRows, attempts, retrySafe ? DropReason.BOUNDED_TRIES_USED
                             : failure.commitSent() ? DropReason.COMMIT_OUTCOME_UNKNOWN
-                            : DropReason.CONNECTION_NOT_PROVEN_DISCARDED, diagnostic);
+                            : DropReason.CONNECTION_NOT_PROVEN_DISCARDED, diagnostic, uncertainDetail);
                     return UnitOutcome.DONE;
                 }
 
@@ -4519,6 +4657,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         List<SchemaV1Row> rows = new ArrayList<>(rowCount(batch));
         for (PendingGroup group : batch) rows.addAll(group.rows());
         List<List<String>> keys = thingKeysOf(rows);
+        HikariDataSource owner = null;
         Connection connection = null;
         MutationScope mutation = null;
         boolean transactionStarted = false;
@@ -4535,11 +4674,22 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         boolean sessionLimitConnectionFailed = false;
         // N-1 (r4): the end of the bound right after the advance failed; it is never retried (see the finally).
         boolean advanceLockBoundEndFailed = false;
-        SQLException primaryFailure = null;
+        boolean skipConnectionCleanup = false;
+        Throwable primaryFailure = null;
+        PacketLimitTransportEvidence probeTransport = rows.size() > 1 && multiRowLogInsert()
+                ? new PacketLimitTransportEvidence() : null;
+        // R8 (items 2, 3, 5a): a writer unit on a storage with session identity keeps an uncertain attempt's state
+        // (its identity read at borrow, the unclosed lease, the ids and end rows as sent) for the resolver.
+        boolean identityPath = advance == null && supportsSessionIdentity();
+        SessionIdentity attemptIdentity = SessionIdentity.UNKNOWN;
+        Connection physicalKey = null;
+        long[] sentIds = null;
+        RowRefs sentRefs = null;
 
         try {
             mutation = beginMutation(MutationKind.AUDIT, writerShutdownDeadlineNanos);
-            connection = connection();
+            owner = dataSource;
+            connection = connection(owner);
             mutation.enterNative();
             activeWriteConnection = connection;
             Connection writeConnection = connection;
@@ -4555,12 +4705,20 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     activeWriteOperation.clear(statement);
                 }
             };
+            // R8 item 3 (M1): the attempt's identity right after its borrow, before its first statement, in
+            // auto-commit mode; never read from the lease after a failure. Spool units keep their position CAS.
+            if (advance == null) {
+                attemptIdentity = captureSessionIdentity(connection, seam, SESSION_IDENTITY_TIMEOUT_SECONDS);
+                physicalKey = recordLiveSessionIdentity(connection, attemptIdentity);
+                if (attemptIdentity == null) attemptIdentity = SessionIdentity.UNKNOWN;
+            }
             // Ids addendum B.2: the names step commits on its own, in auto-commit mode, before the row transaction;
             // a failure here leaves the transaction state untouched (no row was sent), so it is retry-safe.
             Map<String, Long> nameIds = keys.isEmpty() || !hasThingKeys(keys) ? Map.of()
                     : resolveNameIds(connection, distinctKeys(keys), seam, writeQueryTimeoutSeconds());
             // DB size A: the list step, committed on its own the same way, right after the names step.
             RowRefs refs = rows.isEmpty() ? null : resolveRowRefs(connection, rows, seam, writeQueryTimeoutSeconds());
+            sentRefs = refs;
             afterWriteListStep();
             // From here the connection's transaction state may have changed.
             transactionStarted = true;
@@ -4621,7 +4779,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             // Every row of every group, in admission order: one transaction holds whole groups only. The seam
             // registers each log INSERT statement for cancellation (after the force-stop check), as before.
             long[] ids = insertLogRowParts(connection, rows, refs, seam, activeWriteOperation::diagnosticExecution,
-                    queryTimeoutSeconds);
+                    queryTimeoutSeconds, probeTransport);
+            sentIds = ids;
             if (hasThingKeys(keys)) {
                 insertThingKeys(connection, rows, keys, nameIds, ids, seam, queryTimeoutSeconds);
             }
@@ -4637,104 +4796,143 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             // Commit confirmation must survive later cleanup/diagnostic failure.
             // Retire the batch here so terminal draining cannot resolve it twice.
             if (advance == null) resolvePending(batch, WriteResolution.WRITTEN);
-        } catch (SQLException failure) {
-            // Kept for the close guard below: a close failure of this uncommitted attempt is suppressed on it.
+        } catch (SQLException | RuntimeException | Error failure) {
             primaryFailure = failure;
-            boolean retrySafe;
-            // Set only below, where no commit was sent: the in-doubt path never reaches a rollback.
-            SQLException rollbackFailure = null;
-            if (commitStarted) {
-                // Commit outcome unknown (in-doubt window): never retried.
-                retrySafe = false;
-            } else if (!transactionStarted) {
-                // Admission, borrow or native gate failed before the transaction state could change.
-                retrySafe = true;
-            } else if (!autoCommitOff) {
-                // The switch to transaction mode failed: the connection's state is uncertain, so it is retry-safe
-                // only once it is proven never to be lent again (writer-01 2.2).
-                retrySafe = discardUncertainWriteConnection(connection, failure);
-            } else {
-                // A failed rollback leaves the connection's state uncertain as well: the same discard proof.
-                rollbackFailure = rollBack(connection, failure);
-                retrySafe = rollbackFailure == null || discardUncertainWriteConnection(connection, failure);
-            }
-            // fix-03 A: a retry-safe attempt whose rollback failed with a connection outage lost its connection,
-            // even when the driver reported the batch itself with a non-outage state (Connector/J's serial batch
-            // replaces the 08S01 by a later "statement closed" S1009; an interrupted lock wait is expected to report
-            // 70100).
-            SQLException connectionLostBy = retrySafe && rollbackFailure != null
-                    && EventTrailDiagnostics.isConnectionOutage(rollbackFailure) ? rollbackFailure : null;
-            // Advisor condition C3: after a lost connection the database may come back restored or replaced, so the
-            // retry reads every id again instead of using one read before.
-            if (isConnectionFailure(failure) || connectionLostBy != null) forgetCachedIds();
-            throw new BatchWriteFailure(failure, retrySafe, connectionLostBy, commitStarted, inAdvance);
-        } finally {
-            try {
-                activeWriteConnection = null;
-                // M-2: the value read before is restored after commit or rollback.
-                String keptSetting = null;
-                if (connection != null && sessionLimitApplied && !spoolRestoreSessionLimit(connection)) {
-                    keptSetting = "session time limit";
-                }
-                // MAJOR-4 (r2): the same for the advance's lock bound when the advance did not end normally. N-1
-                // (r4): a failed end right after the advance is not retried: MySQL has already dropped the value it
-                // read, so a retry would report success with the 2 s lock wait still set.
-                if (connection != null && advanceLockBoundApplied && !advanceLockBoundRestored
-                        && (advanceLockBoundEndFailed || !spoolRestoreAdvanceLockBound(connection))) {
-                    keptSetting = keptSetting == null ? "short lock wait for the spool position"
-                            : keptSetting + " and short lock wait for the spool position";
-                }
-                // r4 (N-1, M-2): a connection that kept a spool setting is evicted and then NOT closed (see
-                // evictAfterFailedSpoolRestore); this holds after a commit too, so it can never end the writer.
-                boolean evictedWithoutClose = keptSetting != null
-                        && evictAfterFailedSpoolRestore(connection, keptSetting, committed);
-                // N-2 (r3): a connection that failed while the bound was being set is never lent again. This attempt
-                // sent no commit, so a close failure of the evicted connection is suppressed on the batch failure.
-                if (connection != null && (advanceLockBoundConnectionFailed || sessionLimitConnectionFailed)
-                        && !evictedWithoutClose) {
-                    try { evictFromPool(connection); }
-                    catch (SQLException | RuntimeException ignored) { /* closed below */ }
-                }
-                if (connection != null && !evictedWithoutClose) {
+            boolean retrySafe = !transactionStarted;
+            Throwable rollbackFailure = null;
+            // R8: the attempt may have left an open transaction or committed rows behind (failed switch, failed
+            // rollback, or a commit whose outcome is unknown).
+            boolean uncertainOutcome = false;
+            boolean leaseMayHoldSlot = false;
+            if (transactionStarted && !commitStarted) {
+                if (autoCommitOff) {
                     try {
-                        connection.close();
-                    } catch (SQLException | RuntimeException closeFailure) {
-                        if (!committed && primaryFailure != null) {
-                            // Uncommitted attempt with a SQLException batch failure (the only kind that can hold
-                            // an evicted connection, whose HikariCP reset can throw a NullPointerException): keep
-                            // the batch failure and its retry decision; the close failure is only recorded.
-                            addSuppressedFailure(primaryFailure, closeFailure);
-                        } else {
-                            // As before: an unchecked close failure ends the writer; a checked one after a
-                            // confirmed commit is logged.
-                            if (closeFailure instanceof RuntimeException unchecked) throw unchecked;
-                            if (committed) {
-                                LOGGER.warn(
-                                        "EventTrail write committed, but its {} connection did not close cleanly ({}).",
+                        connection.rollback();
+                        retrySafe = true;
+                    } catch (SQLException | RuntimeException | Error cleanupFailure) {
+                        rollbackFailure = cleanupFailure;
+                        primaryFailure = writeCleanupFailure(primaryFailure, cleanupFailure);
+                    }
+                }
+                if (!retrySafe) {
+                    uncertainOutcome = true;
+                    if (identityPath) {
+                        // R8 item 2 [F8] and 5g: not retry-safe whatever the discard gives; abort, then a best-effort
+                        // eviction, as hygiene only. No logical close before a gone-proof.
+                        skipConnectionCleanup = true;
+                        LeaseDiscard discard = discardWriteLease(connection, primaryFailure, true);
+                        primaryFailure = discard.failure();
+                        leaseMayHoldSlot = discard.mayHoldSlot();
+                    } else {
+                        // C2: the landed proof by discard (failed switch, failed rollback); the finally still closes
+                        // the connection as landed.
+                        retrySafe = discardUncertainWriteConnection(connection,
+                                uncertainDiscardFailure(primaryFailure, rollbackFailure));
+                    }
+                }
+            } else if (commitStarted && !committed) {
+                // The commit may have reached the database. Do not send another transaction command or retry it.
+                uncertainOutcome = true;
+                if (identityPath) {
+                    // R8 5g: no rollback and no abort while the session can still be identified (the resolver ends
+                    // it); with an unknown identity there is no resolver, so the session is aborted at once.
+                    skipConnectionCleanup = true;
+                    LeaseDiscard discard = discardWriteLease(connection, primaryFailure, !attemptIdentity.isKnown());
+                    primaryFailure = discard.failure();
+                    leaseMayHoldSlot = discard.mayHoldSlot();
+                }
+                // C2: as landed, no discard; the finally closes the connection.
+            }
+            boolean resolverCase = identityPath && uncertainOutcome;
+            boolean packetTransport = !commitStarted && probeTransport != null
+                    && primaryFailure instanceof SQLException && probeTransport.failure == primaryFailure;
+            UncertainAttempt uncertain = null;
+            if (resolverCase) {
+                uncertain = UncertainAttempt.of(attemptIdentity, physicalKey, connection, leaseMayHoldSlot,
+                        commitStarted, rows, sentIds, sentRefs);
+                // R8 5b step 1 [F9]: set here too, so an unchecked failure that ends the writer still resolves the
+                // active unit IN_DOUBT (with its id range), never SHUTDOWN_LOST.
+                activeUnitInDoubt = true;
+                activeUnitUncertain = uncertain;
+                if (!attemptIdentity.isKnown()) leaveUnidentifiedLease(leaseMayHoldSlot, commitStarted);
+            }
+            if (primaryFailure instanceof SQLException sqlFailure) {
+                // An outage in a failed rollback can classify an otherwise retry-safe write failure (fix-03 A). R8 5b
+                // step 5 [F1]: on identity storages whatever the retry-safety, so the outage is still recognized after
+                // a gone-proof; C2 storages keep the landed retrySafe term.
+                SQLException connectionLostBy = (retrySafe || resolverCase)
+                        && rollbackFailure instanceof SQLException rollbackSql
+                        && EventTrailDiagnostics.isConnectionOutage(rollbackSql) ? rollbackSql : null;
+                if (isConnectionFailure(sqlFailure) || connectionLostBy != null
+                        || (packetTransport && probeTransport.outage)) forgetCachedIds();
+                // The pool's closed delegate describes the borrowed lease before finally closes it.
+                // It cannot establish transaction absence or change the resolver's decision.
+                boolean closedHikariLease = identityPath && !transactionStarted && !commitStarted && retrySafe
+                        && !resolverCase && sqlFailure == failure && isClosedHikariLease(connection, sqlFailure);
+                // Keep the transport evidence when resolver proof can still establish retry-safety.
+                BatchWriteFailure batchFailure = new BatchWriteFailure(sqlFailure, retrySafe, connectionLostBy,
+                        commitStarted, inAdvance, (retrySafe || resolverCase) && packetTransport, closedHikariLease);
+                batchFailure.uncertain = uncertain;
+                throw batchFailure;
+            }
+            if (primaryFailure instanceof RuntimeException unchecked) throw unchecked;
+            throw (Error) primaryFailure;
+        } finally {
+            activeWriteConnection = null;
+            Throwable cleanupPrimary = primaryFailure;
+            try {
+                if (connection != null && !skipConnectionCleanup) {
+                    try {
+                        // Preserve the existing session-setting handling on a usable connection.
+                        String keptSetting = null;
+                        if (sessionLimitApplied && !spoolRestoreSessionLimit(connection)) {
+                            keptSetting = "session time limit";
+                        }
+                        if (advanceLockBoundApplied && !advanceLockBoundRestored
+                                && (advanceLockBoundEndFailed || !spoolRestoreAdvanceLockBound(connection))) {
+                            keptSetting = keptSetting == null ? "short lock wait for the spool position"
+                                    : "short lock wait for the spool position and session time limit";
+                        }
+                        if (keptSetting != null) {
+                            skipConnectionCleanup = evictAfterFailedSpoolRestore(connection, keptSetting, committed);
+                        }
+                        if (!skipConnectionCleanup && (advanceLockBoundConnectionFailed || sessionLimitConnectionFailed)) {
+                            try { evictFromPool(connection); }
+                            catch (SQLException | RuntimeException ignored) { /* closed below */ }
+                        }
+                    } catch (RuntimeException | Error cleanupFailure) {
+                        cleanupPrimary = writeCleanupFailure(cleanupPrimary, cleanupFailure);
+                        skipConnectionCleanup = true;
+                        cleanupPrimary = discardWriteLease(connection, cleanupPrimary, false).failure();
+                    }
+                    if (!skipConnectionCleanup) {
+                        try {
+                            connection.close();
+                        } catch (SQLException closeFailure) {
+                            if (cleanupPrimary != null) {
+                                addWriteCleanupSuppressed(cleanupPrimary, closeFailure);
+                            } else if (committed) {
+                                LOGGER.warn("EventTrail write committed, but its {} connection did not close cleanly ({}).",
                                         getBackendName(), EventTrailDiagnostics.safeFailureSummary(closeFailure));
                             }
+                        } catch (RuntimeException | Error closeFailure) {
+                            cleanupPrimary = writeCleanupFailure(cleanupPrimary, closeFailure);
                         }
                     }
                 }
             } finally {
-                if (mutation != null) mutation.close();
+                if (mutation != null) {
+                    try {
+                        mutation.close();
+                    } catch (RuntimeException | Error releaseFailure) {
+                        cleanupPrimary = writeCleanupFailure(cleanupPrimary, releaseFailure);
+                    }
+                }
             }
-        }
-    }
-
-    /**
-     * Rolls back the failed attempt. Returns null when the rollback succeeded (or there is no connection);
-     * otherwise the rollback failure, which is also suppressed on {@code failure}.
-     */
-    private SQLException rollBack(Connection connection, SQLException failure) {
-        if (connection == null) return null;
-        try {
-            connection.rollback();
-            return null;
-        } catch (SQLException rollbackFailure) {
-            // Never self-suppression (design WR-6; Advisor review AD-2): a driver may rethrow the batch failure.
-            addSuppressedFailure(failure, rollbackFailure);
-            return rollbackFailure;
+            if (cleanupPrimary != primaryFailure) {
+                if (cleanupPrimary instanceof RuntimeException unchecked) throw unchecked;
+                if (cleanupPrimary instanceof Error error) throw error;
+            }
         }
     }
 
@@ -4744,7 +4942,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * can be retried without risking a later commit of the failed attempt (writer-01 2.2 step 3). Never throws:
      * it runs inside the writer's {@code catch (SQLException)}, where an escaping RuntimeException would replace
      * the batch failure and end the writer. Every failure it meets is suppressed on {@code failure}; any outcome
-     * other than a proven discard returns false (fail closed: dropped, never retried).
+     * other than a proven discard returns false (fail closed: dropped, never retried). R8 (item 2): on a storage
+     * with {@link #supportsSessionIdentity()} the writer runs this as hygiene only; its result is never the proof.
      */
     protected boolean discardUncertainWriteConnection(Connection connection, SQLException failure) {
         return discardUncertainConnection(connection, failure, false);
@@ -4817,9 +5016,975 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         if (!discarded) LOGGER.error(notDiscardedLog, EventTrailDiagnostics.safeFailureSummary(failure));
     }
 
+    /** SQLite delegates physical retirement to its owner without issuing inline abort. */
+    protected boolean abortBeforeWriteOwnerEviction() {
+        return true;
+    }
+
+    /**
+     * R8 5g and item 8: the cleanup of an uncertain lease (failed switch, failed rollback, or a commit whose outcome
+     * is unknown). Aborts it first when {@code abortFirst}, then asks the pool once to evict it when it is a pool
+     * lease. It is never closed logically here and never sent a statement. Neither step is ever proof of anything.
+     * Every cleanup failure is merged onto {@code failure} ({@link #writeCleanupFailure}): a VirtualMachineError is
+     * promoted with the earlier failures kept on it, anything else is suppressed on the primary failure.
+     */
+    private LeaseDiscard discardWriteLease(Connection connection, Throwable failure, boolean abortFirst) {
+        List<Throwable> cleanupFailures = new ArrayList<>(3);
+        if (abortFirst) {
+            try {
+                connection.abort(Runnable::run);
+            } catch (SQLException | RuntimeException | Error abortFailure) {
+                cleanupFailures.add(abortFailure);
+            }
+        }
+        boolean pooled = false;
+        try {
+            pooled = takesPoolBranch(connection);
+        } catch (RuntimeException | Error branchFailure) {
+            cleanupFailures.add(branchFailure);
+        }
+        boolean removed = false;
+        if (pooled) {
+            try {
+                evictFromPool(connection);
+                removed = true;
+            } catch (SQLException | RuntimeException | Error evictFailure) {
+                cleanupFailures.add(evictFailure);
+            }
+        }
+        for (Throwable cleanupFailure : cleanupFailures) {
+            failure = writeCleanupFailure(failure, cleanupFailure);
+        }
+        return new LeaseDiscard(failure, pooled, removed);
+    }
+
+    /**
+     * The outcome of {@link #discardWriteLease}: the (possibly promoted) primary failure, whether the lease was a
+     * pool lease, and whether its eviction returned. A pool lease whose eviction threw may still hold a slot (5g).
+     */
+    private record LeaseDiscard(Throwable failure, boolean pooled, boolean evicted) {
+        boolean mayHoldSlot() {
+            return pooled && !evicted;
+        }
+    }
+
+    // ------------------------------------------------------------------ R8: in-doubt writer batches (G1-G3)
+
+    /**
+     * R8 item 3 [R8-8] [R8-9]: the one capture statement. Every value comes from one statement start; it binds no
+     * parameter, and its only literal is the variable name. Columns: id, server uuid, user, uptime seconds, boot
+     * seconds (computed on the server).
+     */
+    static final String SESSION_IDENTITY_SQL = "SELECT CONNECTION_ID(), @@GLOBAL.server_uuid, CURRENT_USER(), "
+            + "CAST(VARIABLE_VALUE AS UNSIGNED), UNIX_TIMESTAMP() - CAST(VARIABLE_VALUE AS UNSIGNED) "
+            + "FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime'";
+    /** R8 item 3: the capture's query timeout, in seconds. */
+    static final int SESSION_IDENTITY_TIMEOUT_SECONDS = 5;
+    private static final java.util.regex.Pattern SERVER_UUID = java.util.regex.Pattern.compile(
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    /** MySQL ER_NO_SUCH_THREAD: the KILL found no such session (gone). */
+    private static final int ER_NO_SUCH_THREAD = 1094;
+    /** MySQL ER_KILL_DENIED_ERROR: not the owner (never a proof). */
+    private static final int ER_KILL_DENIED = 1095;
+    /** R8 item 4 step 3: the process-list reads after a KILL that returned, 100 ms apart. */
+    private static final int KILL_FOLLOW_UP_READS = 10;
+    private static final long KILL_FOLLOW_UP_PAUSE_MILLIS = 100L;
+    /** R8 decision 7: resolver time per writer pass (a try started before it ends is completed). */
+    private static final long RESOLVER_PASS_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /** R8 item 4 step 4: ids per lookup statement. */
+    private static final int LOOKUP_IDS_PER_STATEMENT = 500;
+
+    /** R8 5c/5d seams (package-private so a same-package test can shrink them on a final storage class). */
+    volatile long parkedTrySpacingNanosSetting = TimeUnit.SECONDS.toNanos(5);
+    volatile long inDoubtBudgetNanosSetting = TimeUnit.SECONDS.toNanos(60);
+
+    /** R8 5c: the least time between two proof tries of one parked unit. */
+    long parkedTrySpacingNanos() {
+        return parkedTrySpacingNanosSetting;
+    }
+
+    /** R8 5d: resolver time, counted only while the database answers, after which a unit is held as in doubt. */
+    long inDoubtBudgetNanos() {
+        return inDoubtBudgetNanosSetting;
+    }
+
+    /**
+     * R8 item 2 [F8]: true when this storage can identify a writer attempt's server session, so an uncertain
+     * attempt is resolved by a gone-proof (KILL, then gone) and a lookup instead of by eviction. Separate from a
+     * capture that returned UNKNOWN, which never changes it. False by default (C2: landed paths).
+     */
+    protected boolean supportsSessionIdentity() {
+        return false;
+    }
+
+    /**
+     * R8 item 3 hook: the server session behind {@code connection}, read right after its borrow, in auto-commit
+     * mode, before its first statement. The default returns UNKNOWN and runs no statement. An override never
+     * throws for a SQLException or RuntimeException (UNKNOWN instead); {@code seam} registers the statement for
+     * cancellation.
+     */
+    protected SessionIdentity captureSessionIdentity(Connection connection, NameStatements seam, int timeoutSeconds) {
+        return SessionIdentity.UNKNOWN;
+    }
+
+    /**
+     * R8 item 3: runs {@link #SESSION_IDENTITY_SQL} and validates it ([R8-8]: exactly one row; id &gt; 0; a server
+     * uuid in 8-4-4-4-12 hex form; a non-empty user; uptime &gt;= 0 and boot &gt; 0). Anything else, and every
+     * SQLException or RuntimeException, gives UNKNOWN; an Error propagates as from any other statement. The
+     * statement and its result set close in try-with-resources. The returned identity holds
+     * {@code System.nanoTime()} taken when the statement returned.
+     */
+    protected final SessionIdentity readSessionIdentity(Connection connection, NameStatements seam, int timeoutSeconds) {
+        if (connection == null || timeoutSeconds < 1) return SessionIdentity.UNKNOWN;
+        try (PreparedStatement statement = connection.prepareStatement(SESSION_IDENTITY_SQL)) {
+            try {
+                if (seam != null) seam.register(statement);
+                statement.setQueryTimeout(timeoutSeconds);
+                try (ResultSet result = statement.executeQuery()) {
+                    long returned = System.nanoTime();
+                    if (!result.next()) return SessionIdentity.UNKNOWN;
+                    long id = result.getLong(1);
+                    if (result.wasNull()) return SessionIdentity.UNKNOWN;
+                    String uuid = result.getString(2);
+                    String user = result.getString(3);
+                    long uptime = result.getLong(4);
+                    if (result.wasNull()) return SessionIdentity.UNKNOWN;
+                    long boot = result.getLong(5);
+                    if (result.wasNull()) return SessionIdentity.UNKNOWN;
+                    if (result.next()) return SessionIdentity.UNKNOWN;
+                    if (id <= 0L || uuid == null || !SERVER_UUID.matcher(uuid).matches()
+                            || user == null || user.isEmpty() || uptime < 0L || boot <= 0L) {
+                        return SessionIdentity.UNKNOWN;
+                    }
+                    return new SessionIdentity(id, uuid.toLowerCase(Locale.ROOT), user, uptime, boot, returned);
+                }
+            } finally {
+                if (seam != null) seam.clear(statement);
+            }
+        } catch (SQLException | RuntimeException unavailable) {
+            return SessionIdentity.UNKNOWN;
+        }
+    }
+
+    /**
+     * R8 item 3: records a known identity in the live map under the physical connection, taken now while the
+     * lease is healthy; returns that physical key, or null when the identity is unknown or the unwrap failed.
+     */
+    private Connection recordLiveSessionIdentity(Connection connection, SessionIdentity identity) {
+        if (connection == null || identity == null || !identity.isKnown()) return null;
+        Connection physical;
+        try {
+            physical = connection.unwrap(Connection.class);
+        } catch (SQLException | RuntimeException unwrapFailure) {
+            return null;
+        }
+        if (physical == null) return null;
+        liveSessionIdentities.put(physical, identity);
+        return physical;
+    }
+
+    /**
+     * R8 item 3: a server session as read by {@link #SESSION_IDENTITY_SQL}, with the writer's monotonic time when
+     * the statement returned. {@link #UNKNOWN} when no valid identity was read.
+     */
+    protected record SessionIdentity(long connectionId, String serverUuid, String user, long uptimeSeconds,
+                                     long bootSeconds, long capturedNanos) {
+        public static final SessionIdentity UNKNOWN = new SessionIdentity(0L, null, null, -1L, 0L, 0L);
+
+        public boolean isKnown() {
+            return connectionId > 0L && serverUuid != null && user != null;
+        }
+    }
+
+    /** R8 [F7]: one end row of a unit as sent (its id, then the values the lookup compares). */
+    private record SentRow(long id, long server, long timestamp, long actionRef, int x, int y, int z) {}
+
+    /**
+     * R8 5a: what an uncertain writer attempt left for the resolver: its identity read at borrow, the physical key
+     * captured with it, the unclosed lease, the ids if INSERT ids came back, the two end rows as sent, and the time
+     * range of its rows.
+     */
+    private static final class UncertainAttempt {
+        private final SessionIdentity identity;
+        private final Connection physicalKey;
+        private final Connection lease;
+        private final boolean leaseMayHoldSlot;
+        private final boolean commitSent;
+        private final long[] ids;
+        private final SentRow first;
+        private final SentRow last;
+        private final long minTimestamp;
+        private final long maxTimestamp;
+        private boolean leaseClosed;
+
+        private UncertainAttempt(SessionIdentity identity, Connection physicalKey, Connection lease,
+                                 boolean leaseMayHoldSlot, boolean commitSent, long[] ids, SentRow first, SentRow last,
+                                 long minTimestamp, long maxTimestamp) {
+            this.identity = identity;
+            this.physicalKey = physicalKey;
+            this.lease = lease;
+            this.leaseMayHoldSlot = leaseMayHoldSlot;
+            this.commitSent = commitSent;
+            this.ids = ids;
+            this.first = first;
+            this.last = last;
+            this.minTimestamp = minTimestamp;
+            this.maxTimestamp = maxTimestamp;
+        }
+
+        private static UncertainAttempt of(SessionIdentity identity, Connection physicalKey, Connection lease,
+                                           boolean leaseMayHoldSlot, boolean commitSent, List<SchemaV1Row> rows,
+                                           long[] ids, RowRefs refs) {
+            long min = Long.MAX_VALUE;
+            long max = Long.MIN_VALUE;
+            for (SchemaV1Row row : rows) {
+                min = Math.min(min, row.timestamp());
+                max = Math.max(max, row.timestamp());
+            }
+            if (rows.isEmpty()) {
+                min = 0L;
+                max = 0L;
+            }
+            long[] sent = null;
+            SentRow first = null;
+            SentRow last = null;
+            if (ids != null && refs != null && ids.length == rows.size() && !rows.isEmpty()
+                    && refs.action().length == rows.size()) {
+                sent = ids.clone();
+                int end = rows.size() - 1;
+                first = new SentRow(sent[0], refs.server(), rows.get(0).timestamp(), refs.action()[0],
+                        rows.get(0).x(), rows.get(0).y(), rows.get(0).z());
+                last = new SentRow(sent[end], refs.server(), rows.get(end).timestamp(), refs.action()[end],
+                        rows.get(end).x(), rows.get(end).y(), rows.get(end).z());
+            }
+            return new UncertainAttempt(identity == null ? SessionIdentity.UNKNOWN : identity, physicalKey, lease,
+                    leaseMayHoldSlot, commitSent, sent, first, last, min, max);
+        }
+
+        /** Item 7: the rows, the id range or "no ids", and the time range. */
+        private String detail(int rows) {
+            long firstId = Long.MAX_VALUE;
+            long lastId = Long.MIN_VALUE;
+            if (ids != null) {
+                for (long id : ids) {
+                    firstId = Math.min(firstId, id);
+                    lastId = Math.max(lastId, id);
+                }
+            }
+            return rows + (rows == 1 ? " entry, " : " entries, ")
+                    + (ids == null || ids.length == 0 ? "no ids" : "ids " + firstId + "-" + lastId)
+                    + ", times " + minTimestamp + "-" + maxTimestamp;
+        }
+    }
+
+    /** R8 5a: a unit set aside without a gone-proof; owned by the writer thread. */
+    private static final class ParkedUnit {
+        private final List<PendingGroup> groups;
+        private final int rows;
+        private final UncertainAttempt attempt;
+        private final DropReason reason;
+        private long lastTryNanos;
+        /** 5d: the reference point of the next charge (parking, or the unit's last try). */
+        private long chargeFromNanos;
+        private long budgetUsedNanos;
+        private boolean reported;
+        /** 5g: past the lease limit; the writer takes no new unit while one is held. */
+        private boolean held;
+        /** A gone-proof was found (a partial lookup left it parked): later tries only look up. */
+        private boolean goneProven;
+        /** N3: proven gone and absent, waiting for its turn as the pass's active unit (no new try). */
+        private boolean provenAbsent;
+
+        private ParkedUnit(List<PendingGroup> groups, int rows, UncertainAttempt attempt, DropReason reason,
+                           long now) {
+            this.groups = groups;
+            this.rows = rows;
+            this.attempt = attempt;
+            this.reason = reason;
+            this.lastTryNanos = now;
+            this.chargeFromNanos = now;
+        }
+    }
+
+    /** R8 item 4: how one proof try ended. */
+    private enum ProofOutcome { NO_PROOF, GONE_PRESENT, GONE_ABSENT }
+
+    /**
+     * R8 item 4: one proof try. {@code reached}: false when the borrow, the resolver's own capture or a later
+     * statement met an 08xxx state or a timeout, or a stop came between steps (5c ends the pass's tries and 5d
+     * charges nothing); {@code gone}: the old session was proven gone (also when the lookup was partial).
+     */
+    private record ProofTry(ProofOutcome outcome, boolean reached, boolean gone) {
+        private static final ProofTry NOT_REACHED = new ProofTry(ProofOutcome.NO_PROOF, false, false);
+        private static final ProofTry NO_PROOF = new ProofTry(ProofOutcome.NO_PROOF, true, false);
+    }
+
+    /** The resolver's work on its borrow, after its own capture succeeded. Never throws a checked exception. */
+    private interface ResolverWork {
+        void run(Connection connection, SessionIdentity own, NameStatements seam);
+    }
+
+    /**
+     * R8 item 4 "Stop and cancel" [F3]: one resolver borrow from the same pool on the writer thread, in auto-commit,
+     * as {@link #rereadSpoolPosition}: its own MutationScope, {@code activeWriteConnection} set and cleared, each
+     * statement registered after the forceWriterStop check that cancels. Step 1: the resolver's own identity,
+     * captured now, never cached. Returns false when the try did not reach the database (the borrow or that capture
+     * failed, or no time was left).
+     */
+    private boolean withResolverConnection(ResolverWork work) {
+        if (forceWriterStop || resolverTimeoutSeconds() < 1) return false;
+        MutationScope mutation = null;
+        Connection connection = null;
+        try {
+            mutation = beginMutation(MutationKind.AUDIT, writerShutdownDeadlineNanos);
+            connection = connection();
+            mutation.enterNative();
+            activeWriteConnection = connection;
+            Connection resolverConnection = connection;
+            NameStatements seam = new NameStatements() {
+                @Override
+                public void register(PreparedStatement statement) throws SQLException {
+                    if (forceWriterStop) activeWriteOperation.cancel();
+                    activeWriteOperation.register(statement, resolverConnection);
+                }
+
+                @Override
+                public void clear(PreparedStatement statement) {
+                    activeWriteOperation.clear(statement);
+                }
+            };
+            int timeoutSeconds = resolverTimeoutSeconds();
+            if (timeoutSeconds < 1 || forceWriterStop) return false;
+            SessionIdentity own = captureSessionIdentity(connection, seam, timeoutSeconds);
+            if (own == null || !own.isKnown()) return false;
+            recordLiveSessionIdentity(connection, own);
+            work.run(connection, own, seam);
+            return true;
+        } catch (SQLException | RuntimeException unavailable) {
+            return false;
+        } finally {
+            activeWriteConnection = null;
+            if (connection != null) {
+                try { connection.close(); } catch (SQLException | RuntimeException ignored) { /* pool-owned */ }
+            }
+            if (mutation != null) mutation.close();
+        }
+    }
+
+    /** R8 item 4: min(5 s, the whole seconds left to the shutdown deadline); below 1 no statement starts. */
+    private int resolverTimeoutSeconds() {
+        if (!writeShutdownRequested) return SESSION_IDENTITY_TIMEOUT_SECONDS;
+        long left = writerShutdownDeadlineNanos - System.nanoTime();
+        if (left <= 0L) return 0;
+        return (int) Math.min(SESSION_IDENTITY_TIMEOUT_SECONDS, TimeUnit.NANOSECONDS.toSeconds(left));
+    }
+
+    /** R8 item 4: the forceWriterStop and deadline check between steps; when either holds, no proof. */
+    private boolean resolverMustStop() {
+        return forceWriterStop || shutdownDeadlineExpired();
+    }
+
+    /** R8 5b step 3: the immediate proof try on its own resolver borrow. */
+    private ProofTry immediateProofTry(UncertainAttempt attempt) {
+        ProofTry[] result = {ProofTry.NOT_REACHED};
+        boolean reached = withResolverConnection((connection, own, seam) ->
+                result[0] = proofTry(connection, own, seam, attempt, false));
+        if (!reached) return ProofTry.NOT_REACHED;
+        if (result[0].gone()) closeProvenLease(attempt);
+        return result[0];
+    }
+
+    /**
+     * R8 item 4 steps 2-4 on an open resolver connection whose own identity is {@code own}. Never sends a statement
+     * on the failed lease, and never reuses a snapshot from before the proof (each lookup is a new auto-commit
+     * statement). {@code goneAlready}: an earlier try proved the old session gone, so only the lookup runs after
+     * confirming the resolver is on the original server.
+     */
+    private ProofTry proofTry(Connection connection, SessionIdentity own, NameStatements seam,
+                              UncertainAttempt attempt, boolean goneAlready) {
+        if (resolverMustStop()) return ProofTry.NOT_REACHED;
+        SessionIdentity old = attempt.identity;
+        // Step 2: the lookup must reach the original server even when its old session is already proven gone.
+        if (!old.isKnown() || !own.isKnown() || !old.serverUuid().equals(own.serverUuid())) return ProofTry.NO_PROOF;
+        boolean gone = goneAlready;
+        if (gone) traceResolver("try old=" + old.connectionId() + " gone-already");
+        if (!gone) {
+            long elapsedSeconds = TimeUnit.NANOSECONDS.toSeconds(own.capturedNanos() - old.capturedNanos());
+            boolean bootMoved = Math.abs(own.bootSeconds() - old.bootSeconds()) >= 2L;
+            boolean uptimeShowsRestart = own.uptimeSeconds() + 2L <= elapsedSeconds;
+            boolean usersEqual = old.user().equals(own.user());
+            traceResolver("try old=" + old.connectionId() + " own=" + own.connectionId() + " boot="
+                    + (bootMoved && uptimeShowsRestart ? "new" : bootMoved ? "moved" : "same"));
+            if (bootMoved && uptimeShowsRestart) {
+                // (a) and (b): a restart has ended the old session; no KILL.
+                gone = true;
+            } else if (bootMoved) {
+                // [F6] (a) without (b): the process-list read alone, no KILL (the new boot may have given the id
+                // to another session, which the live map does not cover).
+                int listed = sessionListed(connection, seam, old.connectionId());
+                if (listed == LIST_UNREACHED) return ProofTry.NOT_REACHED;
+                if (listed != 0 || !usersEqual) return ProofTry.NO_PROOF;
+                gone = true;
+            } else {
+                // Same boot (a difference of 0 or 1): the KILL path. A refusal is never a proof of gone.
+                if (old.connectionId() == own.connectionId() || liveSessionRefuses(attempt, own)) {
+                    traceResolver("refuse " + old.connectionId());
+                    return ProofTry.NO_PROOF;
+                }
+                if (resolverMustStop()) return ProofTry.NOT_REACHED;
+                int kill = killSession(connection, seam, old.connectionId());
+                if (kill == KILL_UNREACHED) return ProofTry.NOT_REACHED;
+                if (kill == KILL_NO_PROOF) return ProofTry.NO_PROOF;
+                if (kill == KILL_UNKNOWN_THREAD) {
+                    gone = true;
+                } else {
+                    for (int read = 0; read < KILL_FOLLOW_UP_READS && !gone; read++) {
+                        if (read > 0 && !pauseResolver(KILL_FOLLOW_UP_PAUSE_MILLIS)) return ProofTry.NOT_REACHED;
+                        int listed = sessionListed(connection, seam, old.connectionId());
+                        if (listed == LIST_UNREACHED) return ProofTry.NOT_REACHED;
+                        if (listed == LIST_FAILED) return ProofTry.NO_PROOF;
+                        if (listed == 0) {
+                            // A non-admin user sees only its own threads [R8-5].
+                            if (!usersEqual) return ProofTry.NO_PROOF;
+                            gone = true;
+                        }
+                    }
+                    if (!gone) return ProofTry.NO_PROOF;
+                }
+            }
+        }
+        traceResolver("gone " + attempt.identity.connectionId());
+        if (resolverMustStop()) return new ProofTry(ProofOutcome.NO_PROOF, false, true);
+        // Step 4: the lookup, after gone. With no ids [R8-3] the gone-proof alone allows the resend.
+        if (attempt.ids == null) {
+            traceResolver("lookup no-ids");
+            return new ProofTry(ProofOutcome.GONE_ABSENT, true, true);
+        }
+        ProofTry lookup = lookUpUnit(connection, seam, attempt);
+        traceResolver("lookup " + (lookup.outcome() == ProofOutcome.GONE_PRESENT ? "present"
+                : lookup.outcome() == ProofOutcome.GONE_ABSENT ? "absent" : lookup.reached() ? "partial" : "unreached"));
+        return lookup;
+    }
+
+    /**
+     * R8 tests only: receives one line per resolver step ("try old=A own=B boot=same|moved|new", "refuse A",
+     * "kill A -> killed|1094|1095|error|unreached", "list A -> n", "gone A", "lookup present|absent|partial|...").
+     * Null in production.
+     */
+    volatile Consumer<String> resolverTraceForTest;
+
+    private void traceResolver(String event) {
+        Consumer<String> trace = resolverTraceForTest;
+        if (trace != null) trace.accept(event);
+    }
+
+    private static final int KILL_KILLED = 0;
+    private static final int KILL_UNKNOWN_THREAD = 1;
+    private static final int KILL_NO_PROOF = 2;
+    private static final int KILL_UNREACHED = 3;
+    private static final int LIST_FAILED = -1;
+    private static final int LIST_UNREACHED = -2;
+
+    /**
+     * R8 item 4 step 3: {@code KILL CONNECTION <id>}, the id a validated long from the old identity (never bound,
+     * never text read back). 1094: gone; success: killed (the caller reads the list); 1095 or any other error: no
+     * proof; an 08xxx state or a timeout: the try did not reach the database.
+     */
+    private int killSession(Connection connection, NameStatements seam, long id) {
+        int result = killSessionOnce(connection, seam, id);
+        String outcome = switch (result) {
+            case KILL_KILLED -> "killed";
+            case KILL_UNKNOWN_THREAD -> "1094";
+            case KILL_UNREACHED -> "unreached";
+            default -> "no-proof";
+        };
+        traceResolver("kill " + id + " -> " + outcome);
+        return result;
+    }
+
+    private int killSessionOnce(Connection connection, NameStatements seam, long id) {
+        int timeoutSeconds = resolverTimeoutSeconds();
+        if (timeoutSeconds < 1 || forceWriterStop) return KILL_UNREACHED;
+        try (PreparedStatement statement = connection.prepareStatement("KILL CONNECTION " + id)) {
+            try {
+                seam.register(statement);
+                statement.setQueryTimeout(timeoutSeconds);
+                statement.execute();
+                return KILL_KILLED;
+            } finally {
+                seam.clear(statement);
+            }
+        } catch (SQLException failure) {
+            if (failure.getErrorCode() == ER_NO_SUCH_THREAD) return KILL_UNKNOWN_THREAD;
+            if (failure.getErrorCode() == ER_KILL_DENIED) return KILL_NO_PROOF;
+            return resolverConnectionFailed(failure) ? KILL_UNREACHED : KILL_NO_PROOF;
+        } catch (RuntimeException failure) {
+            return KILL_NO_PROOF;
+        }
+    }
+
+    /**
+     * R8 item 4: {@code SELECT COUNT(*) FROM performance_schema.processlist WHERE ID = <id>}. Returns 0 (not
+     * listed), 1 (listed), {@link #LIST_FAILED} (no proof) or {@link #LIST_UNREACHED} (an 08xxx state or a
+     * timeout).
+     */
+    private int sessionListed(Connection connection, NameStatements seam, long id) {
+        int listed;
+        try {
+            long count = resolverCount(connection, seam,
+                    "SELECT COUNT(*) FROM performance_schema.processlist WHERE ID = " + id);
+            listed = count == 0L ? 0 : 1;
+        } catch (SQLException failure) {
+            listed = resolverConnectionFailed(failure) ? LIST_UNREACHED : LIST_FAILED;
+        } catch (RuntimeException failure) {
+            listed = LIST_FAILED;
+        }
+        traceResolver("list " + id + " -> " + listed);
+        return listed;
+    }
+
+    /** One resolver statement that answers a single count, registered for cancellation, with the resolver timeout. */
+    private long resolverCount(Connection connection, NameStatements seam, String sql) throws SQLException {
+        int timeoutSeconds = resolverTimeoutSeconds();
+        if (timeoutSeconds < 1 || forceWriterStop) {
+            throw new SQLTimeoutException("EventTrail resolver has no time left before the shutdown deadline");
+        }
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            try {
+                seam.register(statement);
+                statement.setQueryTimeout(timeoutSeconds);
+                try (ResultSet result = statement.executeQuery()) {
+                    if (!result.next()) throw new SQLException("EventTrail resolver count returned no row");
+                    long count = result.getLong(1);
+                    if (result.wasNull()) throw new SQLException("EventTrail resolver count returned NULL");
+                    return count;
+                }
+            } finally {
+                seam.clear(statement);
+            }
+        }
+    }
+
+    /**
+     * R8 item 4 step 4 [F7] (decision 6): counts the unit's own ids and reads its two end rows, in new auto-commit
+     * statements after the gone-proof. Present: every own id is there and both end rows equal what was sent. Absent:
+     * none of the own ids is there. Anything else is a partial match: no proof, never resent, never counted written.
+     */
+    private ProofTry lookUpUnit(Connection connection, NameStatements seam, UncertainAttempt attempt) {
+        try {
+            long found = 0L;
+            long[] ids = attempt.ids;
+            for (int from = 0; from < ids.length; from += LOOKUP_IDS_PER_STATEMENT) {
+                int to = Math.min(ids.length, from + LOOKUP_IDS_PER_STATEMENT);
+                StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ").append(tableName())
+                        .append(" WHERE id IN (");
+                for (int index = from; index < to; index++) sql.append(index == from ? "" : ", ").append(ids[index]);
+                found += resolverCount(connection, seam, sql.append(')').toString());
+            }
+            if (found == 0L) return new ProofTry(ProofOutcome.GONE_ABSENT, true, true);
+            if (found != ids.length || attempt.first == null || attempt.last == null
+                    || !endRowsMatch(connection, seam, attempt)) {
+                return new ProofTry(ProofOutcome.NO_PROOF, true, true);
+            }
+            return new ProofTry(ProofOutcome.GONE_PRESENT, true, true);
+        } catch (SQLException failure) {
+            return new ProofTry(ProofOutcome.NO_PROOF, !resolverConnectionFailed(failure), true);
+        } catch (RuntimeException failure) {
+            return new ProofTry(ProofOutcome.NO_PROOF, true, true);
+        }
+    }
+
+    /** [F7]: both end rows' server, timestamp, action reference and position equal what the unit sent. */
+    private boolean endRowsMatch(Connection connection, NameStatements seam, UncertainAttempt attempt)
+            throws SQLException {
+        int timeoutSeconds = resolverTimeoutSeconds();
+        if (timeoutSeconds < 1 || forceWriterStop) {
+            throw new SQLTimeoutException("EventTrail resolver has no time left before the shutdown deadline");
+        }
+        String sql = "SELECT id, " + (usesServerIdColumn() ? "server_ref" : "0")
+                + ", timestamp, action_ref, pos_x, pos_y, pos_z FROM " + tableName()
+                + " WHERE id IN (" + attempt.first.id() + ", " + attempt.last.id() + ")";
+        Map<Long, SentRow> seen = new HashMap<>();
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            try {
+                seam.register(statement);
+                statement.setQueryTimeout(timeoutSeconds);
+                try (ResultSet result = statement.executeQuery()) {
+                    while (result.next()) {
+                        long id = result.getLong(1);
+                        seen.put(id, new SentRow(id, result.getLong(2), result.getLong(3), result.getLong(4),
+                                result.getInt(5), result.getInt(6), result.getInt(7)));
+                    }
+                }
+            } finally {
+                seam.clear(statement);
+            }
+        }
+        return sameRow(seen.get(attempt.first.id()), attempt.first) && sameRow(seen.get(attempt.last.id()), attempt.last);
+    }
+
+    private boolean sameRow(SentRow stored, SentRow sent) {
+        return stored != null && stored.id() == sent.id() && stored.timestamp() == sent.timestamp()
+                && stored.actionRef() == sent.actionRef() && stored.x() == sent.x() && stored.y() == sent.y()
+                && stored.z() == sent.z() && (!usesServerIdColumn() || stored.server() == sent.server());
+    }
+
+    /**
+     * R8 item 4 step 3 refusal (decision 9, N6): an id equal to a live-map identity's id, other than the failed
+     * attempt's own (by the physical key captured at borrow), with the same server uuid and a boot within 1 s of
+     * boot_now.
+     */
+    private boolean liveSessionRefuses(UncertainAttempt attempt, SessionIdentity own) {
+        long id = attempt.identity.connectionId();
+        synchronized (liveSessionIdentities) {
+            for (Map.Entry<Connection, SessionIdentity> entry : liveSessionIdentities.entrySet()) {
+                if (attempt.physicalKey != null && entry.getKey() == attempt.physicalKey) continue;
+                SessionIdentity live = entry.getValue();
+                if (live != null && live.connectionId() == id && own.serverUuid().equals(live.serverUuid())
+                        && Math.abs(live.bootSeconds() - own.bootSeconds()) <= 1L) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** An 08xxx state or a timeout: the try did not reach the database (5c ends the pass's tries). */
+    private static boolean resolverConnectionFailed(SQLException failure) {
+        String state = failure.getSQLState();
+        return failure instanceof SQLTimeoutException || (state != null && state.startsWith("08"))
+                || isConnectionFailure(failure);
+    }
+
+    /** The KILL follow-up pause; false when the writer must stop (no proof on this try). */
+    private boolean pauseResolver(long millis) {
+        if (resolverMustStop()) return false;
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            return false;
+        }
+        return !resolverMustStop();
+    }
+
+    /**
+     * R8 5g: after the gone-proof a logical close returns the slot. A SQLException or RuntimeException is logged at
+     * DEBUG (a close after eviction can throw); an Error propagates, as at the writer's own close.
+     */
+    private void closeProvenLease(UncertainAttempt attempt) {
+        if (attempt.leaseClosed || attempt.lease == null) return;
+        attempt.leaseClosed = true;
+        try {
+            attempt.lease.close();
+        } catch (SQLException | RuntimeException closeFailure) {
+            LOGGER.debug("EventTrail {} connection of a resolved unconfirmed save did not close cleanly ({})",
+                    getBackendName(), EventTrailDiagnostics.safeFailureSummary(closeFailure));
+        }
+    }
+
+    /** HikariCP 7.0.2 throws a plain SQLException from its own closed delegate, with no SQLState or vendor code. */
+    private static boolean isClosedHikariLease(Connection connection, SQLException failure) {
+        if (!(connection instanceof ProxyConnection proxy) || failure.getClass() != SQLException.class
+                || failure.getSQLState() != null || failure.getErrorCode() != 0
+                || failure.getCause() != null || failure.getNextException() != null
+                || !"Connection is closed".equals(failure.getMessage())) {
+            return false;
+        }
+        StackTraceElement[] trace = failure.getStackTrace();
+        if (trace.length == 0 || !"com.zaxxer.hikari.pool.ProxyConnection$ClosedConnection".equals(trace[0].getClassName())
+                || !"lambda$getClosedConnection$0".equals(trace[0].getMethodName())) {
+            return false;
+        }
+        try {
+            return proxy.isClosed();
+        } catch (SQLException unavailable) {
+            return false;
+        }
+    }
+
+    /**
+     * R8 5b: what the retry test gives with retry-safety taken as true: a pre-transaction closed Hikari lease,
+     * packet-limit transport failure, outage, lock wait, time limit or database-wide refusal, or a lost connection
+     * in the rollback unless the failure is a definite row refusal.
+     */
+    private boolean wouldRetryAsRetrySafe(BatchWriteFailure failure) {
+        return failure.closedHikariLease() || failure.packetLimitTransport() || isRetryableWriteFailure(failure.getCause())
+                || (failure.connectionLostBy() != null && !isDefiniteRowRefusal(failure.getCause()));
+    }
+
+    /**
+     * R8 5b step 6 and 5g: sets a unit without a gone-proof aside. Its groups move into the parked unit's own list
+     * and {@code unit} is cleared [F4]: the reservation moves with them and no counter changes. Past the lease limit
+     * the unit is held instead (the writer takes no new unit while one is held). Decision 8: publishes the
+     * observation; the retry clock is not reset.
+     */
+    private void parkUnit(List<PendingGroup> unit, int unitRows, UncertainAttempt attempt, boolean goneProven,
+                          DropReason reason) {
+        ParkedUnit parked = new ParkedUnit(new ArrayList<>(unit), unitRows, attempt, reason, System.nanoTime());
+        parked.goneProven = goneProven;
+        parked.held = !canPark(parked);
+        unit.clear();
+        parkedUnits.add(parked);
+        parkedRows.addAndGet(unitRows);
+        if (parked.held) logHeldUnit(parked);
+        // Decision 1: "retrying" stays true while any unit is parked.
+        retryingWrites.set(true);
+        publishWriteObservation();
+    }
+
+    /**
+     * R8 5g [F5]: at most {@code getMaximumPoolSize() - 1} uncertain leases that may still hold a slot (an eviction
+     * that threw), counting parked and held units with an unclosed lease and unclosed leases of unknown identity.
+     * A pool of 1 has a limit of 0. Parking can continue if no uncertain lease holds its sole slot.
+     */
+    private boolean canPark(ParkedUnit candidate) {
+        HikariDataSource source = dataSource;
+        if (source == null) return false;
+        int limit = source.getMaximumPoolSize() - 1;
+        int holding = unknownIdentityLeasesHoldingSlots;
+        for (ParkedUnit parked : parkedUnits) {
+            if (parked != candidate && parked.attempt.leaseMayHoldSlot && !parked.attempt.leaseClosed) holding++;
+        }
+        if (candidate.attempt.leaseMayHoldSlot && !candidate.attempt.leaseClosed) holding++;
+        return holding <= limit;
+    }
+
+    /** R8 5g: true while a unit is held past the lease limit; each call re-checks whether a held unit can park. */
+    private boolean heldUnitPresent() {
+        boolean held = false;
+        for (ParkedUnit parked : parkedUnits) {
+            if (parked.held && canPark(parked)) parked.held = false;
+            held |= parked.held;
+        }
+        return held;
+    }
+
+    /**
+     * R8 5c (decision 7): one pass of proof tries for every parked unit whose last try is at least
+     * {@link #parkedTrySpacingNanos()} old, on one resolver borrow, with at most {@link #RESOLVER_PASS_NANOS} of
+     * resolver time (a try started before that is completed; the rest wait for the next pass). The first try that
+     * does not reach the database ends the pass. Returns the unit proven gone and absent that becomes the pass's
+     * active unit (taken out of the list), or null. A unit keeps its absence proof until it can be selected;
+     * another unit still holding a slot past the lease limit keeps all resends waiting. Never starts a try after
+     * the deadline or a forced stop.
+     */
+    private ParkedUnit runParkedTries() {
+        ParkedUnit waiting = firstProvenAbsent();
+        if (waiting != null && !heldUnitPresent()) return unpark(waiting);
+        if (resolverMustStop()) return null;
+        long now = System.nanoTime();
+        List<ParkedUnit> due = new ArrayList<>();
+        for (ParkedUnit parked : parkedUnits) {
+            if (!parked.provenAbsent && now - parked.lastTryNanos >= parkedTrySpacingNanos()) due.add(parked);
+        }
+        if (due.isEmpty()) return null;
+        int[] next = {0};
+        boolean[] unreached = {false};
+        boolean reached = withResolverConnection((connection, own, seam) -> {
+            long passStart = System.nanoTime();
+            while (next[0] < due.size()) {
+                if (resolverMustStop()) break;
+                if (next[0] > 0 && System.nanoTime() - passStart >= RESOLVER_PASS_NANOS) break;
+                ParkedUnit parked = due.get(next[0]++);
+                long tryNanos = System.nanoTime();
+                parked.lastTryNanos = tryNanos;
+                ProofTry proof = proofTry(connection, own, seam, parked.attempt, parked.goneProven);
+                // 5d: a try that reached the database adds the time since the previous reference point; one that
+                // did not adds nothing and moves the reference point, so the gap before it is never charged.
+                if (proof.reached()) parked.budgetUsedNanos += Math.max(0L, tryNanos - parked.chargeFromNanos);
+                parked.chargeFromNanos = tryNanos;
+                if (proof.gone()) {
+                    parked.goneProven = true;
+                    closeProvenLease(parked.attempt);
+                }
+                if (proof.outcome() == ProofOutcome.GONE_PRESENT) {
+                    settleParkedWritten(parked);
+                } else if (proof.outcome() == ProofOutcome.GONE_ABSENT) {
+                    parked.provenAbsent = true;
+                } else if (parked.budgetUsedNanos >= inDoubtBudgetNanos() && !parked.reported) {
+                    parked.reported = true;
+                    logParkedInDoubt(parked);
+                }
+                if (!proof.reached()) {
+                    unreached[0] = true;
+                    break;
+                }
+            }
+        });
+        if (!reached || unreached[0]) {
+            // The database is not answering: the units this pass did not try count as tried without reaching it.
+            long after = System.nanoTime();
+            for (int index = next[0]; index < due.size(); index++) {
+                ParkedUnit parked = due.get(index);
+                parked.lastTryNanos = after;
+                parked.chargeFromNanos = after;
+            }
+        }
+        ParkedUnit proven = firstProvenAbsent();
+        return proven == null || heldUnitPresent() ? null : unpark(proven);
+    }
+
+    private ParkedUnit firstProvenAbsent() {
+        for (ParkedUnit parked : parkedUnits) {
+            if (parked.provenAbsent) return parked;
+        }
+        return null;
+    }
+
+    private ParkedUnit unpark(ParkedUnit parked) {
+        parkedUnits.remove(parked);
+        parkedRows.addAndGet(-parked.rows);
+        return parked;
+    }
+
+    /** R8 5e: gone-proof plus lookup present: WRITTEN, once; counts as a success for "retrying" (decision 1). */
+    private void settleParkedWritten(ParkedUnit parked) {
+        unpark(parked);
+        resolvePending(parked.groups, WriteResolution.WRITTEN);
+        markDatabaseSuccess();
+        logInDoubtFoundStored(parked.rows, parked.attempt);
+        clearRetryingUnlessParked();
+        publishWriteObservation();
+    }
+
+    /**
+     * R8 5f: resolve unproved parked/held units IN_DOUBT with their own ids. Return units already proved absent
+     * to the ordinary stop-staging path. Writer thread only.
+     */
+    private List<PendingGroup> resolveParkedUnitsInDoubtAtStop() {
+        List<PendingGroup> provenAbsent = new ArrayList<>();
+        while (!parkedUnits.isEmpty()) {
+            ParkedUnit parked = unpark(parkedUnits.get(0));
+            if (parked.provenAbsent) {
+                provenAbsent.addAll(parked.groups);
+            } else {
+                String detail = parked.attempt.detail(parked.rows);
+                resolvePending(parked.groups, WriteResolution.IN_DOUBT);
+                recordDroppedBatch(parked.rows, 1, parked.reason, "held in doubt at stop", detail);
+            }
+        }
+        return provenAbsent;
+    }
+
+    /** R8 5f [F2] [F9]: the active unit of an identity storage whose last attempt was uncertain: IN_DOUBT. */
+    private void resolveActiveUnitInDoubtAtStop(List<PendingGroup> activeBatch) {
+        int rows = rowCount(activeBatch);
+        UncertainAttempt attempt = activeUnitUncertain;
+        String detail = attempt == null ? rows + (rows == 1 ? " entry" : " entries") + ", no ids"
+                : attempt.detail(rows);
+        DropReason reason = attempt != null && attempt.commitSent ? DropReason.COMMIT_OUTCOME_UNKNOWN
+                : DropReason.CONNECTION_NOT_PROVEN_DISCARDED;
+        resolvePending(activeBatch, WriteResolution.IN_DOUBT);
+        activeUnitInDoubt = false;
+        activeUnitUncertain = null;
+        recordDroppedBatch(rows, 1, reason, "in doubt at stop", detail);
+    }
+
+    /** Decision 1: "retrying" clears only when no unit is parked. */
+    private void clearRetryingUnlessParked() {
+        if (parkedUnits.isEmpty()) retryingWrites.set(false);
+    }
+
+    /**
+     * C2 (landed discard): the SQLException handed to the landed discard: the batch failure when it is one, else
+     * the rollback failure when that is one, else a new one suppressed on the batch failure.
+     */
+    private static SQLException uncertainDiscardFailure(Throwable primary, Throwable rollbackFailure) {
+        if (primary instanceof SQLException sql) return sql;
+        if (rollbackFailure instanceof SQLException sql) return sql;
+        SQLException uncertain = new SQLException("EventTrail write connection state is uncertain");
+        addSuppressedFailure(primary, uncertain);
+        return uncertain;
+    }
+
+    /**
+     * R8 5g: an uncertain lease whose session could not be identified is aborted and evicted, then left unclosed,
+     * with one ERROR line per lease; one whose eviction threw counts against the lease limit from now on.
+     */
+    private void leaveUnidentifiedLease(boolean mayHoldSlot, boolean commitSent) {
+        if (mayHoldSlot) unknownIdentityLeasesHoldingSlots++;
+        LOGGER.error("EventTrail left one {} connection unclosed after {}: its database session could not be "
+                        + "identified, so it was aborted{} and is never used again; the batch is in doubt and never "
+                        + "sent again.",
+                getBackendName(), commitSent ? "a save whose commit outcome is unknown" : "a save that did not roll back",
+                mayHoldSlot ? " (the pool did not confirm its removal, so it may still hold a pool slot)"
+                        : " and removed from the pool");
+    }
+
+    /** R8 5g: one ERROR line when a unit is held past the lease limit. */
+    private void logHeldUnit(ParkedUnit parked) {
+        HikariDataSource source = dataSource;
+        LOGGER.error("EventTrail is holding {} accepted audit entr{} using {} storage after a save whose outcome is "
+                        + "unknown: too many unconfirmed connections may still hold pool slots (limit {}), so the "
+                        + "writer takes no new entries (they wait in memory or on disk, as in an outage) until a "
+                        + "pending check settles ({}).",
+                parked.rows, parked.rows == 1 ? "y" : "ies", getBackendName(),
+                source == null ? 0 : Math.max(0, source.getMaximumPoolSize() - 1), parked.attempt.detail(parked.rows));
+    }
+
+    /**
+     * R8 5d and item 7: the in-doubt line once the budget is used; the unit stays parked and its tries go on. Keeps
+     * the landed phrases, so the drop checks treat it as an in-doubt line.
+     */
+    private void logParkedInDoubt(ParkedUnit parked) {
+        LOGGER.error("EventTrail could not confirm persistence of {} accepted audit entr{} using {} storage yet. "
+                        + "The transaction outcome could not be proven safe to retry without risking duplicate rows. "
+                        + "The batch is held in doubt (may already be stored, never written twice) and checked again "
+                        + "every {} s: {}.",
+                parked.rows, parked.rows == 1 ? "y" : "ies", getBackendName(),
+                Math.max(1L, TimeUnit.NANOSECONDS.toSeconds(parkedTrySpacingNanos())),
+                parked.attempt.detail(parked.rows));
+    }
+
+    /** R8: an unconfirmed save that the lookup found stored (no resend). */
+    private void logInDoubtFoundStored(int rows, UncertainAttempt attempt) {
+        LOGGER.info("EventTrail confirmed that an unconfirmed {} save of {} accepted audit entr{} is stored in the "
+                        + "database; it is counted written once and not sent again ({}).",
+                getBackendName(), rows, rows == 1 ? "y" : "ies", attempt.detail(rows));
+    }
+
+    private static boolean isHikariPoolLease(Connection connection) {
+        return connection.getClass().getName().startsWith("com.zaxxer.hikari");
+    }
+
+    private static Throwable writeCleanupFailure(Throwable primary, Throwable cleanupFailure) {
+        if (primary == null) return cleanupFailure;
+        if (cleanupFailure instanceof VirtualMachineError && !(primary instanceof VirtualMachineError)) {
+            addWriteCleanupSuppressed(cleanupFailure, primary);
+            return cleanupFailure;
+        }
+        addWriteCleanupSuppressed(primary, cleanupFailure);
+        return primary;
+    }
+
+    private static void addWriteCleanupSuppressed(Throwable primary, Throwable other) {
+        if (!writeFailureLinked(primary, other) && !writeFailureLinked(other, primary)) {
+            addSuppressedFailure(primary, other);
+        }
+    }
+
+    /** A bounded identity walk treats an unexamined tail conservatively when considering a new suppression edge. */
+    private static boolean writeFailureLinked(Throwable root, Throwable target) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        ArrayDeque<Throwable> pending = new ArrayDeque<>();
+        pending.add(root);
+        while (!pending.isEmpty()) {
+            Throwable current = pending.removeFirst();
+            if (current == target) return true;
+            if (!seen.add(current)) continue;
+            if (seen.size() >= 64) return true;
+            if (current.getCause() != null) pending.addLast(current.getCause());
+            if (current instanceof SQLException sql && sql.getNextException() != null) {
+                pending.addLast(sql.getNextException());
+            }
+            for (Throwable suppressed : current.getSuppressed()) pending.addLast(suppressed);
+        }
+        return false;
+    }
+
     /** Seam: true when {@code connection} is a HikariCP proxy (the same class test HikariCP applies). */
     boolean takesPoolBranch(Connection connection) {
-        return connection.getClass().getName().startsWith("com.zaxxer.hikari");
+        return isHikariPoolLease(connection);
     }
 
     /**
@@ -4827,11 +5992,26 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * caller cannot count an unevicted proxy as discarded.
      */
     void evictFromPool(Connection connection) throws SQLException {
+        EvictionSeamForTest hook = evictFromPoolForTest;
+        if (hook != null) hook.beforeEviction(connection);
         HikariDataSource source = dataSource;
         if (source == null || source.isClosed()) {
             throw new SQLException("EventTrail pool closed; uncertain write connection not discarded");
         }
         source.evictConnection(connection);
+    }
+
+    /**
+     * R8 tests only (lead decision 1530b): test only; never set in production. When set, {@link #evictFromPool} runs
+     * it first: a throw refuses the eviction (the exception propagates as an eviction failure), a return lets the
+     * eviction go on. Null in production, where {@link #evictFromPool} evicts as before.
+     */
+    volatile EvictionSeamForTest evictFromPoolForTest;
+
+    /** R8 tests only: the {@link #evictFromPoolForTest} hook. */
+    @FunctionalInterface
+    interface EvictionSeamForTest {
+        void beforeEviction(Connection connection) throws SQLException;
     }
 
     /**
@@ -4923,6 +6103,12 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     successfulWriteBatches.incrementAndGet();
                 }
                 case PERMANENT_FAILED -> permanentFailedWrites.addAndGet(count);
+                case IN_DOUBT -> {
+                    // C1: inside permanentFailed (the landed figures) and in inDoubt, which every lost figure
+                    // subtracts.
+                    inDoubtWrites.addAndGet(count);
+                    permanentFailedWrites.addAndGet(count);
+                }
                 case SHUTDOWN_LOST -> shutdownLostWrites.addAndGet(count);
                 case SAVED_AT_STOP -> { /* counted by the spool (savedAtStop); now staged, then on disk */ }
             }
@@ -4933,17 +6119,6 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             // reference the batch after a subsequent unexpected failure.
             writes.clear();
         }
-    }
-
-    private int discardPendingAtShutdown(List<PendingGroup> activeBatch) {
-        // Counts rows: whole groups are discarded, never part of one.
-        int lost = activeBatch == null ? 0 : rowCount(activeBatch);
-        List<PendingGroup> queued = new ArrayList<>();
-        writeQueue.drainTo(queued);
-        lost += rowCount(queued);
-        if (activeBatch != null) resolvePending(activeBatch, WriteResolution.SHUTDOWN_LOST);
-        resolvePending(queued, WriteResolution.SHUTDOWN_LOST);
-        return lost;
     }
 
     private static long retainedBytes(List<PendingGroup> writes) {
@@ -5011,20 +6186,20 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         if (EventTrailDiagnostics.isTimeout(failure)) return true;
         for (Throwable current : EventTrailDiagnostics.failureChain(failure)) {
             if (current instanceof SQLTransientException || current instanceof SQLRecoverableException) return true;
-            if (current instanceof SQLException sql) {
-                String state = sql.getSQLState();
-                // 55P03: PostgreSQL lock_not_available (writer-01 2.4).
-                if (state != null && (state.startsWith("40") || state.startsWith("HYT") || state.equals("55P03"))) {
-                    return true;
-                }
-                if (sql.getErrorCode() == 5 || sql.getErrorCode() == 6) return true;
-                // No message text on the shared path: MySQL/PostgreSQL messages can carry the refused row's values
-                // (writer-01 review-01 MINOR-1); each backend's own lock rule is in the hook below.
-                if (isLockContentionWriteFailure(sql)) return true;
-                if (isDatabaseWideWriteRefusal(sql)) return true;
-            }
+            if (current instanceof SQLException sql && isRetryableWriteSqlCode(sql)) return true;
         }
         return false;
+    }
+
+    private boolean isRetryableWriteSqlCode(SQLException sql) {
+        String state = sql.getSQLState();
+        // 55P03: PostgreSQL lock_not_available (writer-01 2.4).
+        if (state != null && (state.startsWith("40") || state.startsWith("HYT") || state.equals("55P03"))) {
+            return true;
+        }
+        if (sql.getErrorCode() == 5 || sql.getErrorCode() == 6) return true;
+        // No message text on the shared path: MySQL/PostgreSQL messages can carry the refused row's values.
+        return isLockContentionWriteFailure(sql) || isDatabaseWideWriteRefusal(sql);
     }
 
     /**
@@ -5066,54 +6241,111 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         List<SchemaV1Row> rows = new ArrayList<>(entries.size());
         for (AuditRecord record : entries) rows.add(SchemaV1RowCodec.encode(record));
         List<List<String>> keys = thingKeysOf(rows);
+        PacketLimitTransportEvidence probeTransport = rows.size() > 1 ? new PacketLimitTransportEvidence() : null;
 
         try (AuxiliaryMutationOperation operation = admitAuxiliaryMutation();
-             MutationScope mutation = beginMutation(MutationKind.DIRECT_INSERT, Long.MAX_VALUE);
-             Connection connection = connection()) {
-            mutation.enterNative();
-            NameStatements seam = new NameStatements() {
-                @Override
-                public void register(PreparedStatement statement) throws SQLException {
-                    operation.statement.register(statement);
-                }
-
-                @Override
-                public void clear(PreparedStatement statement) {
-                    operation.statement.clear(statement);
-                }
-            };
-            // Ids addendum B.2: the names step, committed on its own before the row transaction.
-            Map<String, Long> nameIds = hasThingKeys(keys)
-                    ? resolveNameIds(connection, distinctKeys(keys), seam, writeQueryTimeoutSeconds()) : Map.of();
-            // DB size A: the list step, committed on its own before the row transaction.
-            RowRefs refs = resolveRowRefs(connection, rows, seam, writeQueryTimeoutSeconds());
-            boolean oldAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
+             MutationScope mutation = beginMutation(MutationKind.DIRECT_INSERT, Long.MAX_VALUE)) {
+            HikariDataSource owner = dataSource;
+            Connection connection = connection(owner);
+            boolean oldAutoCommit = false;
+            boolean autoCommitOff = false;
+            boolean transactionMayBeActive = false;
+            Throwable writeFailure = null;
             try {
+                mutation.enterNative();
+                NameStatements seam = new NameStatements() {
+                    @Override
+                    public void register(PreparedStatement statement) throws SQLException {
+                        operation.statement.register(statement);
+                    }
+
+                    @Override
+                    public void clear(PreparedStatement statement) {
+                        operation.statement.clear(statement);
+                    }
+                };
+                // R8 item 3: the identity right after the borrow, for the resolver's KILL refusal (live map) only.
+                recordLiveSessionIdentity(connection,
+                        captureSessionIdentity(connection, seam, SESSION_IDENTITY_TIMEOUT_SECONDS));
+                // Ids addendum B.2: the names step, committed on its own before the row transaction.
+                Map<String, Long> nameIds = hasThingKeys(keys)
+                        ? resolveNameIds(connection, distinctKeys(keys), seam, writeQueryTimeoutSeconds()) : Map.of();
+                // DB size A: the list step, committed on its own before the row transaction.
+                RowRefs refs = resolveRowRefs(connection, rows, seam, writeQueryTimeoutSeconds());
+                oldAutoCommit = connection.getAutoCommit();
+                // A failed switch can leave the connection in transaction mode.
+                transactionMayBeActive = true;
+                connection.setAutoCommit(false);
+                autoCommitOff = true;
                 int timeoutSeconds = writeQueryTimeoutSeconds();
                 for (int from = 0; from < rows.size(); from += DIRECT_INSERT_CHUNK_ROWS) {
                     int to = Math.min(rows.size(), from + DIRECT_INSERT_CHUNK_ROWS);
                     List<SchemaV1Row> part = rows.subList(from, to);
                     List<List<String>> partKeys = keys.subList(from, to);
                     long[] ids = insertLogRowParts(connection, part, refs.slice(from, to), seam, statement -> null,
-                            timeoutSeconds);
+                            timeoutSeconds, probeTransport);
                     if (!hasThingKeys(partKeys)) continue;
                     insertThingKeys(connection, part, partKeys, nameIds, ids, seam, timeoutSeconds);
                 }
                 connection.commit();
+                transactionMayBeActive = false;
                 markDatabaseSuccess();
-            } catch (SQLException | RuntimeException e) {
-                // No row may commit without its keys: roll back whatever failed, checked or not.
-                try {
-                    connection.rollback();
-                } catch (SQLException rollbackFailure) {
-                    e.addSuppressed(rollbackFailure);
+            } catch (SQLException | RuntimeException | Error failure) {
+                writeFailure = failure;
+                if (probeTransport != null && probeTransport.failure == failure && probeTransport.outage) {
+                    forgetCachedIds();
                 }
-                throw e;
+                // No row may commit without its keys: roll back whatever failed, checked or not.
+                if (transactionMayBeActive && autoCommitOff) {
+                    try {
+                        connection.rollback();
+                        transactionMayBeActive = false;
+                    } catch (SQLException | RuntimeException | Error rollbackFailure) {
+                        writeFailure = writeCleanupFailure(failure, rollbackFailure);
+                    }
+                }
+                if (writeFailure instanceof VirtualMachineError fatal) throw fatal;
+                throw failure;
             } finally {
-                connection.setAutoCommit(oldAutoCommit);
+                if (transactionMayBeActive) {
+                    // Enabling auto-commit could commit pending rows. Do not return this lease to the pool.
+                    discardDirectInsertConnection(owner, connection, writeFailure);
+                } else {
+                    releaseDirectInsertConnection(owner, connection, autoCommitOff, oldAutoCommit, writeFailure);
+                }
             }
         }
+    }
+
+    private void releaseDirectInsertConnection(HikariDataSource owner, Connection connection, boolean restoreAutoCommit,
+                                               boolean oldAutoCommit, Throwable writeFailure) throws SQLException {
+        if (restoreAutoCommit) {
+            try {
+                connection.setAutoCommit(oldAutoCommit);
+            } catch (SQLException | RuntimeException | Error restoreFailure) {
+                Throwable failure = writeCleanupFailure(writeFailure, restoreFailure);
+                discardDirectInsertConnection(owner, connection, failure);
+                if (failure instanceof VirtualMachineError fatal) throw fatal;
+                if (writeFailure == null) throw restoreFailure;
+                return;
+            }
+        }
+        try {
+            connection.close();
+        } catch (SQLException | RuntimeException | Error closeFailure) {
+            Throwable failure = writeCleanupFailure(writeFailure, closeFailure);
+            if (failure instanceof VirtualMachineError fatal) throw fatal;
+            if (writeFailure == null) throw closeFailure;
+        }
+    }
+
+    /**
+     * R8 item 8 (5g, N7): abort (unless the backend delegates retirement to its owner), then one eviction; never a
+     * logical close, even with a known identity (the direct path has no resolver), and the reference is dropped.
+     */
+    private void discardDirectInsertConnection(HikariDataSource owner, Connection connection, Throwable failure) {
+        LeaseDiscard discard = discardWriteLease(connection, failure, abortBeforeWriteOwnerEviction());
+        if (discard.failure() instanceof VirtualMachineError fatal) throw fatal;
     }
 
     /** Rows per log INSERT batch of {@link #insertEntriesBatch} (all chunks commit in one transaction). */
@@ -5207,40 +6439,69 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * the statement is registered with {@code seam} like any other, and a refused registration propagates.
      */
     final long sessionPacketLimit(Connection connection, NameStatements seam, int timeoutSeconds) throws SQLException {
+        return sessionPacketLimit(connection, seam, timeoutSeconds, null);
+    }
+
+    private long sessionPacketLimit(Connection connection, NameStatements seam, int timeoutSeconds,
+                                    PacketLimitTransportEvidence evidence) throws SQLException {
         String sql = packetLimitSql();
         if (sql == null) return -1L;
-        List<SQLException> failures = new ArrayList<>(2);
         PreparedStatement statement;
         try {
             statement = connection.prepareStatement(sql);
         } catch (SQLException failure) {
-            failures.add(failure);
-            return packetLimitUnread(failures);
+            return packetLimitUnread(List.of(failure), null, evidence);
         }
+        List<Throwable> failures = new ArrayList<>(4);
+        Throwable registrationFailure = null;
         long limit = -1L;
         try {
-            seam.register(statement);
             try {
-                statement.setQueryTimeout(timeoutSeconds);
-                try (ResultSet result = statement.executeQuery()) {
-                    if (result.next()) {
-                        long value = result.getLong(1);
-                        if (!result.wasNull()) limit = value;
-                    }
-                }
-            } catch (SQLException failure) {
-                failures.add(failure); // includes a failed ResultSet close
+                seam.register(statement);
+            } catch (SQLException | RuntimeException | Error failure) {
+                registrationFailure = failure;
+                failures.add(failure);
+            }
+            if (registrationFailure == null) {
+                limit = readPacketLimit(statement, timeoutSeconds, failures);
             }
         } finally {
-            seam.clear(statement);
+            try {
+                seam.clear(statement);
+            } catch (RuntimeException | Error failure) {
+                failures.add(failure);
+            }
             try {
                 statement.close();
-            } catch (SQLException closeFailure) {
-                failures.add(closeFailure);
+            } catch (SQLException | RuntimeException | Error failure) {
+                failures.add(failure);
             }
         }
         if (failures.isEmpty() && limit > 0L) return limit;
-        return packetLimitUnread(failures);
+        return packetLimitUnread(failures, registrationFailure, evidence);
+    }
+
+    private long readPacketLimit(PreparedStatement statement, int timeoutSeconds, List<Throwable> failures) {
+        ResultSet result = null;
+        try {
+            statement.setQueryTimeout(timeoutSeconds);
+            result = statement.executeQuery();
+            if (!result.next()) return -1L;
+            long limit = result.getLong(1);
+            return result.wasNull() ? -1L : limit;
+        } catch (SQLException | RuntimeException | Error failure) {
+            failures.add(failure);
+            return -1L;
+        } finally {
+            if (result != null) {
+                try {
+                    result.close();
+                } catch (SQLException | RuntimeException | Error failure) {
+                    // Keep cleanup separate so transaction-ending SQL remains visible to the writer.
+                    failures.add(failure);
+                }
+            }
+        }
     }
 
     /**
@@ -5258,18 +6519,161 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         return false;
     }
 
-    /** Throws the first failure that ends the write (the others suppressed on it); else notes the unread limit, -1. */
-    private long packetLimitUnread(List<SQLException> failures) throws SQLException {
-        for (SQLException failure : failures) {
-            if (packetLimitReadEndsTheWrite(failure)) {
-                for (SQLException other : failures) {
-                    if (other != failure) failure.addSuppressed(other);
-                }
-                throw failure;
+    private long packetLimitUnread(List<Throwable> failures, Throwable registrationFailure,
+                                   PacketLimitTransportEvidence evidence) throws SQLException {
+        Throwable primary = packetLimitFailureToThrow(failures, registrationFailure);
+        if (primary != null) {
+            if (primary instanceof SQLException sql && registrationFailure == null && evidence != null) {
+                recordPacketLimitTransportEvidence(sql, evidence);
+            }
+            retainPacketLimitFailures(primary, failures);
+            if (primary instanceof SQLException sql) throw sql;
+            if (primary instanceof RuntimeException unchecked) throw unchecked;
+            throw (Error) primary;
+        }
+        notePacketLimitUnread(failures.isEmpty() ? null : (SQLException) failures.get(0));
+        return -1L;
+    }
+
+    private Throwable packetLimitFailureToThrow(List<Throwable> failures, Throwable registrationFailure) {
+        SQLException firstTerminal = null;
+        Throwable firstUnchecked = null;
+        boolean complete = true;
+        for (Throwable failure : failures) {
+            PacketLimitFailureScan scan = new PacketLimitFailureScan(failure);
+            // A fatal VM failure must still escape through the writer's terminal path.
+            for (Throwable link : scan.links) {
+                if (link instanceof VirtualMachineError) return link;
+            }
+            if (firstTerminal == null) firstTerminal = terminalPacketLimitFailure(scan);
+            if (firstUnchecked == null && !(failure instanceof SQLException)) firstUnchecked = failure;
+            complete &= scan.complete;
+        }
+        if (registrationFailure != null) return registrationFailure;
+        if (firstTerminal != null) return firstTerminal;
+        if (firstUnchecked != null) return firstUnchecked;
+        // A cycle or a traversal limit leaves the transaction outcome unknown. Stop before any INSERT.
+        return complete ? null : failures.get(0);
+    }
+
+    private SQLException terminalPacketLimitFailure(PacketLimitFailureScan scan) {
+        // Classify individual SQL nodes first so the exact terminal exception is selected.
+        for (Throwable link : scan.links) {
+            if (link instanceof SQLException sql && isTerminalPacketLimitSqlNode(sql)) return sql;
+        }
+
+        if (!scan.complete) return null;
+
+        // Keep the existing classification of a socket failure or timeout wrapped by a SQLException.
+        SQLException firstSql = null;
+        boolean terminalNonSql = false;
+        for (Throwable link : scan.links) {
+            if (link instanceof SQLException sql) {
+                if (firstSql == null) firstSql = sql;
+                if (packetLimitReadEndsTheWrite(sql)) return sql;
+            } else if (EventTrailDiagnostics.isTimeout(link) || isConnectionFailure(link)) {
+                terminalNonSql = true;
             }
         }
-        notePacketLimitUnread(failures.isEmpty() ? null : failures.get(0));
-        return -1L;
+        return terminalNonSql ? firstSql : null;
+    }
+
+    private boolean isTerminalPacketLimitSqlNode(SQLException sql) {
+        if (sql instanceof SQLTransientException || sql instanceof SQLRecoverableException
+                || sql instanceof SQLNonTransientConnectionException) return true;
+        String state = sql.getSQLState();
+        if (state != null && (state.startsWith("08") || state.startsWith("HYT") || state.equals("57014")
+                || state.equals("57P01") || state.equals("57P02") || state.equals("57P03"))) return true;
+        return isRetryableWriteSqlCode(sql);
+    }
+
+    private static void retainPacketLimitFailures(Throwable primary, List<Throwable> failures) {
+        for (Throwable failure : failures) {
+            PacketLimitFailureScan primaryScan = new PacketLimitFailureScan(primary);
+            if (primaryScan.visits.containsKey(failure)) continue;
+            PacketLimitFailureScan otherScan = new PacketLimitFailureScan(failure);
+            if (!primaryScan.complete || !otherScan.complete || otherScan.visits.containsKey(primary)) {
+                // A local SQL failure can already point to the terminal SQL selected above. Preserve its
+                // diagnostic without linking it back into that graph or copying driver message text.
+                addSuppressedFailure(primary, packetLimitFailureDiagnostic(failure));
+            } else {
+                addSuppressedFailure(primary, failure);
+            }
+        }
+    }
+
+    private static SQLException packetLimitFailureDiagnostic(Throwable failure) {
+        String summary = "Additional packet-limit probe failure (" + EventTrailDiagnostics.safeFailureSummary(failure);
+        if (failure instanceof SQLException sql) {
+            String state = sql.getSQLState();
+            if (state != null && !state.matches("[A-Za-z0-9]{5}")) state = null;
+            return new SQLException(summary + ", code " + sql.getErrorCode() + ")", state, sql.getErrorCode());
+        }
+        return new SQLException(summary + ")");
+    }
+
+    private static final class PacketLimitTransportEvidence {
+        private SQLException failure;
+        private boolean outage;
+    }
+
+    private static void recordPacketLimitTransportEvidence(SQLException failure, PacketLimitTransportEvidence evidence) {
+        // A retryable SQL state can still hide a socket outage in its suppressed exceptions.
+        PacketLimitFailureScan scan = new PacketLimitFailureScan(failure);
+        if (!scan.complete) return;
+        for (Throwable link : scan.links) {
+            if (link instanceof SocketException || link instanceof TimeoutException) {
+                evidence.failure = failure;
+                evidence.outage |= link instanceof SocketException;
+            }
+        }
+    }
+
+    private static final class PacketLimitFailureScan {
+        private static final int MAX_NODES = EventTrailDiagnostics.MAX_FAILURE_CHAIN_LINKS;
+        private static final int MAX_EDGES = 4 * MAX_NODES;
+        private final IdentityHashMap<Throwable, Boolean> visits = new IdentityHashMap<>();
+        private final List<Throwable> links = new ArrayList<>();
+        private int edgesLeft = MAX_EDGES;
+        private boolean complete = true;
+
+        PacketLimitFailureScan(Throwable failure) {
+            visit(failure, 0);
+        }
+
+        private void visit(Throwable failure, int depth) {
+            Boolean active = visits.get(failure);
+            if (active != null) {
+                if (active) complete = false; // An active-path revisit is a cycle, not a shared acyclic link.
+                return;
+            }
+            if (depth >= MAX_NODES || links.size() >= MAX_NODES) {
+                complete = false;
+                return;
+            }
+            visits.put(failure, true);
+            links.add(failure);
+            follow(failure.getCause(), depth);
+            if (failure instanceof SQLException sql) follow(sql.getNextException(), depth);
+            for (Throwable suppressed : failure.getSuppressed()) {
+                if (edgesLeft == 0) {
+                    complete = false;
+                    break;
+                }
+                follow(suppressed, depth);
+            }
+            visits.put(failure, false);
+        }
+
+        private void follow(Throwable link, int depth) {
+            if (link == null) return;
+            if (edgesLeft == 0) {
+                complete = false;
+                return;
+            }
+            edgesLeft--;
+            visit(link, depth + 1);
+        }
     }
 
     private void notePacketLimitUnread(SQLException failure) {
@@ -5334,11 +6738,11 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      */
     private long[] insertLogRowParts(Connection connection, List<SchemaV1Row> rows, RowRefs refs, NameStatements seam,
                                      Function<PreparedStatement, JdbcShutdownDiagnostics.Execution> execution,
-                                     int timeoutSeconds) throws SQLException {
+                                     int timeoutSeconds, PacketLimitTransportEvidence evidence) throws SQLException {
         long[] ids = new long[rows.size()];
         long budget = MULTI_ROW_INSERT_MAX_BYTES;
         if (multiRowLogInsert() && rows.size() > 1) {
-            budget = multiRowPartBudget(sessionPacketLimit(connection, seam, timeoutSeconds));
+            budget = multiRowPartBudget(sessionPacketLimit(connection, seam, timeoutSeconds, evidence));
         }
         for (int[] part : logInsertParts(rows, budget)) {
             boolean whole = part[0] == 0 && part[1] == rows.size();
@@ -5386,7 +6790,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             try {
                 connection.setAutoCommit(false);
                 restoreAutoCommit = true;
-                long[] ids = insertLogRowParts(connection, rows, refs, none, statement -> null, timeoutSeconds);
+                long[] ids = insertLogRowParts(connection, rows, refs, none, statement -> null, timeoutSeconds, null);
                 connection.commit();
                 return ids;
             } catch (SQLException | RuntimeException | Error failure) {
@@ -8108,6 +9512,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * (permanentFailed) are updated by resolvePending as before.
      */
     private void recordDroppedBatch(int rows, int attempts, DropReason reason, String diagnostic) {
+        recordDroppedBatch(rows, attempts, reason, diagnostic, null);
+    }
+
+    /**
+     * R8 item 7: as above, with {@code uncertainDetail} (rows, the id range or "no ids", and the time range) for a
+     * batch whose rows may still be in the database; null for none.
+     */
+    private void recordDroppedBatch(int rows, int attempts, DropReason reason, String diagnostic,
+                                    String uncertainDetail) {
         DroppedBatchLine line;
         synchronized (droppedBatchLog) {
             DroppedBatchLog log = droppedBatchLog;
@@ -8118,6 +9531,13 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 log.diagnostics.add(diagnostic);
             } else {
                 log.diagnosticsOmitted++;
+            }
+            if (uncertainDetail != null) {
+                if (log.uncertainDetails.size() < MAX_DROP_LINE_DIAGNOSTICS) {
+                    log.uncertainDetails.add(uncertainDetail);
+                } else {
+                    log.uncertainDetailsOmitted++;
+                }
             }
             log.lastAttempts = attempts;
             line = takeDroppedBatchLineIfDue(false);
@@ -8149,7 +9569,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 || now - log.lastLineMillis >= DROPPED_BATCH_LOG_INTERVAL_MILLIS;
         if (!due) return null;
         DroppedBatchLine line = new DroppedBatchLine(log.rows, log.batches, log.batchesByReason.clone(),
-                List.copyOf(log.diagnostics), log.diagnosticsOmitted, log.lastAttempts);
+                List.copyOf(log.diagnostics), log.diagnosticsOmitted, log.lastAttempts,
+                List.copyOf(log.uncertainDetails), log.uncertainDetailsOmitted);
         log.lineWritten = true;
         log.lastLineMillis = now;
         log.rows = 0L;
@@ -8157,6 +9578,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         java.util.Arrays.fill(log.batchesByReason, 0L);
         log.diagnostics.clear();
         log.diagnosticsOmitted = 0L;
+        log.uncertainDetails.clear();
+        log.uncertainDetailsOmitted = 0L;
         return line;
     }
 
@@ -8172,12 +9595,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         String inDoubt = notRetrySafe
                 ? " The transaction outcome could not be proven safe to retry without risking duplicate rows."
                 : "";
+        // R8 item 7: after the landed texts, never in place of them.
+        String uncertain = line.uncertainDetails().isEmpty() ? ""
+                : " In doubt (may already be stored, never written twice): " + String.join("; ", line.uncertainDetails())
+                + (line.uncertainDetailsOmitted() == 0L ? ""
+                        : " (and " + line.uncertainDetailsOmitted() + " more batch(es))") + ".";
+        if (!uncertain.isEmpty()) {
+            logInDoubtDroppedBatchLine(line, inDoubt, uncertain);
+            return;
+        }
         if (line.batches() == 1L) {
             LOGGER.error(
                     "EventTrail could not confirm persistence of {} accepted audit entr{} using {} storage after {} attempt(s). " +
-                            "The batch has been discarded to prevent an infinite write stall.{} Diagnostic: {}.",
+                            "The batch has been discarded to prevent an infinite write stall.{} Diagnostic: {}.{}",
                     line.rows(), line.rows() == 1L ? "y" : "ies", getBackendName(), line.lastAttempts(), inDoubt,
-                    line.diagnostics().isEmpty() ? "" : line.diagnostics().get(0));
+                    line.diagnostics().isEmpty() ? "" : line.diagnostics().get(0), uncertain);
             return;
         }
         StringBuilder reasons = new StringBuilder();
@@ -8191,12 +9623,48 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 "EventTrail could not confirm persistence of {} accepted audit entr{} in {} batches using {} storage " +
                         "since the previous such line. The batches have been discarded to prevent an infinite write " +
                         "stall.{} Reasons: {}. Diagnostics: {}{}. Permanently discarded without commit confirmation " +
-                        "since startup: {}.",
+                        "since startup: {}.{}{}",
                 line.rows(), line.rows() == 1L ? "y" : "ies", line.batches(), getBackendName(), inDoubt, reasons,
                 String.join(" | ", line.diagnostics()),
                 line.diagnosticsOmitted() == 0L ? ""
                         : " (and " + line.diagnosticsOmitted() + " more batch(es) with other diagnostics)",
-                permanentFailedWrites.get());
+                permanentFailedWrites.get(), uncertain,
+                inDoubtWrites.get() == 0L ? "" : " Of those, in doubt (may already be stored): " + inDoubtWrites.get() + ".");
+    }
+
+    /**
+     * The drop line when at least one of its batches is in doubt: those entries may already be stored and are not
+     * sent again, so this line never says the batch was discarded. Lines without an in-doubt batch keep the text
+     * above unchanged.
+     */
+    private void logInDoubtDroppedBatchLine(DroppedBatchLine line, String inDoubt, String uncertain) {
+        if (line.batches() == 1L) {
+            LOGGER.error(
+                    "EventTrail could not confirm persistence of {} accepted audit entr{} using {} storage after {} attempt(s). " +
+                            "The batch is not sent again, so it is never stored twice.{} Diagnostic: {}.{}",
+                    line.rows(), line.rows() == 1L ? "y" : "ies", getBackendName(), line.lastAttempts(), inDoubt,
+                    line.diagnostics().isEmpty() ? "" : line.diagnostics().get(0), uncertain);
+            return;
+        }
+        StringBuilder reasons = new StringBuilder();
+        for (DropReason reason : DropReason.values()) {
+            long count = line.batchesByReason()[reason.ordinal()];
+            if (count == 0L) continue;
+            if (reasons.length() > 0) reasons.append("; ");
+            reasons.append(reason == DropReason.CONNECTION_NOT_PROVEN_DISCARDED
+                            ? "uncertain connection not proven closed" : reason.text)
+                    .append(": ").append(count).append(count == 1L ? " batch" : " batches");
+        }
+        LOGGER.error(
+                "EventTrail could not confirm persistence of {} accepted audit entr{} in {} batches using {} storage " +
+                        "since the previous such line. These batches are not sent again, so none is stored twice.{} " +
+                        "Reasons: {}. Diagnostics: {}{}. Entries without commit confirmation since startup: {}.{}{}",
+                line.rows(), line.rows() == 1L ? "y" : "ies", line.batches(), getBackendName(), inDoubt, reasons,
+                String.join(" | ", line.diagnostics()),
+                line.diagnosticsOmitted() == 0L ? ""
+                        : " (and " + line.diagnosticsOmitted() + " more batch(es) with other diagnostics)",
+                permanentFailedWrites.get(), uncertain,
+                inDoubtWrites.get() == 0L ? "" : " Of those, in doubt (may already be stored): " + inDoubtWrites.get() + ".");
     }
 
     /**
@@ -8442,10 +9910,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                             "(accepted, not commit-confirmed; the writer may still report or commit them later; " +
                             "{} estimated payload bytes), " +
                             "{} discarded at shutdown without commit confirmation, {} permanently discarded without commit confirmation, " +
+                            "{}" +
                             "{} refused because the database writer had stopped or the storage was closing, " +
                             "rejected by count limit/payload limit/entry-size limit or failed own check: {}/{}/{}. Uncertain transactions may still have database rows.",
                     getBackendName(), stats.pending(), stats.pendingPayloadBytes(), stats.shutdownLost(),
-                    stats.permanentFailed(), stats.rejectedClosed(), stats.rejectedFull(), stats.rejectedPayload(),
+                    stats.discardedNotInDoubt(),
+                    // R8 (C1): in-doubt rows are never counted lost; they are named apart, only when there are any.
+                    stats.inDoubtWrites() == 0L ? ""
+                            : stats.inDoubtWrites() + " in doubt (may already be stored, never written twice), ",
+                    stats.rejectedClosed(), stats.rejectedFull(), stats.rejectedPayload(),
                     stats.rejectedOversized());
         }
     }
@@ -8713,7 +10186,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     retryingWrites.get(),
                     writer != null && writer.isAlive(),
                     acceptingWrites && (hasBufferCapacityHintLocked() || spoolHintLocked()),
-                    acceptingWrites);
+                    acceptingWrites,
+                    inDoubtWrites.get(),
+                    parkedRows.get());
         }
     }
 
@@ -8973,10 +10448,47 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             boolean retrying,
             boolean writerAlive,
             boolean capacityHintAvailable,
-            boolean acceptingWrites) {
+            boolean acceptingWrites,
+            // R8 (C1, C4): rows resolved in doubt since startup, also counted inside permanentFailed (they may
+            // already be stored, so they are never counted lost), and the rows set aside right now (a gauge).
+            long inDoubtWrites,
+            int parkedWrites) {
+        /** C4: the landed 19-component form; no in-doubt and no parked rows. */
+        public WriteBufferStats(
+                int capacity,
+                long payloadCapacityBytes,
+                long maxSingleEntryBytes,
+                int pending,
+                long pendingPayloadBytes,
+                long accepted,
+                long written,
+                long rejectedFull,
+                long rejectedPayload,
+                long rejectedOversized,
+                long rejectedClosed,
+                long permanentFailed,
+                long shutdownLost,
+                long successfulBatches,
+                long bufferFullErrorLogs,
+                boolean retrying,
+                boolean writerAlive,
+                boolean capacityHintAvailable,
+                boolean acceptingWrites) {
+            this(capacity, payloadCapacityBytes, maxSingleEntryBytes, pending, pendingPayloadBytes, accepted, written,
+                    rejectedFull, rejectedPayload, rejectedOversized, rejectedClosed, permanentFailed, shutdownLost,
+                    successfulBatches, bufferFullErrorLogs, retrying, writerAlive, capacityHintAvailable,
+                    acceptingWrites, 0L, 0);
+        }
+
+        /** C1: in-doubt rows stay inside permanentFailed but are never counted lost. */
         public long lostOrRejected() {
             return rejectedFull + rejectedPayload + rejectedOversized
-                    + permanentFailed + shutdownLost;
+                    + permanentFailed - inDoubtWrites + shutdownLost;
+        }
+
+        /** R8: rows discarded without commit confirmation that are not in doubt (permanentFailed minus in doubt). */
+        public long discardedNotInDoubt() {
+            return permanentFailed - inDoubtWrites;
         }
 
         public boolean saturated() {
@@ -9011,7 +10523,11 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     /** SAVED_AT_STOP: S2 (writer-spool design-02 6.8), moved into the spool's staging at the shutdown deadline. */
-    private enum WriteResolution { WRITTEN, PERMANENT_FAILED, SHUTDOWN_LOST, SAVED_AT_STOP }
+    private enum WriteResolution {
+        WRITTEN, PERMANENT_FAILED, SHUTDOWN_LOST, SAVED_AT_STOP,
+        /** R8 5e (C1): no proof either way; counted in permanentFailed and in inDoubt, never as lost. */
+        IN_DOUBT
+    }
 
     /** A spool unit's compare-and-set m -> n on its position row (design-01 7.2). */
     private record SpoolAdvance(String component, long from, long to) {}
@@ -9114,14 +10630,32 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
         /** writer-spool m-4 (design-02 6.7): the failure came from the position statement, not from a row. */
         private final boolean inAdvance;
+        private final boolean packetLimitTransport;
+        private final boolean closedHikariLease;
+        /**
+         * R8: set only for a writer unit on a storage with session identity whose attempt failed with an uncertain
+         * outcome (failed switch, failed rollback, or a commit whose outcome is unknown); null otherwise.
+         */
+        private UncertainAttempt uncertain;
 
         private BatchWriteFailure(SQLException cause, boolean retrySafe, SQLException connectionLostBy,
-                                  boolean commitSent, boolean inAdvance) {
+                                  boolean commitSent, boolean inAdvance, boolean packetLimitTransport,
+                                  boolean closedHikariLease) {
             super(cause);
             this.retrySafe = retrySafe;
             this.connectionLostBy = connectionLostBy;
             this.commitSent = commitSent;
             this.inAdvance = inAdvance;
+            this.packetLimitTransport = packetLimitTransport;
+            this.closedHikariLease = closedHikariLease;
+        }
+
+        private boolean closedHikariLease() {
+            return closedHikariLease;
+        }
+
+        private boolean packetLimitTransport() {
+            return packetLimitTransport;
         }
 
         private boolean inAdvance() {
@@ -9136,9 +10670,16 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             return commitSent;
         }
 
-        /** Non-null only for a retry-safe attempt (no commit sent) whose rollback failed with a connection outage. */
+        /**
+         * Non-null only for an attempt with no commit sent whose rollback failed with a connection outage: retry-safe
+         * on storages without session identity; on those with it (R8 5b step 5) whatever the retry-safety.
+         */
         private SQLException connectionLostBy() {
             return connectionLostBy;
+        }
+
+        private UncertainAttempt uncertain() {
+            return uncertain;
         }
 
         @Override
