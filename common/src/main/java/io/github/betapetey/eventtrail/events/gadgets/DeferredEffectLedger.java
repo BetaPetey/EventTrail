@@ -41,6 +41,15 @@ final class DeferredEffectLedger<T> {
         return true;
     }
 
+    /**
+     * Whether {@link #put} would refuse an entry of this actor and weight for want of room: the ledger's count, the
+     * actor's count or the byte budget is used up. Read after a refused put to tell a full ledger from any other
+     * refusal (an invalid value, a predicate that failed, an object already held).
+     */
+    synchronized boolean isFullFor(UUID actor, long weight) {
+        return entries.size() >= maximum || counts.getOrDefault(actor, 0) >= perActor || weight > byteBudget - bytes;
+    }
+
     synchronized T get(Object key) {
         Entry<T> entry = entries.get(key);
         if (entry == null) return null;

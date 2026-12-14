@@ -14,13 +14,20 @@ import java.util.regex.Pattern;
  *   <li>"5,000 blocks with Copy-Paste Gadget (block-by-block detail not recorded: size limit; area 100 64 200 to 140
  *       80 260)": the count is exact;</li>
  *   <li>"at least 5,000 blocks with ...": the count is a lower bound;</li>
+ *   <li>"up to 5,000 blocks with ...": the count is an upper bound (for example the blocks a tool queued, some of
+ *       which it may skip);</li>
+ *   <li>"about 5,000 blocks with ...": the count is an estimate (the blocks a tool still had queued when the time
+ *       limit stopped the record: some may be skipped, and blocks it had already started are not in it);</li>
  *   <li>"1 block with Building Gadget (block-by-block detail not recorded: per-player limit)": an area of one block
  *       (min = max) leaves the area part out; the row's own coordinates are that block.</li>
  * </ul>
  * The source is a fixed label the caller writes in code ({@link #isSourceLabel}), never an item's custom name, so
  * player text never enters the row text. The payload format is unchanged; the production codec and the audit record
  * accept exactly the texts {@link #presentation} produces ({@link #isPresentation}). The longest text is 218
- * characters, under the 256-character display bound, so it is never cut.
+ * characters (an "at least" text; "up to " is three characters shorter and "about " too), under the 256-character display bound, so it
+ * is never cut (the "time limit" phrase is shorter than the longest, "server-wide limit"). An older EventTrail build,
+ * which knows no "up to" or "about" text and no "time limit" phrase, reads such a row as malformed (unavailable), never as a
+ * block change.
  */
 public final class TrackingLimitText {
     public static final String TECHNICAL_IDENTITY = "eventtrail:detail_not_recorded";
@@ -36,9 +43,9 @@ public final class TrackingLimitText {
     private static final String DETAIL = " (block-by-block detail not recorded: ";
     private static final String COORDINATE = "(-?[0-9]{1,10})";
     private static final Pattern TEXT = Pattern.compile(
-            "(at least )?([1-9][0-9]{0,2}(?:,[0-9]{3}){0,2}) blocks? with (" + LABEL_REGEX + ")"
+            "(at least |up to |about )?([1-9][0-9]{0,2}(?:,[0-9]{3}){0,2}) blocks? with (" + LABEL_REGEX + ")"
                     + Pattern.quote(DETAIL)
-                    + "(per-player limit|server-wide limit|size limit|memory limit)"
+                    + "(per-player limit|server-wide limit|size limit|memory limit|time limit)"
                     + "(?:; area " + COORDINATE + " " + COORDINATE + " " + COORDINATE
                     + " to " + COORDINATE + " " + COORDINATE + " " + COORDINATE + ")?\\)");
 
@@ -50,7 +57,9 @@ public final class TrackingLimitText {
         PER_PLAYER("per-player limit"),
         SERVER_TOTAL("server-wide limit"),
         SIZE("size limit"),
-        MEMORY("memory limit");
+        MEMORY("memory limit"),
+        /** The time a followed paste may keep being placed (Building Gadgets 2: 120 seconds after its use). */
+        TIME("time limit");
 
         private final String phrase;
 
@@ -67,6 +76,37 @@ public final class TrackingLimitText {
                 if (limit.phrase.equals(value)) return Optional.of(limit);
             }
             return Optional.empty();
+        }
+    }
+
+    /**
+     * What the count is: the exact number, a lower bound ("at least"), an upper bound ("up to") or an estimate that is
+     * neither ("about": the blocks still queued when a limit stopped the record, some of which may be skipped and some
+     * of which may not be counted).
+     */
+    public enum Bound {
+        EXACT(""),
+        AT_LEAST("at least "),
+        UP_TO("up to "),
+        ABOUT("about ");
+
+        private final String prefix;
+
+        Bound(String prefix) {
+            this.prefix = prefix;
+        }
+
+        /** The words the text puts before the count ("" for an exact count). */
+        public String prefix() {
+            return prefix;
+        }
+
+        static Bound fromPrefix(String value) {
+            if (value == null) return EXACT;
+            for (Bound bound : values()) {
+                if (bound.prefix.equals(value)) return bound;
+            }
+            return null;
         }
     }
 
@@ -92,6 +132,20 @@ public final class TrackingLimitText {
      */
     public static String presentation(long count, boolean exact, String sourceLabel, Limit limit,
                                       int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        return presentation(count, exact ? Bound.EXACT : Bound.AT_LEAST, sourceLabel, limit,
+                minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    /**
+     * As {@link #presentation(long, boolean, String, Limit, int, int, int, int, int, int)}, with the count's
+     * {@code bound}: exact, a lower bound ("at least") or an upper bound ("up to").
+     *
+     * @throws IllegalArgumentException as the other form
+     * @throws NullPointerException     when {@code bound} or {@code limit} is null
+     */
+    public static String presentation(long count, Bound bound, String sourceLabel, Limit limit,
+                                      int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        Objects.requireNonNull(bound, "bound");
         if (count < 1L || count > MAX_COUNT) {
             throw new IllegalArgumentException("count must be 1.." + MAX_COUNT);
         }
@@ -103,7 +157,7 @@ public final class TrackingLimitText {
             throw new IllegalArgumentException("the min corner must not be above the max corner");
         }
         StringBuilder text = new StringBuilder(224);
-        if (!exact) text.append("at least ");
+        text.append(bound.prefix());
         text.append(ExplosionPartText.grouped(count)).append(count == 1L ? " block" : " blocks")
                 .append(" with ").append(sourceLabel)
                 .append(DETAIL).append(limit.phrase());
@@ -120,7 +174,8 @@ public final class TrackingLimitText {
         Matcher matched = TEXT.matcher(text);
         if (!matched.matches()) return false;
         try {
-            boolean exact = matched.group(1) == null;
+            Bound bound = Bound.fromPrefix(matched.group(1));
+            if (bound == null) return false;
             long count = Long.parseLong(matched.group(2).replace(",", ""));
             String label = matched.group(3);
             Limit limit = Limit.fromPhrase(matched.group(4)).orElse(null);
@@ -141,7 +196,7 @@ public final class TrackingLimitText {
             }
             // Regenerate and compare: refuses "-0", leading zeros, misplaced commas, a one-block area written out,
             // min above max, "1 blocks", "2 block" and every other near miss.
-            return text.equals(presentation(count, exact, label, limit, minX, minY, minZ, maxX, maxY, maxZ));
+            return text.equals(presentation(count, bound, label, limit, minX, minY, minZ, maxX, maxY, maxZ));
         } catch (IllegalArgumentException notProduced) {
             return false;
         }

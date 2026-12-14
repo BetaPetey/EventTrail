@@ -169,7 +169,20 @@ public final class TrackingLimitSummary {
                                  Effect effect, ResourceLocation dimension, BlockPos min, BlockPos max, long count,
                                  boolean exact, TrackingLimitText.Limit limit) {
         return PRODUCTION.recordTrip(key, tripKey, provenPlayer, sourceLabel, effect, dimension, min, max, count,
-                exact, limit);
+                exact ? TrackingLimitText.Bound.EXACT : TrackingLimitText.Bound.AT_LEAST, limit);
+    }
+
+    /**
+     * As {@link #record(AdapterKey, String, ActorProvenance, String, Effect, ResourceLocation, BlockPos, BlockPos,
+     * long, boolean, TrackingLimitText.Limit)}, with the count's {@code bound}: exact, a lower bound ("at least") or an
+     * upper bound ("up to", for example the blocks a tool queued, some of which it may skip). An upper bound above
+     * {@link TrackingLimitText#MAX_COUNT} cannot be written truthfully, so it is malformed input (the warning only).
+     */
+    public static Outcome record(AdapterKey key, String tripKey, ActorProvenance provenPlayer, String sourceLabel,
+                                 Effect effect, ResourceLocation dimension, BlockPos min, BlockPos max, long count,
+                                 TrackingLimitText.Bound bound, TrackingLimitText.Limit limit) {
+        return PRODUCTION.recordTrip(key, tripKey, provenPlayer, sourceLabel, effect, dimension, min, max, count,
+                bound, limit);
     }
 
     /** Summary rows admitted by storage since this process started (a replace counts once). */
@@ -193,7 +206,14 @@ public final class TrackingLimitSummary {
     Outcome recordTrip(AdapterKey key, String tripKey, ActorProvenance provenPlayer, String sourceLabel,
                        Effect effect, ResourceLocation dimension, BlockPos min, BlockPos max, long count,
                        boolean exact, TrackingLimitText.Limit limit) {
-        Trip trip = new Trip(provenPlayer, sourceLabel, effect, dimension, min, max, count, exact, limit);
+        return recordTrip(key, tripKey, provenPlayer, sourceLabel, effect, dimension, min, max, count,
+                exact ? TrackingLimitText.Bound.EXACT : TrackingLimitText.Bound.AT_LEAST, limit);
+    }
+
+    Outcome recordTrip(AdapterKey key, String tripKey, ActorProvenance provenPlayer, String sourceLabel,
+                       Effect effect, ResourceLocation dimension, BlockPos min, BlockPos max, long count,
+                       TrackingLimitText.Bound bound, TrackingLimitText.Limit limit) {
+        Trip trip = new Trip(provenPlayer, sourceLabel, effect, dimension, min, max, count, bound, limit);
         try {
             if (!valid(trip)) {
                 notWritten.increment();
@@ -239,9 +259,13 @@ public final class TrackingLimitSummary {
 
     /** The row or rows of one valid trip by a proven player: built in memory only, handed over by the batch. */
     private List<AuditRecord> rows(Trip trip) {
+        // Above the text's largest count an exact count becomes "at least" the largest; an "up to" count never gets
+        // here above it (valid refuses it: an upper bound cannot be made smaller).
         boolean capped = trip.count > TrackingLimitText.MAX_COUNT;
+        TrackingLimitText.Bound bound = capped && trip.bound == TrackingLimitText.Bound.EXACT
+                ? TrackingLimitText.Bound.AT_LEAST : trip.bound;
         String text = TrackingLimitText.presentation(
-                capped ? TrackingLimitText.MAX_COUNT : trip.count, trip.exact && !capped, trip.sourceLabel, trip.limit,
+                capped ? TrackingLimitText.MAX_COUNT : trip.count, bound, trip.sourceLabel, trip.limit,
                 trip.min.getX(), trip.min.getY(), trip.min.getZ(), trip.max.getX(), trip.max.getY(), trip.max.getZ());
         BlockPos centre = new BlockPos(
                 centre(trip.min.getX(), trip.max.getX()),
@@ -274,7 +298,10 @@ public final class TrackingLimitSummary {
 
     private static boolean valid(Trip trip) {
         return trip.effect != null && trip.dimension != null && trip.min != null && trip.max != null
-                && trip.limit != null && trip.count >= 1L && TrackingLimitText.isSourceLabel(trip.sourceLabel)
+                && trip.limit != null && trip.bound != null && trip.count >= 1L
+                && ((trip.bound != TrackingLimitText.Bound.UP_TO && trip.bound != TrackingLimitText.Bound.ABOUT)
+                        || trip.count <= TrackingLimitText.MAX_COUNT)
+                && TrackingLimitText.isSourceLabel(trip.sourceLabel)
                 && trip.min.getX() <= trip.max.getX() && trip.min.getY() <= trip.max.getY()
                 && trip.min.getZ() <= trip.max.getZ();
     }
@@ -343,7 +370,7 @@ public final class TrackingLimitSummary {
         String player = trip.player == null ? "no proven player"
                 : provenPlayer(trip.player) ? value(trip.player.displayName())
                 : value(trip.player.displayName()) + " (not a proven player)";
-        String blocks = (trip.exact ? "" : "at least ") + ExplosionPartText.grouped(trip.count)
+        String blocks = (trip.bound == null ? "" : trip.bound.prefix()) + ExplosionPartText.grouped(trip.count)
                 + (trip.count == 1L ? " block " : " blocks ");
         String effect = trip.effect == null ? "affected" : trip.effect.verb;
         return "EventTrail did not record block-by-block detail for " + player + ": " + blocks + effect
@@ -405,6 +432,7 @@ public final class TrackingLimitSummary {
     }
 
     private record Trip(ActorProvenance player, String sourceLabel, Effect effect, ResourceLocation dimension,
-                        BlockPos min, BlockPos max, long count, boolean exact, TrackingLimitText.Limit limit) {
+                        BlockPos min, BlockPos max, long count, TrackingLimitText.Bound bound,
+                        TrackingLimitText.Limit limit) {
     }
 }

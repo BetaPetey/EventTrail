@@ -27,6 +27,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.apache.logging.log4j.LogManager;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -40,6 +41,8 @@ public final class GadgetAuditRuntime {
     public static final long MAX_LIFETIME_NANOS = 120_000_000_000L;
     public static final int MAX_PENDING = 4096, MAX_PENDING_PER_PLAYER = 2048;
     public static final long MAX_RETAINED_METADATA_BYTES = 8L * 1024 * 1024;
+    /** dbm-0408 (a): the most end-of-input actions one input holds ({@link #atInputEnd}). */
+    static final int MAX_END_ACTIONS = 16;
     private static final ThreadLocal<Input> INPUT = new ThreadLocal<>();
     private static final DeferredEffectLedger<Ticket> PENDING = new DeferredEffectLedger<Ticket>(
             MAX_PENDING, MAX_PENDING_PER_PLAYER, MAX_RETAINED_METADATA_BYTES,
@@ -83,6 +86,36 @@ public final class GadgetAuditRuntime {
         } catch (RuntimeException | LinkageError unavailable) {
             AdapterFailSafe.report(keyOf(provider), "bridge:GadgetAuditRuntime.captureInput", unavailable);
             return null;
+        }
+    }
+    /**
+     * dbm-0408 (a): runs {@code action} once at the end of the authority's own input, inside it: in the input
+     * boundary's close, on the same thread, before the input is removed, so {@link #currentInputActor} still names the
+     * input's player and any scope the input sits in is still open (no player-action scope: PlayerActionScopes opens
+     * none while a gadget is in hand, so the action's rows mark nothing as written for one). Accepted only while that
+     * input is this thread's current one and not invalid, and at most {@link #MAX_END_ACTIONS} per input; refused
+     * (false) otherwise, and the action is then never run. An accepted action runs once whether or not the use returned
+     * normally (what it queued stays queued), and not at all when the input is no longer this thread's current one at
+     * its close (a {@link #clear} in between). It runs under the authority's key through {@link AdapterFailSafe#run}:
+     * skipped while the key is off, a failure reported and never thrown. Package-private for the Building Gadgets
+     * bridge's tracking-limit summary.
+     */
+    static boolean atInputEnd(Authority authority, Runnable action) {
+        if (authority == null || action == null) return false;
+        Input input = authority.input;
+        if (INPUT.get() != input || input.invalid) return false;
+        if (input.endActions == null) input.endActions = new ArrayList<>(2);
+        if (input.endActions.size() >= MAX_END_ACTIONS) return false;
+        input.endActions.add(new EndAction(authority.key, action));
+        return true;
+    }
+    /** dbm-0408 (a): the input's end actions, each once, in their order; called only by its boundary's close. */
+    private static void runEndActions(Input input) {
+        List<EndAction> actions = input.endActions;
+        if (actions == null) return;
+        input.endActions = null;
+        for (EndAction action : actions) {
+            AdapterFailSafe.run(action.key, "bridge:GadgetAuditRuntime.inputEnd", action.action);
         }
     }
     /** The gadget key of a provider string (the mod id the bridge passes to {@link #captureInput}). */
@@ -144,9 +177,29 @@ public final class GadgetAuditRuntime {
         }
     }
 
+    /** What {@link #attachChecked} did with a placeholder. */
+    enum Attach {
+        /** The placeholder is in the ledger. */
+        ATTACHED,
+        /** Not attached, for any reason but room: an invalid candidate or placeholder, or an object already held. */
+        REFUSED,
+        /** Not attached because the ledger had no room for it: its count, the player's count or its byte budget. */
+        LEDGER_FULL
+    }
+
     public static boolean attach(Candidate candidate, BlockEntity placeholder,
             BlockState semanticSource, BlockState expectedTarget, Kind kind) {
-        if (candidate == null || placeholder == null || expectedTarget == null || semanticSource == null || kind == null) return false;
+        return attachChecked(candidate, placeholder, semanticSource, expectedTarget, kind) == Attach.ATTACHED;
+    }
+
+    /**
+     * {@link #attach}, saying why a placeholder was not attached when the ledger was full ({@link Attach#LEDGER_FULL}):
+     * the Building Gadgets bridge then writes the paste's one summary row (its own summary is not a per-block row).
+     * Package-private for that bridge.
+     */
+    static Attach attachChecked(Candidate candidate, BlockEntity placeholder,
+            BlockState semanticSource, BlockState expectedTarget, Kind kind) {
+        if (candidate == null || placeholder == null || expectedTarget == null || semanticSource == null || kind == null) return Attach.REFUSED;
         Authority authority = candidate.authority();
         BlockAuditPreimage before = candidate.preimage();
         if (!stillHolds(authority) || !candidate.frame().isCurrent() || placeholder.isRemoved() || placeholder.getLevel() != authority.level()
@@ -154,14 +207,16 @@ public final class GadgetAuditRuntime {
                 || authority.level().getBlockEntity(before.position()) != placeholder
                 || (kind == Kind.PLACE ? !semanticSource.isAir() : !before.blockState().equals(semanticSource))
                 || (kind == Kind.BREAK && (!expectedTarget.isAir() || before.blockState().isAir()))
-                || (kind != Kind.BREAK && expectedTarget.isAir())) return false;
+                || (kind != Kind.BREAK && expectedTarget.isAir())) return Attach.REFUSED;
         Ticket ticket = new Ticket(authority, before, placeholder, expectedTarget, kind, candidate.frame());
         // Count, lifetime and a conservative retained metadata charge are independent bounds.
         long weight = before.blockEntityEvidence().canonicalSnbt().map(s -> 4L * s.length() + 65536L).orElse(0L);
-        return PENDING.put(placeholder, authority.player().getUUID(), ticket, weight,
+        UUID player = authority.player().getUUID();
+        if (PENDING.put(placeholder, player, ticket, weight,
                 () -> stillHolds(authority) && candidate.frame().isCurrent() && !placeholder.isRemoved()
                         && authority.level().hasChunkAt(before.position())
-                        && authority.level().getBlockEntity(before.position()) == placeholder);
+                        && authority.level().getBlockEntity(before.position()) == placeholder)) return Attach.ATTACHED;
+        return PENDING.isFullFor(player, weight) ? Attach.LEDGER_FULL : Attach.REFUSED;
     }
     public static boolean belongsTo(Object placeholder, ServerPlayer player) {
         Ticket ticket = PENDING.get(placeholder);
@@ -432,6 +487,8 @@ public final class GadgetAuditRuntime {
         public ServerPlayer player() { return input.player; }
         public ServerLevel level() { return input.level; }
         public UUID operationId() { return input.operation; }
+        /** The player the platform proved at the input ({@link #captureInput}, same tick); the one rows credit. */
+        ActorProvenance actor() { return actor; }
         /**
          * The live-use check: the admitted use, and its player object still live, listed and in the use's level. Used
          * by Mining Gadgets commits (GADGET-DELAYED: no Building Gadgets commit uses it; Building Gadgets admission goes
@@ -465,6 +522,22 @@ public final class GadgetAuditRuntime {
             }
         }
         /**
+         * Whether the use was admitted and held in every way {@link #admitted} tests but one: the 120 s lifetime has
+         * run out (and so {@link #admitted} is false for that reason alone, apart from the counted readiness gate, which
+         * this does not ask so as not to count anything extra). The Building Gadgets bridge writes a paste's time-limit
+         * row on it. Failure handling as admitted(): reported under the key, false. Package-private for that bridge.
+         */
+        boolean lifetimeEnded() {
+            try {
+            return input.successful && !input.invalid && !withinLifetime(input.started, System.nanoTime())
+                    && input.level.getServer().isSameThread()
+                    && EventTrailManager.getInstance().recordingSnapshot().generation() == input.generation;
+            } catch (RuntimeException | LinkageError unavailable) {
+                AdapterFailSafe.report(key, "bridge:GadgetAuditRuntime.authorityLifetimeEnded", unavailable);
+                return false;
+            }
+        }
+        /**
          * GADGET-DELAYED: Building Gadgets places an admitted use's blocks later, on its own schedule, into the queue's
          * level, for the listed player with the queue's UUID (BG2 1.3.9 and 21.1.1: ServerTickHandler, RenderBlockBE,
          * RenderBlock and ServerBuildList are byte-identical), so its tickets keep the admission made at the use. Mining
@@ -476,19 +549,27 @@ public final class GadgetAuditRuntime {
         final ServerPlayer player; final ServerLevel level; final UUID operation = UUID.randomUUID();
         final long started = System.nanoTime(), generation;
         boolean successful, invalid;
+        /** dbm-0408 (a): the actions {@link #atInputEnd} accepted, run once at the boundary's close; null if none. */
+        List<EndAction> endActions;
         Input(ServerPlayer player) {
             this.player = player; this.level = player.serverLevel();
             this.generation = EventTrailManager.getInstance().recordingSnapshot().generation();
         }
     }
+    private record EndAction(AdapterKey key, Runnable action) {}
     public static final class InputBoundary implements AutoCloseable {
         private final Input input; private boolean closed;
         private InputBoundary(Input input) { this.input = input; }
         public void success() { if (input != null && INPUT.get() == input && !input.invalid) input.successful = true; }
         @Override public void close() {
             if (closed || input == null) return; closed = true;
-            if (INPUT.get() != input || !input.successful) input.invalid = true;
-            INPUT.remove();
+            try {
+                // dbm-0408 (a): the end actions run inside the input, before it is removed (each contained).
+                if (INPUT.get() == input) runEndActions(input);
+            } finally {
+                if (INPUT.get() != input || !input.successful) input.invalid = true;
+                INPUT.remove();
+            }
         }
     }
 }
