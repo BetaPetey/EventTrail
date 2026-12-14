@@ -10,8 +10,8 @@ body:
     id: eventtrail-version
     attributes:
       label: EventTrail version
-      description: The version in the EventTrail jar's file name. If you built it yourself, also give the commit.
-      placeholder: "0.1.0-alpha.3"
+      description: The EventTrail version, for example 1.0.0-alpha (the jar EventTrail-neoforge-1.21.1-1.0.0-alpha.jar is version 1.0.0-alpha). If you built it yourself, also give the commit.
+      placeholder: "1.0.0-alpha"
     validations:
       required: true
   - type: input

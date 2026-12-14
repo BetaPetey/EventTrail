@@ -399,6 +399,16 @@ base {
     archivesName = 'EventTrail-1.21.1-NeoForge'
 }
 
+// The mod jar's file name: EventTrail-<loader>-<Minecraft version>-<mod_version>.jar, for example
+// EventTrail-neoforge-1.21.1-1.0.0-alpha.jar. mod_version is x.y.z, x.y.z-alpha or x.y.z-beta, the last two
+// optionally with .N (1.0.0-alpha, 1.0.0-alpha.2, 1.0.0-beta, 1.0.0); any other form stops the build.
+tasks.named('jar', Jar).configure {
+    if (!(mod_version ==~ /(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(alpha|beta)(\.[1-9]\d*)?)?/)) {
+        throw new GradleException("mod_version ${mod_version} is not x.y.z, x.y.z-alpha[.N] or x.y.z-beta[.N]")
+    }
+    archiveFileName = "EventTrail-neoforge-${minecraft_version}-${mod_version}.jar"
+}
+
 apply from: rootProject.file('gradle/eventtrail-java-conventions.gradle')
 
 if (providers.gradleProperty('eventtrailBoundaryBuildDir').isPresent()) {
