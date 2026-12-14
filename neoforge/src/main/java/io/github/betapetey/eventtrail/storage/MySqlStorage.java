@@ -763,6 +763,10 @@ public final class MySqlStorage extends AbstractJdbcStorage {
      * inserts such as INSERT ... SELECT), and Connector/J reports them as the first ID plus auto_increment_increment
      * steps. The writer refuses the write unless the server reports exactly one row per row and the driver gives
      * exactly one ID per row; DbSuiteMySqlLogIdsTest checks the IDs against the table under the server's defaults.
+     * KL-S7: Connector/J takes that step from the value it read when the connection was made, while the server uses
+     * the session's value at the INSERT. So a part holds several rows only when the session's step, read in the
+     * write's own transaction just before ({@link #packetLimitSql}), is exactly 1, and the driver's IDs must then be
+     * one apart; otherwise every log row goes in alone, where the driver's ID is LAST_INSERT_ID.
      */
     @Override
     protected boolean logIdsFromGeneratedKeys() {
@@ -776,11 +780,12 @@ public final class MySqlStorage extends AbstractJdbcStorage {
 
     /**
      * The session's max_allowed_packet: MySQL fixes a session's value when the connection is made (the session value
-     * is read-only), so this reads exactly the limit of the connection that sends the log INSERTs.
+     * is read-only), so this reads exactly the limit of the connection that sends the log INSERTs. With it, KL-S7: the
+     * session's auto_increment_increment, which the server uses for the INSERTs that follow on this connection.
      */
     @Override
     protected String packetLimitSql() {
-        return "SELECT @@SESSION.max_allowed_packet";
+        return "SELECT @@SESSION.max_allowed_packet, @@SESSION.auto_increment_increment";
     }
 
     @Override

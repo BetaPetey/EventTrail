@@ -6417,8 +6417,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     /**
-     * The SQL that reads the server's message size limit on the connection that runs the log INSERTs, or null (this
-     * default: SQLite and PostgreSQL send one-row INSERTs in a JDBC batch, so no limit is read).
+     * The SQL that reads, on the connection that runs the log INSERTs, one row of two values: the server's message size
+     * limit and the session's auto_increment_increment (KL-S7). Null in this default: SQLite and PostgreSQL send
+     * one-row INSERTs in a JDBC batch, so nothing is read.
      */
     protected String packetLimitSql() {
         return null;
@@ -6426,6 +6427,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
     /** The first unreadable limit of this storage is a warning; later ones are debug lines (see sessionPacketLimit). */
     private final AtomicBoolean packetLimitUnreadWarned = new AtomicBoolean();
+    /** KL-S7: the first write of this storage that finds an auto-increment step other than 1 is a warning. */
+    private final AtomicBoolean idStepWarned = new AtomicBoolean();
+    /**
+     * KL-S7 backstop: set when a multi-row INSERT's IDs from the driver did not step by exactly 1. That write is
+     * rolled back, and every later write of this storage sends its log rows one per statement.
+     */
+    private final AtomicBoolean multiRowIdsDisagreed = new AtomicBoolean();
+    /** readPacketLimit's value for a session whose auto-increment step is not 1 (or unknown). */
+    private static final long ID_STEP_NOT_ONE = Long.MIN_VALUE;
 
     /**
      * The server's message size limit as {@code connection}'s own session sees it ({@link #packetLimitSql}), read on
@@ -6478,6 +6488,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             }
         }
         if (failures.isEmpty() && limit > 0L) return limit;
+        // KL-S7: a known limit, but multi-row IDs would be wrong: one row per statement (already warned).
+        if (failures.isEmpty() && limit == ID_STEP_NOT_ONE) return -1L;
         return packetLimitUnread(failures, registrationFailure, evidence);
     }
 
@@ -6488,7 +6500,18 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             result = statement.executeQuery();
             if (!result.next()) return -1L;
             long limit = result.getLong(1);
-            return result.wasNull() ? -1L : limit;
+            if (result.wasNull()) return -1L;
+            // KL-S7: Connector/J reports a multi-row INSERT's IDs as the first ID plus the auto_increment_increment it
+            // read when the connection was made; the server steps by the session's value now. Only a step of exactly
+            // 1, read here in the write's own transaction, lets a part hold several rows. A one-row INSERT's ID is
+            // LAST_INSERT_ID, exact under any step.
+            long step = result.getLong(2);
+            boolean stepNull = result.wasNull();
+            if (stepNull || step != 1L) {
+                noteIdStepNotOne(stepNull ? "NULL" : Long.toString(step));
+                return ID_STEP_NOT_ONE;
+            }
+            return limit;
         } catch (SQLException | RuntimeException | Error failure) {
             failures.add(failure);
             return -1L;
@@ -6676,6 +6699,17 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
     }
 
+    private void noteIdStepNotOne(String step) {
+        if (idStepWarned.compareAndSet(false, true)) {
+            LOGGER.warn("EventTrail's database session has auto_increment_increment = {} (not 1), so EventTrail writes"
+                    + " its log rows one per statement: slower, but every row gets its exact ID. Later writes with this"
+                    + " setting are logged at debug level", step);
+        } else {
+            LOGGER.debug("EventTrail's database session has auto_increment_increment = {}; one log row per statement"
+                    + " for this write", step);
+        }
+    }
+
     private void notePacketLimitUnread(SQLException failure) {
         String why = failure == null ? "no value"
                 : EventTrailDiagnostics.safeFailureSummary(failure) + ", code " + failure.getErrorCode();
@@ -6742,7 +6776,9 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         long[] ids = new long[rows.size()];
         long budget = MULTI_ROW_INSERT_MAX_BYTES;
         if (multiRowLogInsert() && rows.size() > 1) {
-            budget = multiRowPartBudget(sessionPacketLimit(connection, seam, timeoutSeconds, evidence));
+            // KL-S7 backstop: once the driver's multi-row IDs disagreed, one row per statement from then on.
+            budget = multiRowIdsDisagreed.get() ? 0L
+                    : multiRowPartBudget(sessionPacketLimit(connection, seam, timeoutSeconds, evidence));
         }
         for (int[] part : logInsertParts(rows, budget)) {
             boolean whole = part[0] == 0 && part[1] == rows.size();
@@ -7092,7 +7128,27 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             }
         }
         if (read != ids.length) throw newIdCountFailure(read, ids.length);
+        if (multiRow) requireIdsStepByOne(ids);
         return ids;
+    }
+
+    /**
+     * KL-S7 backstop: one multi-row INSERT, run after its session's auto_increment_increment was read as 1, stores
+     * consecutive IDs. A driver that still steps by another value (the one it read when the connection was made) gives
+     * IDs of other rows: refuse them before any key row is written, so the transaction rolls back, and send every later
+     * write one row per statement.
+     */
+    private void requireIdsStepByOne(long[] ids) throws SQLException {
+        for (int index = 1; index < ids.length; index++) {
+            if (ids[index] == ids[0] + index) continue;
+            if (multiRowIdsDisagreed.compareAndSet(false, true)) {
+                LOGGER.warn("EventTrail's database driver gave new row IDs that do not step by 1 ({} then {}), so that"
+                        + " write was rolled back to be written again, and EventTrail now writes its log rows one per"
+                        + " statement until it restarts", ids[0], ids[index]);
+            }
+            throw new SQLException("EventTrail could not read the new row IDs of a write (IDs " + ids[0] + " then "
+                    + ids[index] + " at row " + index + ", not one apart), so the write was rolled back");
+        }
     }
 
     private static SQLException newIdCountFailure(int read, int rows) {
