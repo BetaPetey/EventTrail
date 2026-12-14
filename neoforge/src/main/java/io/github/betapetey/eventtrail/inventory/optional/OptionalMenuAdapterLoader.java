@@ -330,7 +330,8 @@ public final class OptionalMenuAdapterLoader {
                     "PE1.1.0",
                     Map.of(),
                     "ProjectE PE1.1.0 Alchemical Bag menu: the player's own bag store, proven at every action",
-                    Set.of("moze_intel.projecte.gameObjs.container.AlchBagContainer"),
+                    Set.of("moze_intel.projecte.gameObjs.container.AlchBagContainer",
+                            "moze_intel.projecte.network.commands.ShowBagCMD$1$1"),
                     false,
                     "projecte-",
                     "io.github.betapetey.eventtrail.inventory.adapters.projecte.ProjectEMenuAdapter"));

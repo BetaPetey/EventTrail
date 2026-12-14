@@ -26,6 +26,7 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.attachment.AttachmentType;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
 
@@ -34,18 +35,24 @@ import java.lang.reflect.InaccessibleObjectException;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
- * Exact access and custody evidence for the opener's own ProjectE Alchemical Bag. The durable backing is keyed by
- * player and colour. Every call proves the exact open menu, its held bag, and all storage and player cells.
- * The exact menu's constructor call supplies the opener's handler. The adapter does not query the capability again.
- * Admin views and immutable slots are refused. The tracker observes the player's menu actions.
+ * Exact custody evidence for ProjectE Alchemical Bags and access evidence for the opener's own bag.
+ * Every call proves the exact open menu and its storage and player cells. The own-bag menu proves its
+ * held bag. The mutable showbag view proves the owner and colour by the storage handler's identity.
  */
 public final class ProjectEMenuAdapter implements MenuTransactionAdapter {
     private static final AdapterKey KEY = AdapterKey.PROJECTE;
     private static final String MOD_ID = "projecte";
     private static final String MENU_CLASS = "moze_intel.projecte.gameObjs.container.AlchBagContainer";
+    private static final String ADMIN_MENU_CLASS = "moze_intel.projecte.network.commands.ShowBagCMD$1$1";
+    private static final String BAG_ATTACHMENTS = "moze_intel.projecte.gameObjs.registries.PEAttachmentTypes";
+    private static final String BAG_ATTACHMENT_HOLDER = "moze_intel.projecte.gameObjs.registration.PEDeferredHolder";
+    private static final String BAG_ATTACHMENT =
+            "moze_intel.projecte.impl.capability.AlchBagImpl$AlchemicalBagAttachment";
     private static final String HAND_MENU_CLASS = "moze_intel.projecte.gameObjs.container.PEHandContainer";
     private static final String BAG_ITEM_CLASS = "moze_intel.projecte.gameObjs.items.AlchemicalBag";
     private static final String BAG_SLOT_CLASS = "moze_intel.projecte.gameObjs.container.slots.InventoryContainerSlot";
@@ -134,8 +141,9 @@ public final class ProjectEMenuAdapter implements MenuTransactionAdapter {
     public Optional<MenuAccessTarget> resolveContainerAccessTarget(MenuAdapterContext context) {
         try {
             Chain chain = chain(context);
-            if (chain == null) return Optional.empty();
-            return Optional.of(new MenuAccessTarget(target(context.player(), chain), chain.itemId().toString()));
+            // The tracker can settle admin transfers through the backing target alone.
+            if (chain == null || chain.heldItemId() == null) return Optional.empty();
+            return Optional.of(new MenuAccessTarget(target(context.player(), chain), chain.heldItemId().toString()));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
             AdapterFailSafe.report(KEY, "adapter:ProjectEMenuAdapter.resolveContainerAccessTarget", failure);
             return Optional.empty();
@@ -145,24 +153,37 @@ public final class ProjectEMenuAdapter implements MenuTransactionAdapter {
     /** Places the access at the opener and identifies the backing by player and bag colour. */
     private static ContainerTarget target(ServerPlayer player, Chain chain) {
         BlockPos pos = player.blockPosition();
+        String colour = chain.colour().getName();
+        String label = chain.held() != null
+                ? DisplayNameResolver.itemContainerLabel(chain.held())
+                : chain.owner().getGameProfile().getName() + "'s " + colour + " Alchemical Bag (via admin view)";
         return new ContainerTarget(player.level().dimension().location().toString(), pos.getX(), pos.getY(), pos.getZ(),
-                DisplayNameResolver.itemContainerLabel(chain.held()), AccessKind.PORTABLE_MENU,
-                BackingContextKind.PLAYER_BOUND, MOD_ID + ":alchemical-bag:" + player.getUUID()
-                        + ":" + chain.colour().getName());
+                label, AccessKind.PORTABLE_MENU, BackingContextKind.PLAYER_BOUND,
+                MOD_ID + ":alchemical-bag:" + chain.owner().getUUID() + ":" + colour);
     }
 
-    /** Proves eligibility, menu identity, hand, item, and the complete physical slot layout for this call. */
+    /** Proves eligibility, menu identity, the bag identity, and the physical slot layout for this call. */
     private static Chain chain(MenuAdapterContext context) throws ReflectiveOperationException {
         if (context == null || context.player() == null || context.menu() == null) return null;
         ServerPlayer player = context.player();
         AbstractContainerMenu menu = context.menu();
+        Class<?> menuType = menu.getClass();
+        boolean adminView = menuType.getName().equals(ADMIN_MENU_CLASS)
+                && menuType.getSuperclass().getName().equals(MENU_CLASS);
         if (EventTrailEventHandler.isFakePlayer(player) || player.isSpectator() || player.isRemoved()
-                || player.containerMenu != menu || !menu.getClass().getName().equals(MENU_CLASS)
+                || player.containerMenu != menu || (!adminView && !menuType.getName().equals(MENU_CLASS))
                 || !menu.stillValid(player)) return null;
 
         Inventory inventory = player.getInventory();
         if (inventory == null || inventory.getClass() != Inventory.class) return null;
-        Class<?> handMenu = namedClass(menu.getClass().getSuperclass(), HAND_MENU_CLASS);
+        if (adminView) {
+            if (!Boolean.FALSE.equals(read(menu, menuType.getSuperclass(), MENU_CLASS, "immutable", boolean.class))) {
+                return null;
+            }
+            Storage storage = proveSlots(menu.slots, inventory);
+            return storage == null ? null : adminBag(player, menuType.getClassLoader(), storage);
+        }
+        Class<?> handMenu = namedClass(menuType.getSuperclass(), HAND_MENU_CLASS);
         if (!(read(menu, handMenu, HAND_MENU_CLASS, "hand", InteractionHand.class) instanceof InteractionHand hand)
                 || !(read(menu, handMenu, HAND_MENU_CLASS, "stack", ItemStack.class) instanceof ItemStack stack)
                 || stack.isEmpty()) return null;
@@ -177,7 +198,41 @@ public final class ProjectEMenuAdapter implements MenuTransactionAdapter {
         if (itemId == null || !MOD_ID.equals(itemId.getNamespace())) return null;
 
         Storage storage = proveSlots(menu.slots, inventory);
-        return storage == null ? null : new Chain(held, colour, itemId, storage);
+        return storage == null ? null : new Chain(player, colour, storage, held, itemId);
+    }
+
+    /** Reads the same attachment entries as ProjectE's capability without creating missing bags. */
+    private static Chain adminBag(ServerPlayer opener, ClassLoader loader, Storage storage)
+            throws ReflectiveOperationException {
+        var server = opener.server;
+        if (server == null || !server.isSameThread() || server.getPlayerList() == null) return null;
+
+        Class<?> attachmentType = Class.forName(BAG_ATTACHMENT, false, loader);
+        Class<?> attachmentRegistry = Class.forName(BAG_ATTACHMENTS, false, loader);
+        Field field = attachmentRegistry.getDeclaredField("ALCHEMICAL_BAGS");
+        if (!Modifier.isStatic(field.getModifiers()) || !field.getType().getName().equals(BAG_ATTACHMENT_HOLDER)
+                || !(field.get(null) instanceof Supplier<?> holder)
+                || !(holder.get() instanceof AttachmentType<?> bagType)) {
+            return null;
+        }
+
+        Chain found = null;
+        for (ServerPlayer candidate : server.getPlayerList().getPlayers()) {
+            if (candidate.isRemoved() || candidate.hasDisconnected() || EventTrailEventHandler.isFakePlayer(candidate)) {
+                continue;
+            }
+            Object attachment = candidate.getExistingDataOrNull(bagType);
+            if (attachment == null) continue;
+            if (attachment.getClass() != attachmentType
+                    || !(read(attachment, attachmentType, BAG_ATTACHMENT, "inventories", Map.class)
+                    instanceof Map<?, ?> inventories)) return null;
+            for (var bag : inventories.entrySet()) {
+                if (bag.getValue() != storage.store()) continue;
+                if (found != null || !(bag.getKey() instanceof DyeColor colour)) return null;
+                found = new Chain(candidate, colour, storage, null, null);
+            }
+        }
+        return found;
     }
 
     /** Classifies all menu slots and proves that all bag cells and all opener inventory cells appear exactly once. */
@@ -251,5 +306,6 @@ public final class ProjectEMenuAdapter implements MenuTransactionAdapter {
     }
 
     private record Storage(ItemStackHandler store, int[] cellsBySlot) {}
-    private record Chain(ItemStack held, DyeColor colour, ResourceLocation itemId, Storage storage) {}
+    private record Chain(ServerPlayer owner, DyeColor colour, Storage storage, ItemStack held,
+            ResourceLocation heldItemId) {}
 }
