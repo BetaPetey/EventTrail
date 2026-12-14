@@ -4,6 +4,7 @@ import com.zaxxer.hikari.HikariConfig;
 import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.audit.ProductionAuditPayloadCodec;
 import io.github.betapetey.eventtrail.audit.StoredListText;
+import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -373,6 +374,50 @@ public final class PostgreSqlStorage extends AbstractJdbcStorage {
     @Override
     protected PreparedStatement prepareLogInsert(Connection connection) throws SQLException {
         return connection.prepareStatement(insertSql(), new String[]{"id"});
+    }
+
+    static final String PSQL_EXCEPTION = "org.postgresql.util.PSQLException";
+
+    /**
+     * pg9592: true only when a link of the failure chain (causes and next exceptions) is pgjdbc's PSQLException
+     * holding the server's own error message, whose server SQLState is exactly 57P01 (admin_shutdown) or 57P02
+     * (crash_shutdown) at severity exactly FATAL: the server ended this session, so its COMMIT can no longer land
+     * later. PANIC is refused for both states: a crash can leave a durable commit briefly invisible, so a lookup could
+     * read "absent" before it shows. A state without server metadata, a driver-made 08006 or EOF, any other state,
+     * any other severity (PANIC, ERROR, WARNING, or one the server localized) give false and keep the landed outcome.
+     * No message text is read. Reflective, as
+     * {@link JdbcShutdownDiagnostics} reads pgjdbc's server message, so no pgjdbc type is linked here.
+     */
+    @Override
+    protected boolean commitFailureEndedSession(SQLException failure) {
+        for (Throwable current : EventTrailDiagnostics.failureChain(failure)) {
+            if (serverEndedSession(current)) return true;
+        }
+        return false;
+    }
+
+    static boolean serverEndedSession(Throwable current) {
+        if (current == null || !current.getClass().getName().equals(PSQL_EXCEPTION)) return false;
+        try {
+            Object server = current.getClass().getMethod("getServerErrorMessage").invoke(current);
+            if (server == null) return false;
+            Object state = server.getClass().getMethod("getSQLState").invoke(server);
+            Object severity = server.getClass().getMethod("getSeverity").invoke(server);
+            return ("57P01".equals(state) || "57P02".equals(state)) && "FATAL".equals(severity);
+        } catch (ReflectiveOperationException | RuntimeException unreadable) {
+            return false;
+        }
+    }
+
+    /**
+     * pg9592 MF-1: each lookup count also reads {@code pg_is_in_recovery()} in the same statement, so it is read on
+     * the node that answered. A read-routing proxy (pgpool-II load balancing, for example) can send the auto-commit
+     * lookup to a lagging standby that counts none of a commit the primary holds; true, NULL or an error there is no
+     * proof, so the unit parks and is never resent.
+     */
+    @Override
+    protected String lookupRecoveryExpression() {
+        return "pg_is_in_recovery()";
     }
 
     /**

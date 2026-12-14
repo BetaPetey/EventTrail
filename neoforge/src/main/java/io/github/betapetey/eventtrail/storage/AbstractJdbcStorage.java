@@ -4526,13 +4526,17 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * failure returns {@link UnitOutcome#ISOLATE} when {@code mayIsolate}, otherwise it is retried a small, bounded
      * number of times so one malformed action cannot stall every later write; only those failures count toward
      * the bound (A1). A failure that is not retry-safe (commit outcome unknown, or an unproven discard) resolves
-     * the whole unit as permanently failed at once: it is never isolated or retried.
+     * the whole unit as permanently failed at once: it is never isolated or retried. pg9592: a COMMIT the server
+     * ended itself whose own ids a lookup proved absent is sent again once for that proof, as an outage retry (no
+     * limit); a resend that fails the same way is settled again by a new lookup of its own new ids.
      */
     private UnitOutcome attemptUnit(List<PendingGroup> unit, boolean mayIsolate) {
         // Rows, not groups: the log lines report entries of this unit (writer-01 2.5, WR6).
         int unitRows = rowCount(unit);
         int attempts = 0;
         // Only bounded-path failures count toward MAX_PERMANENT_ERROR_ATTEMPTS; retries without limit do not (A1).
+        // It bounds that path only, not the unit: outage retries, the pg9592 proven-absent resends included, never
+        // count here.
         int boundedAttempts = 0;
         long retryDelay = initialRetryDelayMillis();
 
@@ -4568,9 +4572,11 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 // Message-free (fix-03 C): states and vendor codes of the chain, and the lost connection if any.
                 String diagnostic = writeFailureDiagnostic(failure);
                 // R8 5b step 3 [F1]: the immediate proof try, before the landed classification, only with a known
-                // identity (an unknown one takes the floor below: in doubt at once, no resend).
+                // identity (an unknown one takes the floor below: in doubt at once, no resend), or when the server
+                // itself ended the session at COMMIT (pg9592: the lookup alone).
                 boolean retrySafe = failure.retrySafe();
-                if (uncertain != null && uncertain.identity.isKnown()) {
+                boolean sessionEndedAbsent = false;
+                if (uncertain != null && (uncertain.identity.isKnown() || uncertain.sessionEnded)) {
                     ProofTry proof = immediateProofTry(uncertain);
                     if (proof.outcome() == ProofOutcome.GONE_PRESENT) {
                         activeUnitInDoubt = false;
@@ -4587,6 +4593,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                         // Session and lookup proof make this attempt retry-safe. Classify the original failure
                         // below before choosing the next write attempt.
                         retrySafe = true;
+                        sessionEndedAbsent = uncertain.sessionEnded;
                         selectProvenAbsentUnit();
                     } else {
                         // No proof: first what the retry branch does when the failure would be retryable as a
@@ -4603,7 +4610,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                         return UnitOutcome.DONE;
                     }
                 }
-                boolean retryable = retrySafe && wouldRetryAsRetrySafe(failure);
+                // pg9592, the retry contract for a COMMIT the server ended itself: ONE resend per absence proof, and
+                // connection-outage retries without limit (the policy above), so no cap ever drops proven-absent work.
+                // Its failure is an outage (57P01/57P02 in the chain), and sessionEndedAbsent keeps that so even if
+                // the classifier said otherwise: the unit is resent once for this proof after the outage delay, never
+                // isolated and never counted toward MAX_PERMANENT_ERROR_ATTEMPTS. The resend is a new attempt with
+                // new ids; failing the same way, it is settled again above by a new lookup of exactly those ids
+                // (absent: one more resend; present: WRITTEN; no proof: parked, and a parked unit is resent only after
+                // a parked try proves its own ids absent). No resend rides on an earlier attempt's proof.
+                boolean retryable = retrySafe && (sessionEndedAbsent || wouldRetryAsRetrySafe(failure));
                 if (retryable) {
                     retryingWrites.set(true);
                     publishWriteObservation();
@@ -4804,6 +4819,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             // rollback, or a commit whose outcome is unknown).
             boolean uncertainOutcome = false;
             boolean leaseMayHoldSlot = false;
+            // pg9592: the server itself ended the session at COMMIT; R8's lookup settles the unit.
+            boolean sessionEnded = false;
             if (transactionStarted && !commitStarted) {
                 if (autoCommitOff) {
                     try {
@@ -4840,21 +4857,29 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     LeaseDiscard discard = discardWriteLease(connection, primaryFailure, !attemptIdentity.isKnown());
                     primaryFailure = discard.failure();
                     leaseMayHoldSlot = discard.mayHoldSlot();
+                } else if (advance == null && failure instanceof SQLException commitFailure
+                        && UncertainAttempt.completeSnapshot(rows, sentIds, sentRefs)
+                        && commitFailureEndedSession(commitFailure)) {
+                    // pg9592: the server ended the session itself, so no statement is sent on it; the unit is in
+                    // doubt until R8's lookup on a fresh connection settles it. An incomplete snapshot keeps C2.
+                    sessionEnded = true;
                 }
                 // C2: as landed, no discard; the finally closes the connection.
             }
-            boolean resolverCase = identityPath && uncertainOutcome;
+            boolean resolverCase = (identityPath || sessionEnded) && uncertainOutcome;
             boolean packetTransport = !commitStarted && probeTransport != null
                     && primaryFailure instanceof SQLException && probeTransport.failure == primaryFailure;
             UncertainAttempt uncertain = null;
             if (resolverCase) {
-                uncertain = UncertainAttempt.of(attemptIdentity, physicalKey, connection, leaseMayHoldSlot,
-                        commitStarted, rows, sentIds, sentRefs);
+                uncertain = UncertainAttempt.of(sessionEnded ? SessionIdentity.UNKNOWN : attemptIdentity,
+                        sessionEnded ? null : physicalKey, connection, leaseMayHoldSlot, commitStarted, rows, sentIds,
+                        sentRefs, sessionEnded);
                 // R8 5b step 1 [F9]: set here too, so an unchecked failure that ends the writer still resolves the
                 // active unit IN_DOUBT (with its id range), never SHUTDOWN_LOST.
                 activeUnitInDoubt = true;
                 activeUnitUncertain = uncertain;
-                if (!attemptIdentity.isKnown()) leaveUnidentifiedLease(leaseMayHoldSlot, commitStarted);
+                // pg9592: a session-ended lease is closed by the finally as landed, never left unclosed.
+                if (!sessionEnded && !attemptIdentity.isKnown()) leaveUnidentifiedLease(leaseMayHoldSlot, commitStarted);
             }
             if (primaryFailure instanceof SQLException sqlFailure) {
                 // An outage in a failed rollback can classify an otherwise retry-safe write failure (fix-03 A). R8 5b
@@ -5118,6 +5143,26 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     /**
+     * pg9592: true only when {@code failure}, thrown at a writer unit's COMMIT, carries the database server's own
+     * statement that it ended the attempt's session (PostgreSQL: a server FATAL 57P01 or 57P02), so no transaction of
+     * that session can commit later. The unit is then settled by R8's lookup on a fresh connection instead of a
+     * gone-proof. Never a clean retry by itself. False by default (the landed paths, MySQL and SQLite included).
+     */
+    protected boolean commitFailureEndedSession(SQLException failure) {
+        return false;
+    }
+
+    /**
+     * pg9592 MF-1: an expression read in the same statement as each lookup count, on the node that answered it, that
+     * is true when that node is a standby still in recovery (PostgreSQL: {@code pg_is_in_recovery()}). A standby's
+     * count can lag the primary, so true, NULL or any error there is no proof: the unit parks and is never resent.
+     * Null by default: no column is added and the lookup SQL of MySQL and SQLite is unchanged.
+     */
+    protected String lookupRecoveryExpression() {
+        return null;
+    }
+
+    /**
      * R8 item 3 hook: the server session behind {@code connection}, read right after its borrow, in auto-commit
      * mode, before its first statement. The default returns UNKNOWN and runs no statement. An override never
      * throws for a SQLException or RuntimeException (UNKNOWN instead); {@code seam} registers the statement for
@@ -5215,11 +5260,16 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         private final SentRow last;
         private final long minTimestamp;
         private final long maxTimestamp;
+        /**
+         * pg9592: the server ended the session at COMMIT (its own FATAL), so the session is gone without a gone-proof
+         * and only the lookup runs; no identity, and the lease was closed by the writer's finally as landed.
+         */
+        private final boolean sessionEnded;
         private boolean leaseClosed;
 
         private UncertainAttempt(SessionIdentity identity, Connection physicalKey, Connection lease,
                                  boolean leaseMayHoldSlot, boolean commitSent, long[] ids, SentRow first, SentRow last,
-                                 long minTimestamp, long maxTimestamp) {
+                                 long minTimestamp, long maxTimestamp, boolean sessionEnded) {
             this.identity = identity;
             this.physicalKey = physicalKey;
             this.lease = lease;
@@ -5230,11 +5280,19 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             this.last = last;
             this.minTimestamp = minTimestamp;
             this.maxTimestamp = maxTimestamp;
+            this.sessionEnded = sessionEnded;
+            this.leaseClosed = sessionEnded;
+        }
+
+        /** R8 5a: the sent ids and row refs are complete for {@code rows}, so the lookup can use them. */
+        private static boolean completeSnapshot(List<SchemaV1Row> rows, long[] ids, RowRefs refs) {
+            return ids != null && refs != null && ids.length == rows.size() && !rows.isEmpty()
+                    && refs.action().length == rows.size();
         }
 
         private static UncertainAttempt of(SessionIdentity identity, Connection physicalKey, Connection lease,
                                            boolean leaseMayHoldSlot, boolean commitSent, List<SchemaV1Row> rows,
-                                           long[] ids, RowRefs refs) {
+                                           long[] ids, RowRefs refs, boolean sessionEnded) {
             long min = Long.MAX_VALUE;
             long max = Long.MIN_VALUE;
             for (SchemaV1Row row : rows) {
@@ -5248,8 +5306,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             long[] sent = null;
             SentRow first = null;
             SentRow last = null;
-            if (ids != null && refs != null && ids.length == rows.size() && !rows.isEmpty()
-                    && refs.action().length == rows.size()) {
+            if (completeSnapshot(rows, ids, refs)) {
                 sent = ids.clone();
                 int end = rows.size() - 1;
                 first = new SentRow(sent[0], refs.server(), rows.get(0).timestamp(), refs.action()[0],
@@ -5258,7 +5315,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                         rows.get(end).x(), rows.get(end).y(), rows.get(end).z());
             }
             return new UncertainAttempt(identity == null ? SessionIdentity.UNKNOWN : identity, physicalKey, lease,
-                    leaseMayHoldSlot, commitSent, sent, first, last, min, max);
+                    leaseMayHoldSlot, commitSent, sent, first, last, min, max, sessionEnded);
         }
 
         /** Item 7: the rows, the id range or "no ids", and the time range. */
@@ -5355,9 +5412,14 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             };
             int timeoutSeconds = resolverTimeoutSeconds();
             if (timeoutSeconds < 1 || forceWriterStop) return false;
-            SessionIdentity own = captureSessionIdentity(connection, seam, timeoutSeconds);
-            if (own == null || !own.isKnown()) return false;
-            recordLiveSessionIdentity(connection, own);
+            // pg9592: a storage without session identity (PostgreSQL) runs no capture; its only resolver work is the
+            // lookup of a session-ended attempt (proofTry gives NO_PROOF for any other attempt).
+            SessionIdentity own = SessionIdentity.UNKNOWN;
+            if (supportsSessionIdentity()) {
+                own = captureSessionIdentity(connection, seam, timeoutSeconds);
+                if (own == null || !own.isKnown()) return false;
+                recordLiveSessionIdentity(connection, own);
+            }
             work.run(connection, own, seam);
             return true;
         } catch (SQLException | RuntimeException unavailable) {
@@ -5403,6 +5465,16 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     private ProofTry proofTry(Connection connection, SessionIdentity own, NameStatements seam,
                               UncertainAttempt attempt, boolean goneAlready) {
         if (resolverMustStop()) return ProofTry.NOT_REACHED;
+        if (attempt.sessionEnded) {
+            // pg9592: the server's own FATAL at COMMIT ended the old session, so there is no identity or gone step;
+            // the lookup runs on this separate connection. Without the sent ids there is never a resend.
+            traceResolver("try session-ended");
+            if (attempt.ids == null) {
+                traceResolver("lookup no-ids refused");
+                return ProofTry.NO_PROOF;
+            }
+            return traceLookup(lookUpUnit(connection, seam, attempt));
+        }
         SessionIdentity old = attempt.identity;
         // Step 2: the lookup must reach the original server even when its old session is already proven gone.
         if (!old.isKnown() || !own.isKnown() || !old.serverUuid().equals(own.serverUuid())) return ProofTry.NO_PROOF;
@@ -5460,7 +5532,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             traceResolver("lookup no-ids");
             return new ProofTry(ProofOutcome.GONE_ABSENT, true, true);
         }
-        ProofTry lookup = lookUpUnit(connection, seam, attempt);
+        return traceLookup(lookUpUnit(connection, seam, attempt));
+    }
+
+    private ProofTry traceLookup(ProofTry lookup) {
         traceResolver("lookup " + (lookup.outcome() == ProofOutcome.GONE_PRESENT ? "present"
                 : lookup.outcome() == ProofOutcome.GONE_ABSENT ? "absent" : lookup.reached() ? "partial" : "unreached"));
         return lookup;
@@ -5545,6 +5620,16 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
     /** One resolver statement that answers a single count, registered for cancellation, with the resolver timeout. */
     private long resolverCount(Connection connection, NameStatements seam, String sql) throws SQLException {
+        return resolverCount(connection, seam, sql, false);
+    }
+
+    /**
+     * As above; with {@code readsRecovery} (pg9592 MF-1) the statement's second column is
+     * {@link #lookupRecoveryExpression()}, read with the count, and true or NULL there throws, so a count answered by
+     * a standby in recovery is never used.
+     */
+    private long resolverCount(Connection connection, NameStatements seam, String sql, boolean readsRecovery)
+            throws SQLException {
         int timeoutSeconds = resolverTimeoutSeconds();
         if (timeoutSeconds < 1 || forceWriterStop) {
             throw new SQLTimeoutException("EventTrail resolver has no time left before the shutdown deadline");
@@ -5557,6 +5642,12 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     if (!result.next()) throw new SQLException("EventTrail resolver count returned no row");
                     long count = result.getLong(1);
                     if (result.wasNull()) throw new SQLException("EventTrail resolver count returned NULL");
+                    if (readsRecovery) {
+                        boolean inRecovery = result.getBoolean(2);
+                        if (result.wasNull() || inRecovery) {
+                            throw new SQLException("EventTrail resolver count was answered by a server in recovery");
+                        }
+                    }
                     return count;
                 }
             } finally {
@@ -5569,17 +5660,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * R8 item 4 step 4 [F7] (decision 6): counts the unit's own ids and reads its two end rows, in new auto-commit
      * statements after the gone-proof. Present: every own id is there and both end rows equal what was sent. Absent:
      * none of the own ids is there. Anything else is a partial match: no proof, never resent, never counted written.
+     * pg9592 MF-1: where {@link #lookupRecoveryExpression()} is set, each count statement also reads it, and a count
+     * answered in recovery (true or NULL) is no proof.
      */
     private ProofTry lookUpUnit(Connection connection, NameStatements seam, UncertainAttempt attempt) {
         try {
             long found = 0L;
             long[] ids = attempt.ids;
+            String recovery = lookupRecoveryExpression();
             for (int from = 0; from < ids.length; from += LOOKUP_IDS_PER_STATEMENT) {
                 int to = Math.min(ids.length, from + LOOKUP_IDS_PER_STATEMENT);
-                StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ").append(tableName())
-                        .append(" WHERE id IN (");
+                StringBuilder sql = new StringBuilder("SELECT COUNT(*)");
+                if (recovery != null) sql.append(", ").append(recovery);
+                sql.append(" FROM ").append(tableName()).append(" WHERE id IN (");
                 for (int index = from; index < to; index++) sql.append(index == from ? "" : ", ").append(ids[index]);
-                found += resolverCount(connection, seam, sql.append(')').toString());
+                found += resolverCount(connection, seam, sql.append(')').toString(), recovery != null);
             }
             if (found == 0L) return new ProofTry(ProofOutcome.GONE_ABSENT, true, true);
             if (found != ids.length || attempt.first == null || attempt.last == null
