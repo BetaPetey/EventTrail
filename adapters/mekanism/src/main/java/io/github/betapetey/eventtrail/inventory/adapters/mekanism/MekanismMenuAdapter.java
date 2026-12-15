@@ -47,6 +47,9 @@ import java.util.IdentityHashMap;
 /**
  * Exact backing/role producer for Mekanism 10.7.19 factories, Digital Miner,
  * and the bounded enrichment/smelting/crushing electric-machine family.
+ * It also covers builder main menus for the Personal Chest, Personal Barrel, Dynamic Tank,
+ * Dynamic Valve, Induction Casing, Induction Port and Thermal Evaporation Controller, with
+ * STORAGE for the two personal stores' plain NORMAL cells.
  *
  * <p>This class deliberately lives behind EventTrail's optional-adapter loader.
  * No neutral EventTrail class has a static reference to Mekanism. Other
@@ -64,6 +67,19 @@ import java.util.IdentityHashMap;
  */
 public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     public static final String ADAPTER_ID = "mekanism-10.7.19-machine";
+
+    /*
+     * The builder menu's enclosing class and the seven builder-menu tiles are matched by their Mekanism 10.7.19
+     * binary names, never by class literal (fold 9840, Advisor MINOR-1). A name links no Mekanism class, so a
+     * Mekanism build that lacks or renames one of them leaves only those menus unrecognised (AMBIGUOUS). It cannot
+     * fail this class's initialisation, or a call made for another Mekanism menu, either of which would switch the
+     * whole Mekanism key off (machines, factories and the Digital Miner too). On 10.7.19 each name selects exactly
+     * the class the earlier class-literal check selected.
+     */
+    private static final String BUILDER_MENU_ENCLOSING_CLASS =
+            "mekanism.common.registration.impl.ContainerTypeDeferredRegister$ContainerBuilder";
+    private static final String PERSONAL_CHEST_TILE = "mekanism.common.tile.TileEntityPersonalChest";
+    private static final String PERSONAL_BARREL_TILE = "mekanism.common.tile.TileEntityPersonalBarrel";
 
     @Override
     public String adapterId() {
@@ -144,6 +160,7 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
             if (cell == null || ownedIdentities.put(cell, true) != null) return Optional.empty();
             backings.add(new MenuPhysicalBacking.Backing(cell, 1, ignored -> cell.getStack()));
         }
+        boolean personalStorage = isPersonalStorageTile(owner);
         List<MenuPhysicalBacking.DeclaredSlot> slots = new ArrayList<>();
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
@@ -153,7 +170,7 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
             } else if (slot instanceof InventoryContainerSlot inventorySlot) {
                 IInventorySlot cell = inventorySlot.getInventorySlot();
                 if (!ownedIdentities.containsKey(cell)) return Optional.empty();
-                InventorySlotRole role = classifyInventorySlot(digitalMiner, inventorySlot);
+                InventorySlotRole role = classifyInventorySlot(digitalMiner, personalStorage, inventorySlot);
                 slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, role,
                         Optional.of(new MenuSlotAccess(cell, 0, cell::getStack))));
             } else {
@@ -204,11 +221,16 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
 
     static InventorySlotRole classifyInventorySlot(
             MenuAdapterContext context, InventoryContainerSlot slot) {
-        return classifyInventorySlot(isDigitalMinerMenu(context), slot);
+        return classifyInventorySlot(isDigitalMinerMenu(context), isPersonalStorageMenu(context), slot);
     }
 
     static InventorySlotRole classifyInventorySlot(
             boolean digitalMinerMenu, InventoryContainerSlot slot) {
+        return classifyInventorySlot(digitalMinerMenu, false, slot);
+    }
+
+    static InventorySlotRole classifyInventorySlot(
+            boolean digitalMinerMenu, boolean personalStorageMenu, InventoryContainerSlot slot) {
         IInventorySlot backing = slot.getInventorySlot();
 
         // A virtual/window marker is not itself proof that the backing is
@@ -237,6 +259,11 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 && backing instanceof BasicInventorySlot
                 && slotType == ContainerSlotType.NORMAL) {
             return InventorySlotRole.MACHINE_BUFFER;
+        }
+        if (personalStorageMenu
+                && backing.getClass() == BasicInventorySlot.class
+                && slotType == ContainerSlotType.NORMAL) {
+            return InventorySlotRole.STORAGE;
         }
         return InventorySlotRole.UNKNOWN;
     }
@@ -280,6 +307,9 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 && (tileType == TileEntityEnrichmentChamber.class
                 || tileType == TileEntityEnergizedSmelter.class
                 || tileType == TileEntityCrusher.class)) return true;
+        if (menuType.getSuperclass() == MekanismTileContainer.class
+                && hasName(menuType.getEnclosingClass(), BUILDER_MENU_ENCLOSING_CLASS)
+                && isBuilderMenuTile(tileType)) return true;
         return MekanismTileContainer.class.isAssignableFrom(menuType)
                 && !DigitalMinerConfigContainer.class.isAssignableFrom(menuType)
                 && tileType != null
@@ -300,5 +330,36 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 && context.menu() instanceof MekanismTileContainer<?> tileMenu
                 && !(context.menu() instanceof DigitalMinerConfigContainer)
                 && tileMenu.getTileEntity() instanceof TileEntityDigitalMiner;
+    }
+
+    private static boolean isPersonalStorageMenu(MenuAdapterContext context) {
+        return context != null
+                && context.menu() instanceof MekanismTileContainer<?> tileMenu
+                && isPersonalStorageTile(tileMenu.getTileEntity());
+    }
+
+    static boolean isPersonalStorageTile(Object tile) {
+        if (tile == null) return false;
+        String tileName = tile.getClass().getName();
+        return PERSONAL_CHEST_TILE.equals(tileName) || PERSONAL_BARREL_TILE.equals(tileName);
+    }
+
+    /** Exactly the seven builder-menu tiles, by binary name (no subclass, no other tile). */
+    private static boolean isBuilderMenuTile(Class<?> tileType) {
+        if (tileType == null) return false;
+        return switch (tileType.getName()) {
+            case PERSONAL_CHEST_TILE,
+                    PERSONAL_BARREL_TILE,
+                    "mekanism.common.tile.multiblock.TileEntityDynamicTank",
+                    "mekanism.common.tile.multiblock.TileEntityDynamicValve",
+                    "mekanism.common.tile.multiblock.TileEntityInductionCasing",
+                    "mekanism.common.tile.multiblock.TileEntityInductionPort",
+                    "mekanism.common.tile.multiblock.TileEntityThermalEvaporationController" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean hasName(Class<?> type, String name) {
+        return type != null && name.equals(type.getName());
     }
 }
