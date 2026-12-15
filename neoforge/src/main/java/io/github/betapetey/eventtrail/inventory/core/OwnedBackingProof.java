@@ -41,10 +41,48 @@ public final class OwnedBackingProof {
             "insertItem", "extractItem");
     private static final Set<String> CONTAINER_ACCESS = Set.of("getContainerSize", "getItem", "setItem",
             "getItems", "removeItem", "removeItemNoUpdate", "clearContent");
+    private static final Set<String> MACHINE_CONTAINER_READS = Set.of(
+            "getItem", "getContainerSize", "getItems", "removeItemNoUpdate", "clearContent");
     private static final Logger LOGGER = LogManager.getLogger(OwnedBackingProof.class);
     private static RateLimitedDiagnosticGate sharedWarning = new RateLimitedDiagnosticGate(60_000);
     private static final Map<StoreReference, Registration> REGISTRY = new HashMap<>();
     private static final ReferenceQueue<Object> COLLECTED_STORES = new ReferenceQueue<>();
+
+    record MachineMenuShape(Set<String> menus, Set<String> leaves, Map<String, InventorySlotRole> slotRoles,
+            String ghostSlot, String ghostTypeField, Set<String> ghostTypes) {}
+
+    static final MachineMenuShape REFINED_STORAGE_MACHINE_MENUS = new MachineMenuShape(
+            Set.of(
+                    "com.refinedmods.refinedstorage.common.storage.diskdrive.DiskDriveContainerMenu",
+                    "com.refinedmods.refinedstorage.common.storage.diskinterface.DiskInterfaceContainerMenu",
+                    "com.refinedmods.refinedstorage.common.importer.ImporterContainerMenu",
+                    "com.refinedmods.refinedstorage.common.exporter.ExporterContainerMenu",
+                    "com.refinedmods.refinedstorage.common.constructordestructor.ConstructorContainerMenu",
+                    "com.refinedmods.refinedstorage.common.constructordestructor.DestructorContainerMenu",
+                    "com.refinedmods.refinedstorage.common.networking.WirelessTransmitterContainerMenu",
+                    "com.refinedmods.refinedstorage.common.autocrafting.autocrafter.AutocrafterContainerMenu",
+                    "com.refinedmods.refinedstorage.common.security.SecurityManagerContainerMenu",
+                    "com.refinedmods.refinedstorage.common.networking.NetworkTransmitterContainerMenu"),
+            Set.of(
+                    "com.refinedmods.refinedstorage.common.storage.DiskInventory",
+                    "com.refinedmods.refinedstorage.common.upgrade.UpgradeContainer",
+                    "com.refinedmods.refinedstorage.common.autocrafting.PatternInventory",
+                    "com.refinedmods.refinedstorage.common.support.FilteredContainer",
+                    "com.refinedmods.refinedstorage.common.networking.NetworkCardInventory"),
+            Map.of(
+                    "com.refinedmods.refinedstorage.common.support.containermenu.ValidatedSlot", InventorySlotRole.STORAGE,
+                    "com.refinedmods.refinedstorage.common.autocrafting.PatternSlot", InventorySlotRole.STORAGE,
+                    "com.refinedmods.refinedstorage.common.upgrade.UpgradeSlot", InventorySlotRole.REAL_UPGRADE),
+            "com.refinedmods.refinedstorage.common.support.containermenu.ResourceSlot",
+            "type", Set.of("FILTER", "FILTER_WITH_AMOUNT"));
+
+    static boolean namesMenu(MachineMenuShape shape, Class<?> menu) {
+        return namesMenu(shape, menu.getName());
+    }
+
+    static boolean namesMenu(MachineMenuShape shape, String name) {
+        return shape.menus().contains(name);
+    }
 
     private OwnedBackingProof() {}
 
@@ -89,7 +127,11 @@ public final class OwnedBackingProof {
     }
 
     static Inspection blockProof(BlockEntity owner, Consumer<Throwable> reporter, OwnerFieldReader reader) {
-        return new Inspection(owner, reporter, null, null, reader);
+        return new Inspection(owner, reporter, null, null, reader, null);
+    }
+
+    static Inspection machineMenuProof(BlockEntity owner, MachineMenuShape shape, Consumer<Throwable> reporter) {
+        return new Inspection(owner, reporter, null, null, Field::get, shape);
     }
 
     static Inspection entityProof(Object owner, Container container, Consumer<Throwable> reporter) {
@@ -98,7 +140,7 @@ public final class OwnedBackingProof {
 
     static Inspection entityProof(Object owner, Container container, Container bodyArmor,
             Consumer<Throwable> reporter) {
-        return new Inspection(owner, reporter, container, bodyArmor, Field::get);
+        return new Inspection(owner, reporter, container, bodyArmor, Field::get, null);
     }
 
     @FunctionalInterface
@@ -112,6 +154,7 @@ public final class OwnedBackingProof {
         private final Container entityContainer;
         private final Container bodyArmor;
         private final OwnerFieldReader fieldReader;
+        private final MachineMenuShape machineShape;
         private final Map<Object, Boolean> held = new IdentityHashMap<>();
         private final Map<Object, Result> checked = new IdentityHashMap<>();
         private final Map<Object, List<Cell>> windows = new IdentityHashMap<>();
@@ -120,12 +163,13 @@ public final class OwnedBackingProof {
         private Refusal invalid;
 
         private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer, Container bodyArmor,
-                OwnerFieldReader fieldReader) {
+                OwnerFieldReader fieldReader, MachineMenuShape machineShape) {
             this.owner = owner;
             this.reporter = reporter;
             this.entityContainer = entityContainer;
             this.bodyArmor = bodyArmor;
             this.fieldReader = fieldReader;
+            this.machineShape = machineShape;
         }
 
         Result prove(Object store) {
@@ -263,6 +307,13 @@ public final class OwnedBackingProof {
                 kind = Kind.CONTAINER;
                 size = container.getContainerSize();
                 contents = readField(SimpleContainer.class, "items", container);
+            } else if (machineShape != null && owner instanceof BlockEntity
+                    && value instanceof SimpleContainer container
+                    && machineShape.leaves().contains(value.getClass().getName())
+                    && hasInheritedMachineContainerReads(value.getClass())) {
+                kind = Kind.CONTAINER;
+                size = container.getContainerSize();
+                contents = readField(SimpleContainer.class, "items", container);
             } else if (value == entityContainer && value == owner && value instanceof ContainerEntity container) {
                 kind = Kind.CONTAINER;
                 size = container.getContainerSize();
@@ -281,6 +332,17 @@ public final class OwnedBackingProof {
             }
             return new Leaf(value, kind, size, owner, contents);
         }
+    }
+
+    private static boolean hasInheritedMachineContainerReads(Class<?> type) {
+        for (Class<?> at = type; at != SimpleContainer.class; at = at.getSuperclass()) {
+            for (Method method : at.getDeclaredMethods()) {
+                if (!Modifier.isStatic(method.getModifiers()) && MACHINE_CONTAINER_READS.contains(method.getName())) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static boolean isPlainLeaf(Object leaf, Class<?> base, Set<String> access, Object owner)
@@ -313,6 +375,15 @@ public final class OwnedBackingProof {
         Field field = type.getDeclaredField(name);
         if (!field.trySetAccessible()) throw new Rejected(Refusal.INACCESSIBLE_FIELD);
         return field.get(target);
+    }
+
+    static Object readMachineMenuField(Class<?> type, String name, Object target)
+            throws ReflectiveOperationException {
+        try {
+            return readField(type, name, target);
+        } catch (Rejected inaccessible) {
+            throw new IllegalAccessException(type.getName() + "." + name);
+        }
     }
 
     private static boolean isLive(BlockEntity owner) {

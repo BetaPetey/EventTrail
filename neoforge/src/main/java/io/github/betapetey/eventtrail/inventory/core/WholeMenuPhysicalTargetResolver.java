@@ -174,6 +174,13 @@ public final class WholeMenuPhysicalTargetResolver {
     /** Proves the standard fallback only after exact adapters have declined the menu. */
     public static Optional<ResolvedTarget> resolveOwnedBlock(AbstractContainerMenu menu, Inventory playerInventory,
             Level level, BlockPos position, int maximumSlots, Consumer<Throwable> failureReporter) {
+        return resolveOwnedBlock(menu, playerInventory, level, position, maximumSlots, failureReporter,
+                OwnedBackingProof.REFINED_STORAGE_MACHINE_MENUS);
+    }
+
+    static Optional<ResolvedTarget> resolveOwnedBlock(AbstractContainerMenu menu, Inventory playerInventory,
+            Level level, BlockPos position, int maximumSlots, Consumer<Throwable> failureReporter,
+            OwnedBackingProof.MachineMenuShape shape) {
         if (!boundedMenu(menu, playerInventory, maximumSlots) || level == null || position == null) {
             return Optional.empty();
         }
@@ -187,11 +194,13 @@ public final class WholeMenuPhysicalTargetResolver {
             return Optional.empty();
         }
         try {
-            return describeOwned(menu, playerInventory, owner, OwnedBackingProof.blockProof(owner, failureReporter),
-                    null, null)
+            boolean namedMachineMenu = OwnedBackingProof.namesMenu(shape, menu.getClass());
+            var proof = namedMachineMenu ? OwnedBackingProof.machineMenuProof(owner, shape, failureReporter)
+                    : OwnedBackingProof.blockProof(owner, failureReporter);
+            return describeOwned(menu, playerInventory, owner, proof, null, null, namedMachineMenu ? shape : null)
                     .map(owned -> new ResolvedTarget(null, List.of(owner), List.of(position.immutable()),
                             position, blockKey(level, position), BackingContextKind.WORLD_BLOCK, owned));
-        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
             failureReporter.accept(failure);
             return Optional.empty();
         }
@@ -234,10 +243,11 @@ public final class WholeMenuPhysicalTargetResolver {
                 if (bodyArmor == null || bodyArmor == store) return Optional.empty();
             }
             return describeOwned(menu, playerInventory, entity,
-                    OwnedBackingProof.entityProof(entity, store, bodyArmor, failureReporter), horseInventory, bodyArmor)
+                    OwnedBackingProof.entityProof(entity, store, bodyArmor, failureReporter),
+                    horseInventory, bodyArmor, null)
                     .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
                             ContainerTarget.entityKey(uuid), BackingContextKind.ENTITY_BOUND, owned));
-        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
             failureReporter.accept(failure);
             return Optional.empty();
         }
@@ -253,7 +263,8 @@ public final class WholeMenuPhysicalTargetResolver {
     }
 
     private static Optional<OwnedMenu> describeOwned(AbstractContainerMenu menu, Inventory inventory, Object owner,
-            OwnedBackingProof.Inspection proof, Container horseInventory, Container bodyArmor) {
+            OwnedBackingProof.Inspection proof, Container horseInventory, Container bodyArmor,
+            OwnedBackingProof.MachineMenuShape shape) throws ReflectiveOperationException {
         boolean horseEquipment = bodyArmor != null;
         if (horseEquipment && (menu.slots.size() < 2
                 || !isVanillaHorseSaddleSlot(menu.slots.get(0), horseInventory)
@@ -280,15 +291,17 @@ public final class WholeMenuPhysicalTargetResolver {
                     && (slot.container == bodyArmor || !nativeSlotAccess(slot)))) return Optional.empty();
             Object store = slot instanceof SlotItemHandler itemSlot ? itemSlot.getItemHandler() : slot.container;
             var result = proof.prove(store);
+            boolean namedGhost = shape != null && slot.getClass().getName().equals(shape.ghostSlot());
             if (!result.accepted()) {
-                if (result.refusal() != OwnedBackingProof.Refusal.NO_OWNER_FIELD
-                        || StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, false) != InventorySlotRole.GHOST_FILTER) {
-                    return Optional.empty();
-                }
+                if (result.refusal() != OwnedBackingProof.Refusal.NO_OWNER_FIELD) return Optional.empty();
+                boolean ghost = namedGhost ? isMachineFilterSlot(slot, shape)
+                        : StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, false) == InventorySlotRole.GHOST_FILTER;
+                if (!ghost) return Optional.empty();
                 declared.add(new MenuPhysicalBacking.DeclaredSlot(
                         index, slot, InventorySlotRole.GHOST_FILTER, Optional.empty()));
                 continue;
             }
+            if (namedGhost) return Optional.empty();
             if (windows.put(store, true) == null) {
                 examinedCells += result.cells().size();
                 if (examinedCells > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) return Optional.empty();
@@ -310,9 +323,12 @@ public final class WholeMenuPhysicalTargetResolver {
             var cell = result.cells().get(nativeIndex);
             var backing = byLeaf.get(cell.leaf().identity());
             int projected = backing.indices.get(cell.index());
-            var role = horseEquipment && index < 2
-                    ? InventorySlotRole.STORAGE
-                    : StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, true);
+            var role = shape == null ? null : shape.slotRoles().get(slot.getClass().getName());
+            if (role == null) {
+                role = horseEquipment && index < 2
+                        ? InventorySlotRole.STORAGE
+                        : StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, true);
+            }
             InventorySlotRole previousRole = backing.represented.putIfAbsent(projected, role);
             if (previousRole != null && previousRole != role) return Optional.empty();
             declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, role, Optional.of(
@@ -324,6 +340,13 @@ public final class WholeMenuPhysicalTargetResolver {
         var description = new MenuPhysicalBacking.Description(owner,
                 backings.stream().map(ProjectedBacking::describe).toList(), declared, true);
         return Optional.of(new OwnedMenu(description, originalCells));
+    }
+
+    private static boolean isMachineFilterSlot(Slot slot, OwnedBackingProof.MachineMenuShape shape)
+            throws ReflectiveOperationException {
+        if (slot.container.getClass() != SimpleContainer.class) return false;
+        Object type = OwnedBackingProof.readMachineMenuField(slot.getClass(), shape.ghostTypeField(), slot);
+        return type instanceof Enum<?> slotType && shape.ghostTypes().contains(slotType.name());
     }
 
     private static boolean isVanillaHorseSaddleSlot(Slot slot, Container store) {
