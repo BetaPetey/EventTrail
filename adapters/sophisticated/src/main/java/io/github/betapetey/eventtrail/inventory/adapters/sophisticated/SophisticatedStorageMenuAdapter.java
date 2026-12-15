@@ -25,6 +25,7 @@ import net.p3pp3rf1y.sophisticatedcore.common.gui.StorageInventorySlot;
 import net.p3pp3rf1y.sophisticatedstorage.block.BarrelBlockEntity;
 import net.p3pp3rf1y.sophisticatedstorage.block.ChestBlockEntity;
 import net.p3pp3rf1y.sophisticatedstorage.block.ChestBlock;
+import net.p3pp3rf1y.sophisticatedstorage.block.ShulkerBoxBlockEntity;
 import net.p3pp3rf1y.sophisticatedstorage.block.StorageBlockEntity;
 import net.p3pp3rf1y.sophisticatedstorage.block.StorageWrapper;
 import net.p3pp3rf1y.sophisticatedstorage.common.gui.StorageContainerMenu;
@@ -35,16 +36,19 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
- * Exact adapter for Sophisticated Storage's directly opened chest and barrel
- * menus in the validated 1.21.1 generation.
+ * Exact adapter for Sophisticated Storage's directly opened chest, barrel and
+ * shulker box menus in the validated 1.21.1 generation.
  *
  * <p>The optional-mod types in this class are deliberately isolated from the
  * neutral adapter registry. No version is read and no artifact is checked (build B
  * R1d and F1-4): the behaviour path is chosen at first use by what is present
  * ({@link #path()}).</p>
  *
- * <p>Controller/proxy menus, settings menus, shulker boxes, and heterogeneous
- * upgrade-tab slots are intentionally outside this adapter's claim.</p>
+ * <p>Shulker boxes pass the same per-path checks as chests and barrels.
+ * A Limited Barrel's menu is refused with {@link #MENU_REASON}.</p>
+ *
+ * <p>Controller/proxy menus, settings menus, and heterogeneous upgrade-tab
+ * slots are intentionally outside this adapter's claim.</p>
  */
 public final class SophisticatedStorageMenuAdapter implements MenuTransactionAdapter {
     /** Provider ids are row data: byte for byte per tested build (1.6.8/1.5.17, 1.5.91/1.5.1 and 1.4.90, 1.5.85/1.4.86). */
@@ -536,10 +540,12 @@ public final class SophisticatedStorageMenuAdapter implements MenuTransactionAda
     static boolean isSupportedDirectStorage(StorageBlockEntity storage) {
         Path path = path();
         if (path == Path.CURRENT) return storage != null
-                && (storage.getClass() == ChestBlockEntity.class || storage.getClass() == BarrelBlockEntity.class);
+                && (storage.getClass() == ChestBlockEntity.class || storage.getClass() == BarrelBlockEntity.class
+                || storage.getClass() == ShulkerBoxBlockEntity.class);
         // An OFF path admits no storage, so no descriptor, target or observed slot is produced on it.
         if (!path.records()) return false;
-        return storage instanceof ChestBlockEntity || storage instanceof BarrelBlockEntity;
+        return storage instanceof ChestBlockEntity || storage instanceof BarrelBlockEntity
+                || storage instanceof ShulkerBoxBlockEntity;
     }
 
     static boolean isSupportedPhysicalWrapper(Object wrapper) {
