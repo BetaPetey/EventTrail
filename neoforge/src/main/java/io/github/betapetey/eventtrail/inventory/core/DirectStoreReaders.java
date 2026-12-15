@@ -31,7 +31,8 @@ public final class DirectStoreReaders {
         }
     }
 
-    static final List<Spec> SPECS = List.of();
+    static final List<Spec> SPECS = List.of(new Spec(AdapterKey.SUPPLEMENTARIES,
+            "io.github.betapetey.eventtrail.inventory.adapters.supplementaries.SupplementariesNoticeBoardReader"));
 
     record Registered(AdapterKey key, String site, DirectStoreReader reader) {
         Registered {
@@ -193,6 +194,12 @@ public final class DirectStoreReaders {
         }
         Constructor<?> constructor = type.getConstructor();
         return (DirectStoreReader) constructor.newInstance();
+    }
+
+    /** Installs one production spec without requiring a ModList in the test JVM. */
+    static void useSpecForTests(Spec spec) throws ReflectiveOperationException {
+        useForTests(spec == null ? null : List.of(new Registered(
+                spec.key(), site(spec.readerClassName()), instantiate(spec.readerClassName()))));
     }
 
     static void useForTests(List<Registered> readers) {

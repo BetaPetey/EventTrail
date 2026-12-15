@@ -100,7 +100,7 @@ public final class MantleLecternActions {
         String label = state.getBlock().getName().getString();
         if (label.isBlank()) label = AdapterKey.MANTLE.displayName();
         ContainerTarget target = ContainerTarget.block(dimension, location, label, BackingContextKind.WORLD_BLOCK,
-                dimension + "|" + location.getX() + "," + location.getY() + "," + location.getZ() + "|mantle");
+                dimension + "|" + location.getX() + "," + location.getY() + "," + location.getZ());
         PhysicalContainerLocationBinding binding =
                 PhysicalContainerLocationBinding.capture(level, target, List.of(lectern), () -> true).orElse(null);
         return binding == null ? null : new Action(player, level, location, lectern, book.copy(), id, binding);

@@ -33,7 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *     is {@link ItemStack} (a {@code NonNullList<ItemStack>}). These are proven stores of the block entity.</li>
  *     <li>owned leaf handlers: an {@link ItemStackHandler} or {@link SimpleContainer} subclass that declares none of the
  *     read methods below the base, whose own fields hold only plain values or the block entity itself, at least one of
- *     them the block entity (an anonymous {@code new ItemStackHandler(n) {...}} of the block entity); or a
+ *     them the block entity (an anonymous {@code new ItemStackHandler(n) {...}} of the block entity).
+ *     Stateless lambdas count as plain values for {@code ItemStackHandler} subclasses. Also proven is a
  *     {@code SimpleContainer} whose every listener is the block entity. A strict stand-in for GF-OWNEDBACKING's leaf
  *     proof, which has not landed: an exact plain class, or one shared with anything else, is not proven.</li>
  *     <li>unproven views: the block entity itself when it is a {@link Container}, and every other
@@ -295,8 +296,9 @@ final class DirectStoreSources {
     }
 
     /**
-     * The fields declared below {@code base} hold only null, primitives, boxed values, strings, enums or the owner;
-     * with {@code needOwner}, at least one holds the owner.
+     * The fields declared below {@code base} hold only null, primitives, boxed values, strings, enums or the owner.
+     * Stateless lambdas also count as plain values for {@code ItemStackHandler} subclasses.
+     * With {@code needOwner}, at least one field holds the owner.
      */
     static boolean plainFields(Object owner, Object value, Class<?> base, boolean needOwner) {
         boolean bound = false;
@@ -312,6 +314,7 @@ final class DirectStoreSources {
                         bound = true;
                         continue;
                     }
+                    if (base == ItemStackHandler.class && statelessLambda(held)) continue;
                     return false;
                 }
             }
@@ -319,6 +322,19 @@ final class DirectStoreSources {
             return false;
         }
         return bound || !needOwner;
+    }
+
+    private static boolean statelessLambda(Object held) {
+        try {
+            Class<?> type = held.getClass();
+            if (!type.isHidden() || !type.isSynthetic()) return false;
+            for (Field field : type.getDeclaredFields()) {
+                if (!Modifier.isStatic(field.getModifiers())) return false;
+            }
+            return true;
+        } catch (Throwable unreadable) {
+            return false;
+        }
     }
 
     private static boolean plainValue(Object held) {

@@ -150,6 +150,7 @@ io.github.betapetey.eventtrail.inventory.adapters.storagenetwork.StorageNetworkD
 io.github.betapetey.eventtrail.inventory.adapters.storageracks.StorageRacksBinding	storageracks	storageracks	support
 io.github.betapetey.eventtrail.inventory.adapters.storageracks.StorageRacksMenuAdapter	storageracks	storageracks	adapter
 io.github.betapetey.eventtrail.inventory.adapters.storageracks.StorageRacksOperations	storageracks	storageracks	support
+io.github.betapetey.eventtrail.inventory.adapters.supplementaries.SupplementariesNoticeBoardReader	supplementaries	supplementaries	support
 io.github.betapetey.eventtrail.inventory.adapters.tombstone.TombstoneGraveSpec	tombstone	tombstone	support
 io.github.betapetey.eventtrail.inventory.adapters.transferlabels.TransferLabelsRemovals	transferlabels	transfer_labels	support
 io.github.betapetey.eventtrail.inventory.adapters.translocators.TranslocatorsGridActions	translocators	translocators	support

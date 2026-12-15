@@ -179,7 +179,9 @@ public enum AdapterKey {
     /** Let's Do Farm & Charm: the plow and seeder carts a player pulls on foot (the pulled scope and the sow permit); no menu. */
     FARM_AND_CHARM(Kind.BRIDGE, "farm_and_charm", "Let's Do Farm & Charm"),
     /** Menu key added with the ProjectE Alchemical Bag adapter. */
-    PROJECTE(Kind.MENU, "projecte", "ProjectE");
+    PROJECTE(Kind.MENU, "projecte", "ProjectE"),
+    /** Supplementaries Notice Board direct-store reader (no menu, no hook). */
+    SUPPLEMENTARIES(Kind.BRIDGE, "supplementaries", "Supplementaries");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {
