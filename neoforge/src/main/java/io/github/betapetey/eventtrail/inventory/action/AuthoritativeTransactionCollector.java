@@ -1,5 +1,6 @@
 package io.github.betapetey.eventtrail.inventory.action;
 
+import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 
@@ -25,6 +26,15 @@ public final class AuthoritativeTransactionCollector {
             TransactionDirection direction,
             InventoryItemIdentity item,
             long quantity) {
+        return record(direction, item, quantity, null);
+    }
+
+    /** Adds one committed transfer with an optional target for this transfer only. */
+    public boolean record(
+            TransactionDirection direction,
+            InventoryItemIdentity item,
+            long quantity,
+            ContainerTarget target) {
         if (state != State.OPEN || direction == null || item == null || quantity <= 0L) {
             return false;
         }
@@ -33,7 +43,7 @@ public final class AuthoritativeTransactionCollector {
             state = State.INVALID;
             return false;
         }
-        transfers.add(new Transfer(direction, item, quantity));
+        transfers.add(new Transfer(direction, item, quantity, target));
         return true;
     }
 
@@ -69,7 +79,12 @@ public final class AuthoritativeTransactionCollector {
     public record Transfer(
             TransactionDirection direction,
             InventoryItemIdentity item,
-            long quantity) {
+            long quantity,
+            ContainerTarget target) {
+        public Transfer(TransactionDirection direction, InventoryItemIdentity item, long quantity) {
+            this(direction, item, quantity, null);
+        }
+
         public Transfer {
             direction = Objects.requireNonNull(direction, "direction");
             item = Objects.requireNonNull(item, "item");

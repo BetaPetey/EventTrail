@@ -2161,9 +2161,23 @@ public final class UniversalContainerTracker {
             ItemStack stack,
             TransactionDirection direction,
             long quantity) {
+        recordAuthoritativeTransfer(actor, stack, direction, quantity, null);
+    }
+
+    /**
+     * Accepts one exact committed item operation with an optional transfer target.
+     * A null {@code at} uses the action's resolved target. A non-null {@code at}
+     * must be on the action's block or the whole action is refused.
+     */
+    public static void recordAuthoritativeTransfer(
+            ServerPlayer actor,
+            ItemStack stack,
+            TransactionDirection direction,
+            long quantity,
+            ContainerTarget at) {
         // R2-menu: the outermost catch of this entry point; the open action is discarded, never half-recorded.
         try {
-            collectAuthoritativeTransfer(actor, stack, direction, quantity);
+            collectAuthoritativeTransfer(actor, stack, direction, quantity, at);
         } catch (Throwable failure) {
             try {
                 abortCurrentAuthoritativeAction();
@@ -2178,7 +2192,8 @@ public final class UniversalContainerTracker {
             ServerPlayer actor,
             ItemStack stack,
             TransactionDirection direction,
-            long quantity) {
+            long quantity,
+            ContainerTarget at) {
         if (actor == null || stack == null || stack.isEmpty() || quantity <= 0L) return;
         ActionToken token = ACTIVE_AUTHORITATIVE_ACTION.get();
         if (token == null || !token.authoritative()) return;
@@ -2191,6 +2206,7 @@ public final class UniversalContainerTracker {
                 : SESSIONS.get(token.playerId) != session ? "session"
                 : !session.actionInProgress ? "not-in-action"
                 : OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId()) ? "adapter-disabled"
+                : at != null && !sameBlock(at, token.authoritativeTarget) ? "target-other-block"
                 : null;
         if (changed != null || !EventTrailManager.getInstance().admitCapture()) {
             if (changed != null) {
@@ -2202,7 +2218,7 @@ public final class UniversalContainerTracker {
 
         try {
             if (!token.authoritativeCollector.record(
-                    direction, InventoryItemIdentity.of(stack), quantity)
+                    direction, InventoryItemIdentity.of(stack), quantity, at)
                     && token.authoritativeCollector.invalid()
                     && !token.authoritativeOverflowReported) {
                 token.authoritativeOverflowReported = true;
@@ -2217,6 +2233,13 @@ public final class UniversalContainerTracker {
                     EventTrailDiagnostics.sanitizeLogValue(actor.getName().getString(), 64),
                     EventTrailDiagnostics.safeFailureSummary(failure));
         }
+    }
+
+    private static boolean sameBlock(ContainerTarget extra, ContainerTarget resolved) {
+        return extra.hasAccessPosition()
+                && resolved.hasAccessPosition()
+                && extra.dimensionId().equals(resolved.dimensionId())
+                && extra.accessPosition().equals(resolved.accessPosition());
     }
 
     /** Completes one successful Minecraft menu action without invoking menu behavior again. */
@@ -2273,7 +2296,7 @@ public final class UniversalContainerTracker {
                                 transfer.direction(),
                                 transfer.item(),
                                 transfer.quantity(),
-                                token.authoritativeTarget,
+                                transfer.target() != null ? transfer.target() : token.authoritativeTarget,
                                 session.adapter.adapterId(),
                                 EvidenceKind.AUTHORITATIVE_MOD_OPERATION,
                                 InventorySlotRole.STORAGE);
