@@ -330,6 +330,14 @@
             <sha256 value="cbecac21acbaf323349afa263b22cda67c3e836f928f6cf3f951ba460c196d15" origin="EventTrail pin (internal-testing real-jar tests, required dependency Accessories); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
          </artifact>
       </component>
+      <component group="curse.maven" name="apotheosis-313970" version="8993983">
+         <artifact name="apotheosis-313970-8993983.jar">
+            <sha256 value="23a8b4a21d0d8744f097c77c8a96fcba14c4b95f3b1bb542412f40dab272872e" origin="EventTrail pin (internal-testing fixed test runtime jar, Apotheosis 8.9.0); equals the hash-checked jar-round-all-02 copy (CurseForge sha1 match)"/>
+         </artifact>
+         <artifact name="apotheosis-313970-8993983.pom">
+            <sha256 value="34a5c6fc80446bb276eb954176171129d1db61d5b09968c49aedd13486e97fd0" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
+      </component>
       <component group="curse.maven" name="architectury-api-419699" version="9608861">
          <artifact name="architectury-api-419699-9608861.jar">
             <sha256 value="aa558d884c9d35399bf5471e042d6be30c32e4a1cf0a5d06a4480ad49dba3ac0" origin="EventTrail pin (internal-testing real-jar tests VINERY FARM_AND_CHARM BREWERY COBBLEFURNIES POWERGRID BEACHPARTY, required dependency Architectury API); equals the hash-checked grave-jars-01 copy"/>
@@ -505,6 +513,14 @@
             <sha256 value="cdee2fc7b5c6657384707fcbaf0074520654b7976e2a0f87ebba58a0d89519e3" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
+      <component group="curse.maven" name="cucumber-272335" version="8035802">
+         <artifact name="cucumber-272335-8035802.jar">
+            <sha256 value="371f9551c676b76a39d5580be28f5cfeff364e131ad138fbf7108aeb2712f43f" origin="EventTrail pin (internal-testing fixed test runtime jar, Cucumber 8.0.16, required dependency of Mystical Agriculture); equals the hash-checked jar-round-02 copy (CurseForge sha1 match)"/>
+         </artifact>
+         <artifact name="cucumber-272335-8035802.pom">
+            <sha256 value="3cda1bf4e55dfc530367ba6e013d06e4898abb3cad37af7e0c4d84ce9cf28525" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
+      </component>
       <component group="curse.maven" name="custom-machinery-457017" version="9117760">
          <artifact name="custom-machinery-457017-9117760.jar">
             <sha256 value="243e4a06d94d6409cf0d22a92d754b3d30c1c85617081b27ca58ece0490934a8" origin="EventTrail pin (internal-testing real-jar test CUSTOM_MACHINERY); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
@@ -537,6 +553,14 @@
          </artifact>
          <artifact name="ecologics-570463-9446424.pom">
             <sha256 value="43bf0b53d51ff838c8d60c417516f0dc499fb603ba983bcb2236033aa00f24c6" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
+      </component>
+      <component group="curse.maven" name="extreme-reactors-250277" version="7344744">
+         <artifact name="extreme-reactors-250277-7344744.jar">
+            <sha256 value="74fdfdfc91c3c8e5a439d411e6f081d12193635fffe2c55142f2f28f75b9d621" origin="EventTrail pin (internal-testing fixed test runtime jar, Extreme Reactors 2.4.28); equals the hash-checked jar-round-all-02 copy (CurseForge sha1 match)"/>
+         </artifact>
+         <artifact name="extreme-reactors-250277-7344744.pom">
+            <sha256 value="14150a35a314e72d0883af949b6b79f155cac215f482c1f51bad2af1d37df55d" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="farm-and-charm-1038103" version="9203717">
@@ -660,6 +684,14 @@
             <sha256 value="87773b40504af562ae647188993b607d80f53b31c4b4c2830aeff0d69fe1489c" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
+      <component group="curse.maven" name="mystical-agriculture-246640" version="9291239">
+         <artifact name="mystical-agriculture-246640-9291239.jar">
+            <sha256 value="15c2cbde18f25d228b8da26d8c6a040f217f24cc73084b8176d3e18e7140971e" origin="EventTrail pin (internal-testing fixed test runtime jar, Mystical Agriculture 8.0.29); equals the hash-checked jar-round-all-02 copy (CurseForge sha1 match)"/>
+         </artifact>
+         <artifact name="mystical-agriculture-246640-9291239.pom">
+            <sha256 value="60b02f3fc0ef4b4e434116723b1f59eb5e98c0b30728ffedadd8201a7541c898" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
+      </component>
       <component group="curse.maven" name="nether-chested-857971" version="7255815">
          <artifact name="nether-chested-857971-7255815.jar">
             <sha256 value="a1bf829366a4d6f489c5fa40ddefe8bc65d2f267f81a5bf18fc91d1f0e7aab80" origin="EventTrail pin (internal-testing real-jar test NETHER_CHESTED); equals the hash-checked jar-round-01 copy"/>
@@ -671,6 +703,14 @@
       <component group="curse.maven" name="openblocks-elevator-250832" version="6199696">
          <artifact name="openblocks-elevator-250832-6199696.jar">
             <sha256 value="c3908b14549addaa18951c473d2d1f67a3df61bcf5599c6031e71ca5685bf14c" origin="EventTrail pin (internal-testing real-jar tests, OpenBlocks Elevator 1.11.4); equals the hash-checked jar-round-all-02 copy; the pom hash is added by the online fill"/>
+         </artifact>
+      </component>
+      <component group="curse.maven" name="placebo-283644" version="9153039">
+         <artifact name="placebo-283644-9153039.jar">
+            <sha256 value="d8952c019d6e54befe37155bc9876985ec57bf73dd33872115c7a65ac6bceba0" origin="EventTrail pin (internal-testing fixed test runtime jar, Placebo 9.9.4, required dependency of Apotheosis); equals the hash-checked jar-round-03 copy (CurseForge sha1 match)"/>
+         </artifact>
+         <artifact name="placebo-283644-9153039.pom">
+            <sha256 value="de33a6765c0f468338a27e42a8ae3ac1e643a2dbcdb5a99118d10114e95cda6b" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="plonk-345779" version="6343120">
@@ -925,6 +965,14 @@
          </artifact>
          <artifact name="trashcans-394535-9289326.pom">
             <sha256 value="ecb1c13d6f59d430d204fb35252cefce724a71d7d78ef2e6c54bbae24037ef36" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
+      </component>
+      <component group="curse.maven" name="zerocore-247921" version="7344742">
+         <artifact name="zerocore-247921-7344742.jar">
+            <sha256 value="54ac755031b05c3a5b6ddfa22dabc45fb3775481041503dcecd75e5e86627779" origin="EventTrail pin (internal-testing fixed test runtime jar, ZeroCore 2.4.21, required dependency of Extreme Reactors); equals the hash-checked jar-round-all-02 copy (CurseForge sha1 match)"/>
+         </artifact>
+         <artifact name="zerocore-247921-7344742.pom">
+            <sha256 value="f916f06ec259ece70830350415ca1a2f70ff5fde814a51ce1bbf003040c06885" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="zeta-968868" version="7980010">
