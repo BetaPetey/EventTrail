@@ -1,6 +1,7 @@
 package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
+import net.minecraft.core.NonNullList;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.SimpleContainer;
@@ -37,6 +38,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *     Stateless lambdas count as plain values for {@code ItemStackHandler} subclasses. Also proven is a
  *     {@code SimpleContainer} whose every listener is the block entity. A strict stand-in for GF-OWNEDBACKING's leaf
  *     proof, which has not landed: an exact plain class, or one shared with anything else, is not proven.</li>
+ *     <li>Cooking for Blockheads' verified Balm backing, with the Oven's five exact views read once as
+ *     the full owned store.</li>
  *     <li>unproven views: the block entity itself when it is a {@link Container}, and every other
  *     {@link IItemHandler} or {@link Container} field. They are read only to see whether they changed.</li>
  * </ul>
@@ -64,7 +67,10 @@ final class DirectStoreSources {
     }
 
     /** One source read once: the live stack references, their copies, and whether it is a proven store. */
-    record Reading(List<ItemStack> refs, List<ItemStack> copies, boolean proven) {
+    record Reading(List<ItemStack> refs, List<ItemStack> copies, boolean proven, List<Object> ownership) {
+        Reading(List<ItemStack> refs, List<ItemStack> copies, boolean proven) {
+            this(refs, copies, proven, List.of());
+        }
     }
 
     /** What the selection found. */
@@ -94,6 +100,21 @@ final class DirectStoreSources {
 
     private static final Set<String> HANDLER_READS = Set.of("getStackInSlot", "getSlots", "setStackInSlot");
     private static final Set<String> CONTAINER_READS = Set.of("getItem", "getContainerSize", "setItem", "getItems");
+
+    private static final String KITCHEN_ENTITY = "net.blay09.mods.cookingforblockheads.block.entity.";
+    private static final String BALM_CONTAINER = "net.blay09.mods.balm.api.container.";
+    private static final List<OvenView> OVEN_VIEWS = List.of(
+            new OvenView("inputContainer", 0, 3),
+            new OvenView("fuelContainer", 3, 4),
+            new OvenView("outputContainer", 4, 7),
+            new OvenView("processingContainer", 7, 16),
+            new OvenView("toolsContainer", 16, 20));
+
+    private record OvenView(String name, int min, int max) {
+    }
+
+    private record CookingStore(Field field, Container backing, List<Field> aliases, List<Object> identity) {
+    }
 
     private DirectStoreSources() {
     }
@@ -153,13 +174,24 @@ final class DirectStoreSources {
     }
 
     /**
-     * Every source of {@code owner} now: its candidate fields in layout order, then the owner itself when it is a
-     * {@link Container} (an unproven view).
+     * Every source of {@code owner} now: one reading per candidate field in layout order, then the owner itself when it
+     * is a {@link Container} (an unproven view). The verified Cooking for Blockheads Oven views are skipped, because
+     * the full backing stands for them, so a reading's index in the result is not its candidate's index in the layout.
      */
     static List<Reading> read(Object owner, Layout layout) throws Unreadable {
         if (owner == null || layout == null || layout.refused()) throw new Unreadable("layout");
+        CookingStore cooking = cookingStore(owner);
         List<Reading> readings = new ArrayList<>();
         for (Candidate candidate : layout.candidates()) {
+            if (cooking != null) {
+                // Only the verified views of this backing are redundant. Read every other candidate as usual.
+                if (cooking.aliases().contains(candidate.field())) continue;
+                if (cooking.field().equals(candidate.field())) {
+                    Reading backing = readValue(owner, candidate.shape(), cooking.backing());
+                    readings.add(new Reading(backing.refs(), backing.copies(), true, cooking.identity()));
+                    continue;
+                }
+            }
             Object value;
             try {
                 value = candidate.field().get(owner);
@@ -263,6 +295,100 @@ final class DirectStoreSources {
         return listenersAreOwner(owner, container);
     }
 
+    /**
+     * Cooking for Blockheads 21.1.24 constructs these exact Balm 21.0.66 stores from slot counts.
+     * The anonymous container's enclosing instance must be the clicked owner, including an inherited Cabinet.
+     */
+    private static CookingStore cookingStore(Object owner) {
+        Class<?> type = owner.getClass();
+        String name = type.getName();
+        boolean cabinet = name.equals(KITCHEN_ENTITY + "CabinetBlockEntity");
+        Class<?> declaring = cabinet ? type.getSuperclass() : type;
+        if (cabinet && !declaring.getName().equals(KITCHEN_ENTITY + "CounterBlockEntity")) return null;
+
+        int slots = switch (declaring.getName()) {
+            case KITCHEN_ENTITY + "CounterBlockEntity" -> 27;
+            case KITCHEN_ENTITY + "FridgeBlockEntity" -> 27;
+            case KITCHEN_ENTITY + "OvenBlockEntity" -> 20;
+            case KITCHEN_ENTITY + "ToasterBlockEntity", KITCHEN_ENTITY + "ToolRackBlockEntity" -> 2;
+            default -> 0;
+        };
+        if (slots == 0) return null;
+
+        try {
+            Field field = privateFinalField(declaring, "container");
+            Class<?> balm = field.getType();
+            if (!balm.getName().equals(BALM_CONTAINER + "DefaultContainer")) return null;
+            if (!(field.get(owner) instanceof Container backing)) return null;
+            Class<?> implementation = backing.getClass();
+            if (!implementation.getName().equals(declaring.getName() + "$1")
+                    || implementation.getSuperclass() != balm
+                    || !readsUnchanged(implementation, balm, CONTAINER_READS)) return null;
+            Field enclosing = implementation.getDeclaredField("this$0");
+            if (!enclosing.isSynthetic() || !Modifier.isFinal(enclosing.getModifiers())
+                    || Modifier.isStatic(enclosing.getModifiers()) || enclosing.getType() != declaring
+                    || !enclosing.trySetAccessible() || enclosing.get(backing) != owner) return null;
+
+            Field itemsField = balm.getDeclaredField("items");
+            if (itemsField.getType() != NonNullList.class || Modifier.isStatic(itemsField.getModifiers())
+                    || !itemsField.trySetAccessible() || !(itemsField.get(backing) instanceof NonNullList<?> items)) {
+                return null;
+            }
+            int size = items.size();
+            if (size != slots && !(declaring.getName().equals(KITCHEN_ENTITY + "CounterBlockEntity") && size == 54)) {
+                return null;
+            }
+
+            List<Object> identity = new ArrayList<>();
+            identity.add(backing);
+            identity.add(items);
+            List<Field> aliases = new ArrayList<>();
+            if (name.equals(KITCHEN_ENTITY + "OvenBlockEntity")) {
+                for (OvenView spec : OVEN_VIEWS) {
+                    Field alias = privateFinalField(declaring, spec.name());
+                    Object view = alias.get(owner);
+                    if (!ovenAlias(alias.getType(), view, backing, spec)) return null;
+                    aliases.add(alias);
+                    identity.add(view);
+                }
+            }
+            return new CookingStore(field, backing, List.copyOf(aliases), List.copyOf(identity));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    private static boolean ovenAlias(Class<?> type, Object view, Container backing, OvenView spec)
+            throws ReflectiveOperationException {
+        if (!type.getName().equals(BALM_CONTAINER + "SubContainer") || view == null || view.getClass() != type) {
+            return false;
+        }
+        Field container = privateFinalField(type, "container");
+        Field min = privateFinalField(type, "minSlot");
+        Field max = privateFinalField(type, "maxSlot");
+        return container.getType() == Container.class && container.get(view) == backing
+                && min.getType() == int.class && min.getInt(view) == spec.min()
+                && max.getType() == int.class && max.getInt(view) == spec.max();
+    }
+
+    private static Field privateFinalField(Class<?> owner, String name) throws ReflectiveOperationException {
+        Field field = owner.getDeclaredField(name);
+        int modifiers = field.getModifiers();
+        if (!Modifier.isPrivate(modifiers) || !Modifier.isFinal(modifiers) || Modifier.isStatic(modifiers)
+                || !field.trySetAccessible()) throw new IllegalAccessException(name);
+        return field;
+    }
+
+    private static boolean sameOwnership(Reading before, Reading after) {
+        List<Object> first = before.ownership();
+        List<Object> second = after.ownership();
+        if (first.size() != second.size()) return false;
+        for (int i = 0; i < first.size(); i++) {
+            if (first.get(i) != second.get(i)) return false;
+        }
+        return true;
+    }
+
     private static boolean listenersAreOwner(Object owner, SimpleContainer container) {
         try {
             Field listeners = SimpleContainer.class.getDeclaredField("listeners");
@@ -350,7 +476,10 @@ final class DirectStoreSources {
         if (before == null || after == null || before.size() != after.size()) throw new Unreadable("sources");
         int count = before.size();
         int[] group = new int[count];
-        for (int i = 0; i < count; i++) group[i] = i;
+        for (int i = 0; i < count; i++) {
+            if (!sameOwnership(before.get(i), after.get(i))) throw new Unreadable("ownership changed");
+            group[i] = i;
+        }
         for (int i = 0; i < count; i++) {
             for (int j = 0; j < i; j++) {
                 if (group[j] != j) continue;
