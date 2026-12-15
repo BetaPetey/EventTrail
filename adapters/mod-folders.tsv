@@ -58,6 +58,7 @@ io.github.betapetey.eventtrail.inventory.adapters.create.CreateMountedMenuAdapte
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateOpeningScope	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateOrientedPose	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateStorageCarrier	create	create	support
+io.github.betapetey.eventtrail.inventory.adapters.create.CreateTableClothActions	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateToolboxActions	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.SophisticatedCreateMountedMenuAdapter	create+sophisticated	create,sophisticatedstorage,sophisticatedstoragecreateintegration	adapter
 io.github.betapetey.eventtrail.inventory.adapters.createconfection.CreateConfectionTrayActions	createmechanicalconfection	createmechanicalconfection	support
@@ -248,6 +249,7 @@ io.github.betapetey.eventtrail.mixin.create.CreateOrderRequestMixin	create	creat
 io.github.betapetey.eventtrail.mixin.create.CreateOrientedMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateStorageCallSiteMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateStorageWrapperMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateTableClothUseMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateToolboxDisposeMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateToolboxEquipMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.SophisticatedMountedMenuCarrierMixin	create+sophisticated	sophisticatedstoragecreateintegration	mixin

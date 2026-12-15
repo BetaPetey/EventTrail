@@ -103,6 +103,7 @@
     "create.CreateOrderRequestMixin",
     "create.CreateToolboxEquipMixin",
     "create.CreateToolboxDisposeMixin",
+    "create.CreateTableClothUseMixin",
     "create.SophisticatedMountedMenuCarrierMixin",
     "create.SophisticatedMountedOpenPacketMixin",
     "storagemotion.StorageInMotionMotionMixin",

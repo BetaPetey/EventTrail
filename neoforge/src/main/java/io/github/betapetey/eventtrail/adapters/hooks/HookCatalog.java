@@ -182,7 +182,8 @@ public final class HookCatalog {
                 "create.CreateOrderPackagerMixin",
                 "create.CreateOrderRequestMixin",
                 "create.CreateToolboxEquipMixin",
-                "create.CreateToolboxDisposeMixin");
+                "create.CreateToolboxDisposeMixin",
+                "create.CreateTableClothUseMixin");
         one(rows, SOPHISTICATED_STORAGE_CREATE,
                 "create.SophisticatedMountedMenuCarrierMixin",
                 "create.SophisticatedMountedOpenPacketMixin");

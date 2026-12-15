@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.events.platform;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.inventory.action.DestroyedTakes;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.action.TrashMoveWriter;
@@ -29,6 +30,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -42,6 +44,7 @@ import net.minecraft.world.level.block.entity.DecoratedPotBlockEntity;
 import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
 import net.minecraft.world.level.block.entity.LecternBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
 import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayList;
@@ -248,10 +251,14 @@ public final class DirectStoreActions {
 
     /** Begin's guards in order (pure over the view); null when all pass. */
     static BeginRefusal beginGuards(BeginView view) {
+        return beginGuards(view, false);
+    }
+
+    private static BeginRefusal beginGuards(BeginView view, boolean bareCloth) {
         if (!view.inLevel()) return BeginRefusal.NOT_IN_LEVEL;
         if (!CreativeStoreMoves.admitsMode(view.mode())) return BeginRefusal.GAME_MODE;
         if (!view.chunkLoaded()) return BeginRefusal.NOT_LOADED;
-        if (view.blockEntity() == null || view.blockEntityRemoved()) return BeginRefusal.NO_BLOCK_ENTITY;
+        if (!bareCloth && (view.blockEntity() == null || view.blockEntityRemoved())) return BeginRefusal.NO_BLOCK_ENTITY;
         // A loot table still to roll: reading a store would roll it; never read.
         if (view.lootPending()) return BeginRefusal.LOOT_PENDING;
         if (!view.menuIsInventoryMenu()) return BeginRefusal.MENU_OPEN;
@@ -358,13 +365,14 @@ public final class DirectStoreActions {
         final ServerPlayer player;
         final ServerLevel level;
         final BlockPos position;
-        final BlockEntity blockEntity;
+        /** With expected, layout and before: set at begin, and set again once only by bindClothHolder. */
+        BlockEntity blockEntity;
         final Block block;
         final Inventory inventory;
         final AbstractContainerMenu menu;
-        final Expected expected;
-        final DirectStoreSources.Layout layout;
-        final List<DirectStoreSources.Reading> before;
+        Expected expected;
+        DirectStoreSources.Layout layout;
+        List<DirectStoreSources.Reading> before;
         final Map<InventoryItemIdentity, Long> playerBefore;
         /** A copy of the scope's hand's stack at begin (FU-300: a creative deposit's held stack). */
         final ItemStack held;
@@ -378,6 +386,11 @@ public final class DirectStoreActions {
         final String blockTranslationKey;
         final boolean useOn;
         final Spills spills = new Spills();
+        final long commandAtBegin;
+        final ContainerTarget bareClothTarget;
+        final AuditBlockLocations.Frame clothFrame;
+        ClothUse clothUse;
+        boolean clothUseSeen;
         boolean spillAccepted;
         boolean vanishing;
         final long when = System.currentTimeMillis();
@@ -389,6 +402,17 @@ public final class DirectStoreActions {
               Map<InventoryItemIdentity, Long> playerBefore, ItemStack held,
               PhysicalContainerLocationBinding location, BlockPos clicked, DirectStoreReaders.Answer answer,
               ContainerTarget nativeTarget, boolean useOn) {
+            this(claims, player, level, position, blockEntity, block, mode, inventory, menu, cursor, layout, before,
+                    playerBefore, held, location, clicked, answer, nativeTarget, useOn, 0, false, null);
+        }
+
+         Watch(DirectStoreClaims.Watch claims, ServerPlayer player, ServerLevel level, BlockPos position,
+              BlockEntity blockEntity, Block block, GameType mode, Inventory inventory, AbstractContainerMenu menu,
+              ItemStack cursor, DirectStoreSources.Layout layout, List<DirectStoreSources.Reading> before,
+              Map<InventoryItemIdentity, Long> playerBefore, ItemStack held,
+              PhysicalContainerLocationBinding location, BlockPos clicked, DirectStoreReaders.Answer answer,
+              ContainerTarget nativeTarget, boolean useOn, long commandAtBegin, boolean bareCloth,
+              AuditBlockLocations.Frame clothFrame) {
             this.claims = claims;
             this.player = player;
             this.level = level;
@@ -406,11 +430,29 @@ public final class DirectStoreActions {
             this.clicked = clicked;
             this.answer = answer;
             this.readerBefore = answer == null ? null : answer.store();
-            this.target0 = answer == null ? Optional.empty() : location.currentTarget();
+            this.target0 = location == null || (answer == null && clothFrame == null)
+                    ? Optional.empty() : location.currentTarget();
+            this.bareClothTarget = bareCloth ? nativeTarget : null;
+            this.clothFrame = clothFrame;
+            this.commandAtBegin = commandAtBegin;
             this.blockId = answer == null ? null : BuiltInRegistries.BLOCK.getKey(block).toString();
             this.blockName = answer == null ? null : nativeTarget.label();
             this.blockTranslationKey = answer == null ? null : block.getDescriptionId();
             this.useOn = useOn;
+        }
+
+        /**
+         * A proven first put on a bare cloth: the cloth had no holder at begin, so the watch takes the holder Create
+         * made during the use, with the layout and empty store the hook read at its head. The close's guards and
+         * reads then run on that holder exactly as on any other watched block entity.
+         */
+        void bindClothHolder(BlockEntity holder, DirectStoreSources.Layout headLayout,
+                             List<DirectStoreSources.Reading> headStore) {
+            this.blockEntity = holder;
+            this.layout = headLayout;
+            this.before = headStore;
+            this.expected = new Expected(expected.level(), expected.mode(), expected.inventory(), expected.menu(),
+                    expected.cursor(), holder, expected.block());
         }
     }
 
@@ -483,6 +525,92 @@ public final class DirectStoreActions {
         @Override public boolean lootPending() { return DirectStoreActions.lootPending(watch.blockEntity); }
     }
 
+    private static final String CLOTH_BLOCK = "com.simibubi.create.content.logistics.tableCloth.TableClothBlock";
+    private static final String CLOTH_HOLDER = CLOTH_BLOCK + "Entity";
+
+    private static boolean isClothHolder(BlockEntity holder) {
+        return holder != null && holder.getClass().getName().equals(CLOTH_HOLDER);
+    }
+
+    private static boolean clothState(BlockState state, boolean hasHolder) {
+        if (!state.getBlock().getClass().getName().equals(CLOTH_BLOCK)) return false;
+        for (var property : state.getProperties()) {
+            if (property instanceof BooleanProperty flag && flag.getName().equals("entity")) {
+                return state.getValue(flag) == hasHolder;
+            }
+        }
+        return false;
+    }
+
+    private static final ThreadLocal<Watch> CLOTH_WATCH = new ThreadLocal<>();
+
+    public static boolean hasClothWatch() {
+        return PlayerActionScopes.scopeOpenOnThread() && CLOTH_WATCH.get() != null;
+    }
+
+    /** The Create hook joins only this thread's watch, at the holder's actual cell. */
+    public static ClothUse openClothUse(BlockEntity holder, Player actor, BlockPos hit) {
+        Watch watch = CLOTH_WATCH.get();
+        if (watch == null || watch.ended || holder.getLevel() != watch.level
+                || !watch.position.equals(holder.getBlockPos()) || !watch.position.equals(hit)) return null;
+        return new ClothUse(watch, holder, actor);
+    }
+
+    public record ClothMoment(boolean shop, List<ItemStack> items, ItemStack hand, BlockEntity atCell,
+                              boolean removed, BlockState state, boolean commandCredit, boolean commandPresence,
+                              long commandCount) {
+    }
+
+    public static final class ClothUse {
+        private final Watch watch;
+        private final BlockEntity holder;
+        private final Player actor;
+        private ClothMoment head;
+        private ClothMoment tail;
+        private DirectStoreSources.Layout layout;
+        private List<DirectStoreSources.Reading> headStore;
+
+        private ClothUse(Watch watch, BlockEntity holder, Player actor) {
+            this.watch = watch;
+            this.holder = holder;
+            this.actor = actor;
+        }
+
+        public void atHead(boolean shop, List<ItemStack> items) {
+            head = snapshot(shop, items);
+            if (watch.bareClothTarget != null && isClothHolder(holder) && !shop && head.atCell() == holder) {
+                try {
+                    layout = DirectStoreSources.cachedLayout(holder.getClass(), BlockEntity.class);
+                    headStore = DirectStoreSources.read(holder, layout);
+                } catch (DirectStoreSources.Unreadable unreadable) {
+                    headStore = null;
+                }
+            }
+        }
+
+        public void atReturn(boolean shop, List<ItemStack> items) {
+            tail = snapshot(shop, items);
+        }
+
+        private ClothMoment snapshot(boolean shop, List<ItemStack> items) {
+            return new ClothMoment(shop, items.stream().map(ItemStack::copy).toList(), actor.getMainHandItem().copy(),
+                    watch.level.getBlockEntity(watch.position), holder.isRemoved(), watch.level.getBlockState(watch.position),
+                    CommandCreditGuard.active(), CommandPresence.inCommand(), CommandEntryCount.count());
+        }
+    }
+
+    /** A missing return or a second use makes the witness unusable for either special transition. */
+    public static void noteClothUse(ClothUse use) {
+        Watch watch = CLOTH_WATCH.get();
+        if (watch != use.watch || watch.ended) return;
+        if (watch.clothUseSeen || use.head == null || use.tail == null) {
+            watch.clothUse = null;
+        } else {
+            watch.clothUse = use;
+        }
+        watch.clothUseSeen = true;
+    }
+
     private DirectStoreActions() {
     }
 
@@ -493,6 +621,7 @@ public final class DirectStoreActions {
     static Watch begin(ServerPlayer player, ServerLevel level, BlockPos clicked, InteractionHand hand, boolean useOn) {
         try {
             if (player == null || level == null || clicked == null) return null;
+            long commandAtBegin = CommandEntryCount.count();
             BlockPos position = clicked.immutable();
             DirectStoreReaders.Answer answer = null;
             if (DirectStoreReaders.any() && level.hasChunkAt(clicked)) {
@@ -519,6 +648,10 @@ public final class DirectStoreActions {
             }
             LiveBegin view = new LiveBegin(player, level, position);
             BeginRefusal refused = beginGuards(view);
+            boolean bareCloth = refused == BeginRefusal.NO_BLOCK_ENTITY && view.blockEntity() == null
+                    && useOn && hand == InteractionHand.MAIN_HAND && answer == null && position.equals(clicked)
+                    && clothState(level.getBlockState(position), false) && !player.getMainHandItem().isEmpty();
+            if (bareCloth) refused = beginGuards(view, true);
             if (refused == BeginRefusal.LOOT_PENDING) count(Refusal.LOOT_PENDING);
             if (answer != null && refused == BeginRefusal.NO_BLOCK_ENTITY) count(Refusal.NO_HOLDER);
             if (refused != null) return null;
@@ -542,12 +675,15 @@ public final class DirectStoreActions {
                 DirectStoreSources.Layout layout = null;
                 List<DirectStoreSources.Reading> before = null;
                 if (answer == null) {
-                    layout = DirectStoreSources.cachedLayout(blockEntity.getClass(), BlockEntity.class);
-                    if (layout.refused()) {
-                        DirectStoreClaims.endWatch(claims);
-                        return null;
+                    // A bare cloth has no holder yet: Create makes it during the use, and the hook reads it there.
+                    if (!bareCloth) {
+                        layout = DirectStoreSources.cachedLayout(blockEntity.getClass(), BlockEntity.class);
+                        if (layout.refused()) {
+                            DirectStoreClaims.endWatch(claims);
+                            return null;
+                        }
+                        before = DirectStoreSources.read(blockEntity, layout);
                     }
-                    before = DirectStoreSources.read(blockEntity, layout);
                 }
                 Map<InventoryItemIdentity, Long> playerBefore = playerTotals(inventory);
                 BlockState state = level.getBlockState(position);
@@ -555,16 +691,24 @@ public final class DirectStoreActions {
                         position, state.getBlock().getName().getString(), BackingContextKind.WORLD_BLOCK,
                         level.dimension().location() + "|" + position.getX() + "," + position.getY() + ","
                                 + position.getZ());
-                Optional<PhysicalContainerLocationBinding> location = PhysicalContainerLocationBinding.capture(level,
-                        nativeTarget, List.of(blockEntity), () -> true);
-                if (location.isEmpty()) {
+                boolean ordinaryClothTake = useOn && hand == InteractionHand.MAIN_HAND && answer == null
+                        && position.equals(clicked) && isClothHolder(blockEntity) && clothState(state, true)
+                        && player.getMainHandItem().isEmpty();
+                AuditBlockLocations.Frame clothFrame = bareCloth || ordinaryClothTake
+                        ? AuditBlockLocations.capture(level, position).orElse(null) : null;
+                Optional<PhysicalContainerLocationBinding> location = bareCloth ? Optional.empty()
+                        : PhysicalContainerLocationBinding.capture(level, nativeTarget, List.of(blockEntity), () -> true);
+                if (bareCloth ? clothFrame == null || clothFrame.currentLocation().isEmpty() : location.isEmpty()) {
                     DirectStoreClaims.endWatch(claims);
                     return null;
                 }
-                return new Watch(claims, player, level, position, blockEntity, state.getBlock(), view.mode(), inventory,
+                Watch watch = new Watch(claims, player, level, position, blockEntity, state.getBlock(), view.mode(), inventory,
                         menu, menu.getCarried().copy(), layout, before, playerBefore,
-                        hand == null ? ItemStack.EMPTY : player.getItemInHand(hand).copy(), location.get(),
-                        clicked.immutable(), answer, nativeTarget, useOn);
+                        hand == null ? ItemStack.EMPTY : player.getItemInHand(hand).copy(), location.orElse(null),
+                        clicked.immutable(), answer, nativeTarget, useOn,
+                        commandAtBegin, bareCloth, clothFrame);
+                if (useOn) CLOTH_WATCH.set(watch);
+                return watch;
             } catch (DirectStoreSources.Unreadable unreadable) {
                 DirectStoreClaims.endWatch(claims);
                 count(Refusal.UNREADABLE);
@@ -634,6 +778,7 @@ public final class DirectStoreActions {
     static Refusal finish(Watch watch, ScopeEvidence evidence) {
         if (watch == null || watch.ended) return null;
         watch.ended = true;
+        if (CLOTH_WATCH.get() == watch) CLOTH_WATCH.remove();
         Refusal refusal;
         try {
             boolean claimed = DirectStoreClaims.endWatch(watch.claims)
@@ -698,10 +843,79 @@ public final class DirectStoreActions {
         return null;
     }
 
+    private static ClothUse provenClothUse(Watch watch) {
+        ClothUse use = watch.clothUse;
+        if (use == null || use.actor != watch.player || watch.clothFrame == null
+                || watch.spillAccepted || !isClothHolder(use.holder)) return null;
+        ClothMoment head = use.head;
+        ClothMoment tail = use.tail;
+        if (head.shop() || tail.shop() || head.atCell() != use.holder || head.removed()
+                || head.state().getBlock() != watch.block || !clothState(head.state(), true)
+                || head.commandCredit() || tail.commandCredit() || head.commandPresence() || tail.commandPresence()
+                || head.commandCount() != tail.commandCount() || watch.commandAtBegin != head.commandCount()
+                || watch.commandAtBegin != CommandEntryCount.count()
+                || !ItemStack.matches(watch.held, head.hand())
+                || !ItemStack.matches(watch.player.getMainHandItem(), tail.hand())) return null;
+        return use;
+    }
+
+    private static ItemStack firstClothPut(Watch watch, ClothUse use) {
+        if (use == null || use.headStore == null || !use.head.items().isEmpty() || use.tail.items().size() != 1
+                || use.tail.atCell() != use.holder || use.tail.removed() || use.tail.state().getBlock() != watch.block
+                || !clothState(use.tail.state(), true) || !clothState(watch.level.getBlockState(watch.position), true)) {
+            return ItemStack.EMPTY;
+        }
+        ItemStack hand = use.head.hand();
+        ItemStack moved = use.tail.items().getFirst();
+        return !hand.isEmpty() && moved.getCount() == 1 && ItemStack.isSameItemSameComponents(hand, moved)
+                && ItemStack.matches(hand.copyWithCount(hand.getCount() - 1), use.tail.hand()) ? moved : ItemStack.EMPTY;
+    }
+
+    private static ItemStack finalClothTake(Watch watch, ClothUse use, WorldView now) {
+        if (use == null || watch.answer != null || use.holder != watch.blockEntity || !storeGone(watch.expected, now)
+                || now.blockEntityAt() != null || now.levelBlock() != watch.block || now.blockEntityBlock() != watch.block
+                || !clothState(watch.level.getBlockState(watch.position), false)
+                || !use.head.hand().isEmpty() || use.head.items().size() != 1 || !use.tail.items().isEmpty()
+                || !use.tail.removed() || use.tail.atCell() != null || use.tail.state().getBlock() != watch.block
+                || !clothState(use.tail.state(), false)) return ItemStack.EMPTY;
+        ItemStack moved = use.head.items().getFirst();
+        return moved.getCount() == 1 && ItemStack.matches(moved, use.tail.hand()) ? moved : ItemStack.EMPTY;
+    }
+
+    private static boolean exactClothTransfer(List<PhysicalInventoryActionCorrelator.Transfer> transfers,
+                                             ItemStack moved, TransactionDirection direction,
+                                             DirectStoreSources.Layout layout, DirectStoreSources.Reading before,
+                                             int index) {
+        if (transfers == null || transfers.size() != 1 || index >= layout.candidates().size()) return false;
+        var field = layout.candidates().get(index).field();
+        if (!field.getName().equals("manuallyAddedItems") || !field.getDeclaringClass().getName().equals(CLOTH_HOLDER)) {
+            return false;
+        }
+        if (direction == TransactionDirection.DEPOSIT ? !before.copies().isEmpty()
+                : before.copies().size() != 1 || !ItemStack.matches(moved, before.copies().getFirst())) return false;
+        var transfer = transfers.getFirst();
+        return transfer.direction() == direction && transfer.quantity() == 1
+                && transfer.item().equals(InventoryItemIdentity.of(moved));
+    }
+
     private static Refusal record(Watch watch) {
         ServerPlayer player = watch.player;
+        ItemStack clothItem = ItemStack.EMPTY;
+        boolean firstClothPut = watch.bareClothTarget != null;
+        if (firstClothPut) {
+            ClothUse use = provenClothUse(watch);
+            clothItem = firstClothPut(watch, use);
+            if (clothItem.isEmpty()) return Refusal.BLOCK_CHANGED;
+            watch.bindClothHolder(use.holder, use.layout, use.headStore);
+        }
+
         Refusal world = worldGuards(watch.expected, new LiveWorld(watch));
         if (watch.vanishing) world = vanishedGuards(watch.expected, new LiveWorld(watch), world);
+        if (world == Refusal.BLOCK_CHANGED && !firstClothPut && watch.clothFrame != null) {
+            WorldView now = new LiveWorld(watch);
+            clothItem = finalClothTake(watch, provenClothUse(watch), now);
+            if (!clothItem.isEmpty()) world = now.lootPending() ? Refusal.LOOT_PENDING : null;
+        }
         if (world != null) return world;
         List<PhysicalInventoryActionCorrelator.Transfer> transfers;
         List<DestroyedPart> destroyed;
@@ -732,6 +946,11 @@ public final class DirectStoreActions {
             Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(after.get(selection.index()));
             List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
                     storeAfter, playerAfter);
+            if (!clothItem.isEmpty()) {
+                TransactionDirection direction = firstClothPut ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL;
+                if (!exactClothTransfer(balanced, clothItem, direction, watch.layout,
+                        watch.before.get(selection.index()), selection.index())) return Refusal.UNBALANCED;
+            }
             if (balanced == null) balanced = servingBalance(storeBefore, watch.playerBefore, storeAfter, playerAfter,
                     watch.held, watch.useOn);
             if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {
@@ -768,8 +987,23 @@ public final class DirectStoreActions {
         if (destroyed.isEmpty()) {
             if (transfers.isEmpty()) return Refusal.NO_CHANGE;
         }
-        Optional<ContainerTarget> target = watch.vanishing ? watch.target0 : watch.location.currentTarget();
+        Optional<ContainerTarget> target;
+        if (!clothItem.isEmpty()) {
+            target = firstClothPut
+                    ? PhysicalContainerLocationBinding.capture(watch.level, watch.bareClothTarget,
+                            List.of(watch.blockEntity), () -> true).flatMap(PhysicalContainerLocationBinding::currentTarget)
+                    : watch.target0;
+            var frameLocation = watch.clothFrame.currentLocation();
+            if (target.isEmpty() || frameLocation.isEmpty()
+                    || !target.get().accessPosition().equals(frameLocation.get().position())
+                    || !target.get().dimensionId().equals(frameLocation.get().dimensionId().toString())) {
+                return Refusal.NO_LOCATION;
+            }
+        } else {
+            target = watch.vanishing ? watch.target0 : watch.location.currentTarget();
+        }
         if (target.isEmpty()) return Refusal.NO_LOCATION;
+        if (!clothItem.isEmpty() && watch.commandAtBegin != CommandEntryCount.count()) return Refusal.BLOCK_CHANGED;
         boolean lossEnabled = !destroyed.isEmpty() && (ContainerTransactionRecordingPolicy.enabled(TransactionDirection.WITHDRAWAL)
                 || ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT));
         if (!lossEnabled) {
