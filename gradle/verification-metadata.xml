@@ -477,6 +477,9 @@
          <artifact name="create-food-959439-8995951.jar">
             <sha256 value="184514e927f5c5e1dbf85963581f854702f1595b01460aaf0a99b731c07b2f7b" origin="EventTrail pin (internal-testing real-jar test CREATEFOOD); equals the hash-checked jar-round-03 copy; the pom hash is added by the online fill"/>
          </artifact>
+         <artifact name="create-food-959439-8995951.pom">
+            <sha256 value="142118b5ff9fe2efeb5c8afe3824d0e91359e411efa00a6134bec6a2755b2590" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
       </component>
       <component group="curse.maven" name="create-mob-spawners-1175578" version="8439680">
          <artifact name="create-mob-spawners-1175578-8439680.jar">
@@ -547,6 +550,9 @@
       <component group="curse.maven" name="farmers-delight-398521" version="8765184">
          <artifact name="farmers-delight-398521-8765184.jar">
             <sha256 value="139ad7696462c89c03eea463f805abffa552526c5dadaadae221dd9624cb197c" origin="EventTrail pin (internal-testing real-jar test MY_NETHERS_DELIGHT, required dependency Farmer's Delight); equals the hash-checked jar-round-1205b copy; the pom hash is added by the online fill"/>
+         </artifact>
+         <artifact name="farmers-delight-398521-8765184.pom">
+            <sha256 value="9bb1a7d428b8787dcfa1f6636e69c8c2a0e7cdf9c7527f6398970d83ca7992b7" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="functional-storage-556861" version="8459097">
@@ -839,6 +845,9 @@
       <component group="curse.maven" name="storage-drawers-223852" version="6995432">
          <artifact name="storage-drawers-223852-6995432.jar">
             <sha256 value="8bdbc98f32f4166061439e8dda346345012788ddebaeb743a3b585d8a0a0fbbc" origin="EventTrail pin (internal-testing real-jar test STORAGEDRAWERS); equals the hash-checked jar-round-03 copy; the pom hash is added by the online fill"/>
+         </artifact>
+         <artifact name="storage-drawers-223852-6995432.pom">
+            <sha256 value="3189d39014b695504fb1cf195eea6717b0d386110801b67140cbda85fc26a8c4" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="storage-racks-483682" version="6306988">
