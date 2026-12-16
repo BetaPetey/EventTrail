@@ -330,6 +330,14 @@
             <sha256 value="cbecac21acbaf323349afa263b22cda67c3e836f928f6cf3f951ba460c196d15" origin="EventTrail pin (internal-testing real-jar tests, required dependency Accessories); equals the hash-checked jar-round-02 copy; the pom hash is added by the online fill"/>
          </artifact>
       </component>
+      <component group="curse.maven" name="amendments-896746" version="9272216">
+         <artifact name="amendments-896746-9272216.jar">
+            <sha256 value="e269e7793ef2ee634f94112338df6ca6e0b32ba467d0398861fa89017feba0e0" origin="EventTrail pin (Amendments 2.2.0 compileOnly for the amendments#4 Tool Hook adapter); equals the hash-checked shared-jars copy (MANIFEST line 313, CurseForge publisher match)"/>
+         </artifact>
+         <artifact name="amendments-896746-9272216.pom">
+            <sha256 value="8c52f287c8a2e53a6b80fc82f0d737a4afbfbc869b5f22ffa8d5582718d98f09" origin="CurseMaven pom fetched once through the host-guard proxy and read: no dependency, parent or repository (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
+      </component>
       <component group="curse.maven" name="apotheosis-313970" version="8993983">
          <artifact name="apotheosis-313970-8993983.jar">
             <sha256 value="23a8b4a21d0d8744f097c77c8a96fcba14c4b95f3b1bb542412f40dab272872e" origin="EventTrail pin (internal-testing fixed test runtime jar, Apotheosis 8.9.0); equals the hash-checked jar-round-all-02 copy (CurseForge sha1 match)"/>
