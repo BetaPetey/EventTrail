@@ -7,6 +7,7 @@ import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.MenuInventoryLimits;
 import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
+import io.github.betapetey.eventtrail.inventory.spi.MenuAccessTarget;
 import io.github.betapetey.eventtrail.inventory.spi.MenuAdapterContext;
 import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBacking;
 import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
@@ -14,6 +15,8 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -32,6 +35,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * Proves that every storage slot reaches one native component handler on a stack in the opener's own inventory.
@@ -40,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter {
     private static final int LAST_HELD_SLOT = 40;
     private static final int PLAYER_CELL = -1;
+    private static final String IE_GUI = "blusunrize.immersiveengineering.common.gui.";
     private static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
             "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove", "getStackCopy", "setStackCopy");
     private static final Set<String> HANDLER_ACCESS = Set.of("getSlots", "getStackInSlot", "setStackInSlot",
@@ -94,16 +99,66 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             Proof proof = prove(context);
             if (proof == null) return Optional.empty();
 
-            ServerPlayer player = context.player();
-            BlockPos position = player.blockPosition();
-            return Optional.of(new ContainerTarget(player.level().dimension().location().toString(),
-                    position.getX(), position.getY(), position.getZ(),
-                    DisplayNameResolver.itemContainerLabel(proof.stack()), AccessKind.PORTABLE_MENU,
-                    BackingContextKind.ITEM_BOUND, "eventtrail:held-item:" + player.getUUID() + ":" + proof.heldSlot()));
+            return Optional.of(heldTarget(context.player(), proof));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
             return Optional.empty();
         }
+    }
+
+    /**
+     * Only these two native menus have portable access authority. The transaction backing retains the exact
+     * handler, stack and slot bindings separately and is rechecked by the tracker at both access boundaries.
+     */
+    public Optional<HeldAccess> captureHeldAccess(MenuAdapterContext context) {
+        try {
+            NativeAccess route = switch (context.menu().getClass().getName()) {
+                case IE_GUI + "ToolboxMenu" -> NativeAccess.TOOLBOX;
+                case IE_GUI + "RevolverContainer" -> NativeAccess.SPEEDLOADER;
+                default -> null;
+            };
+            if (route == null) return Optional.empty();
+
+            Proof proof = prove(context);
+            if (proof == null || proof.size() != route.cells()) return Optional.empty();
+            ItemStack stack = proof.stack();
+            String itemId = BuiltInRegistries.ITEM.getResourceKey(stack.getItem())
+                    .map(ResourceKey::location).map(Object::toString).orElse(null);
+            if (!route.itemId().equals(itemId)) return Optional.empty();
+            for (int i = 0; i < proof.slots().length; i++) {
+                if (proof.cells()[i] != PLAYER_CELL
+                        && !route.slotClass().equals(proof.slots()[i].getClass().getName())) return Optional.empty();
+            }
+
+            ServerPlayer player = context.player();
+            Inventory inventory = player.getInventory();
+            int heldSlot = proof.heldSlot();
+            BooleanSupplier guard = () -> (heldSlot == inventory.selected || heldSlot == LAST_HELD_SLOT)
+                    && inventory.getItem(heldSlot) == stack && context.menu().stillValid(player);
+            if (!guard.getAsBoolean()) return Optional.empty();
+
+            return Optional.of(new HeldAccess(new MenuAccessTarget(heldTarget(player, proof), itemId, true), guard));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            warnOnce(failure.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    private static ContainerTarget heldTarget(ServerPlayer player, Proof proof) {
+        BlockPos position = player.blockPosition();
+        return new ContainerTarget(player.level().dimension().location().toString(),
+                position.getX(), position.getY(), position.getZ(),
+                DisplayNameResolver.itemContainerLabel(proof.stack()), AccessKind.PORTABLE_MENU,
+                BackingContextKind.ITEM_BOUND, "eventtrail:held-item:" + player.getUUID() + ":" + proof.heldSlot());
+    }
+
+    public record HeldAccess(MenuAccessTarget target, BooleanSupplier nativeGuard) {}
+
+    private record NativeAccess(String itemId, String slotClass, int cells) {
+        private static final NativeAccess TOOLBOX =
+                new NativeAccess("immersiveengineering:toolbox", IE_GUI + "IESlot$ContainerCallback", 23);
+        private static final NativeAccess SPEEDLOADER =
+                new NativeAccess("immersiveengineering:speedloader", IE_GUI + "IESlot$Bullet", 8);
     }
 
     @Override

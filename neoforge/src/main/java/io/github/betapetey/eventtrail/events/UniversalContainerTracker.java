@@ -819,7 +819,7 @@ public final class UniversalContainerTracker {
                 if (accessTracking) NeoForgeContainerAccessAuditBridge.unresolvedTarget();
                 return;
             }
-            if (accessTracking) {
+            if (accessTracking && selection.adapter() != HELD_ITEM) {
                 Optional<ContainerAccessTargetSnapshot> accessTarget = resolveAccessTarget(
                         player,
                         menu,
@@ -905,9 +905,18 @@ public final class UniversalContainerTracker {
 
                 if (selection.adapter().usesHandlerBackedView()) {
                     if (selection.adapter().usesIndependentBackingTarget()) {
-                        if (independentTarget.isEmpty() || handlerBacking.isEmpty()) return;
-                        openPhysicalSession(id, new Session(menu, independentTarget.orElseThrow(), null, null,
-                                strategy, selection.adapter(), handlerBacking.orElseThrow()));
+                        if (independentTarget.isEmpty() || handlerBacking.isEmpty()) {
+                            if (accessTracking && selection.adapter() == HELD_ITEM) {
+                                NeoForgeContainerAccessAuditBridge.unresolvedTarget();
+                            }
+                            return;
+                        }
+                        Session session = new Session(menu, independentTarget.orElseThrow(), null, null,
+                                strategy, selection.adapter(), handlerBacking.orElseThrow());
+                        openPhysicalSession(id, session);
+                        if (accessTracking && selection.adapter() == HELD_ITEM) {
+                            observeHeldItemAccess(player, session);
+                        }
                         return;
                     }
                     if (!matchesResolvedPhysicalTarget(recent, adapterPhysicalTarget)
@@ -1529,7 +1538,10 @@ public final class UniversalContainerTracker {
         if (!trackedActorType(player)) return;
 
         AbstractContainerMenu menu = event.getContainer();
-        NeoForgeContainerAccessAuditBridge.observeClose(player, menu);
+        Session active = SESSIONS.get(player.getUUID());
+        boolean heldAccessFromAnotherObject = active != null && active.menu == menu
+                && active.heldAccessOpener != null && active.heldAccessOpener != player;
+        if (!heldAccessFromAnotherObject) NeoForgeContainerAccessAuditBridge.observeClose(player, menu);
 
         Session session = SESSIONS.get(player.getUUID());
         if (session == null || !isExactMenuIdentity(session.menu, menu)) return;
@@ -3705,6 +3717,39 @@ public final class UniversalContainerTracker {
         };
     }
 
+    private static void observeHeldItemAccess(ServerPlayer player, Session session) {
+        if (CommandPresence.inCommand()) return;
+        AbstractContainerMenu menu = session.menu;
+        var captured = HELD_ITEM.captureHeldAccess(new MenuAdapterContext(menu, player, false));
+        if (captured.isEmpty()) {
+            NeoForgeContainerAccessAuditBridge.unresolvedTarget();
+            return;
+        }
+        var access = captured.orElseThrow();
+        if (!sameBackingTarget(session.target, access.target().target())) {
+            NeoForgeContainerAccessAuditBridge.unresolvedTarget();
+            return;
+        }
+
+        Level openingLevel = player.level();
+        AccessPointGuard guard = accessPointGuard(HELD_ITEM,
+                () -> session.physicalBacking.isCurrent() && access.nativeGuard().getAsBoolean(),
+                null, () -> player.level() == openingLevel && player.containerMenu == menu
+                        && player.isAlive() && !player.hasDisconnected()
+                        && player.serverLevel().getEntity(player.getUUID()) == player
+                        && !CommandPresence.inCommand(), AccessPointTargets.CELL_GONE);
+        if (!guard.getAsBoolean()) {
+            NeoForgeContainerAccessAuditBridge.unresolvedTarget();
+            return;
+        }
+
+        session.heldAccessOpener = player;
+        MenuAccessTarget point = access.target();
+        NeoForgeContainerAccessAuditBridge.observeOpen(player, menu,
+                ContainerAccessTargetSnapshot.from(point.target(), point.technicalTargetId(), HELD_ITEM.adapterId()),
+                guard, guard::reportLost);
+    }
+
     /**
      * Access rows B65/B66 (design 4.3): the OPEN of an access-point target. It asks the adapter for the access-point
      * close guard, composes it into an {@link AccessPointGuard}, checks it once, and hands the OPEN with that guard and
@@ -4605,6 +4650,7 @@ public final class UniversalContainerTracker {
         private final PhysicalContainerLocationBinding physicalLocation;
         private final ObservationStrategy strategy;
         private final MenuTransactionAdapter adapter;
+        private ServerPlayer heldAccessOpener;
         private boolean actionInProgress;
         private Optional<PhysicalInventoryActionCorrelator.CursorEscrow> cursorEscrow =
                 Optional.empty();
