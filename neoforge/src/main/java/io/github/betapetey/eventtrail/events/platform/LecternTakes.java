@@ -22,10 +22,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Watches the one vanilla lectern holding the book displayed in the player's menu. The screen is the vanilla
- * LecternMenu or one of the two named mod lectern screens (MOD_LECTERN_SCREENS); the lectern stays the one exact
- * vanilla class. The existing direct-store
- * writer handles the withdrawal when the button scope closes. A page turn leaves the store at NO_CHANGE.
+ * Watches the one vanilla or SecurityCraft Reinforced Lectern holding the book displayed in the player's menu.
+ * The exact vanilla LecternMenu and the named mod lectern menus are admitted. The existing direct-store writer
+ * handles the withdrawal when the button scope closes. A page turn leaves the store at NO_CHANGE.
  * A refused claim, an unreadable store and a failure are counted in the direct-store counts, as
  * DirectStoreActions.begin counts them. An unreadable store is counted, not warned.
  */
@@ -40,8 +39,12 @@ final class LecternTakes {
             "net.mehvahdjukaar.amendments.common.LecternEditMenu",
             "io.github.mortuusars.scholar.menu.LecternSpreadMenu");
 
+    private static final String REINFORCED_LECTERN_MENU = "net.geforcemods.securitycraft.inventory.ReinforcedLecternMenu";
+    private static final String REINFORCED_LECTERN = "net.geforcemods.securitycraft.blockentities.ReinforcedLecternBlockEntity";
+
     static boolean namedModLecternScreen(Object menu) {
-        return menu instanceof LecternMenu && MOD_LECTERN_SCREENS.contains(menu.getClass().getName());
+        if (menu instanceof LecternMenu && MOD_LECTERN_SCREENS.contains(menu.getClass().getName())) return true;
+        return menu instanceof LecternMenu && REINFORCED_LECTERN_MENU.equals(menu.getClass().getName());
     }
 
     static String refusal(boolean ownMenu, GameType mode, boolean exactInventory, boolean bookPresent) {
@@ -60,8 +63,9 @@ final class LecternTakes {
         if (book.isEmpty()) return null;
         LecternBlockEntity match = null;
         for (Object candidate : candidates) {
-            if (candidate == null || candidate.getClass() != LecternBlockEntity.class) continue;
-            LecternBlockEntity lectern = (LecternBlockEntity) candidate;
+            if (!(candidate instanceof LecternBlockEntity lectern)) continue;
+            Class<?> type = lectern.getClass();
+            if (type != LecternBlockEntity.class && !REINFORCED_LECTERN.equals(type.getName())) continue;
             if (lectern.isRemoved() || lectern.getLevel() != level || lectern.getBook() != book) continue;
             if (match != null) return null;
             match = lectern;
