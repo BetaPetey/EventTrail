@@ -12,6 +12,7 @@ import io.github.betapetey.eventtrail.events.evidence.PlacementEvidenceNormalize
 import io.github.betapetey.eventtrail.events.evidence.PlacementItemProvenance;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
@@ -21,6 +22,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.common.util.BlockSnapshot;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import org.apache.logging.log4j.LogManager;
@@ -48,6 +51,10 @@ public final class NeoForgePlacementAuditBridge {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
     private static final ThreadLocal<ActiveOperation> ACTIVE = new ThreadLocal<>();
     private static final Boundary INACTIVE = new Boundary(null);
+    private static final ResourceLocation DRACONIC_STABILIZER =
+            ResourceLocation.fromNamespaceAndPath("draconicevolution", "energy_core_stabilizer");
+    private static final ResourceLocation DRACONIC_STRUCTURE_BLOCK =
+            ResourceLocation.fromNamespaceAndPath("draconicevolution", "structure_block");
     private static final int MAX_PLATFORM_SNAPSHOT_INPUTS =
             PlacementAuditSession.MAX_RETAINED_MEMBERS + 1;
     private static final TruncationWarningLimiter TRUNCATION_WARNINGS =
@@ -302,13 +309,59 @@ public final class NeoForgePlacementAuditBridge {
         // same priority. Its cancellation flag is therefore only tentative.
         // The wrapped CommonHooks return and restored/final world state are the
         // authoritative commit decision at finish().
+        List<PlacementAuditSession.CandidateInput> witnessed = eventKind == PlacementAuditSession.EventKind.MULTI
+                && platformOmittedMembers == 0 && inputs.size() <= PlacementAuditSession.MAX_RETAINED_MEMBERS
+                ? stabilizerFormation(inputs, operation.session.itemProvenance().heldBlock())
+                : inputs;
         operation.session.acceptEvent(
                 eventKind,
                 operation.session.actor(),
                 dimensionId,
                 false,
-                inputs,
+                witnessed,
                 platformOmittedMembers);
+    }
+
+    /**
+     * Draconic Evolution forms the ring from the stabilizer BlockItem's setPlacedBy call. A captured
+     * member snapshot records the stabilizer immediately before that write. At the primary cell a
+     * second snapshot is required: it proves that the BlockItem actually placed the stabilizer there
+     * before formation replaced it. Only final-world confirmation may publish either transition.
+     */
+    private static List<PlacementAuditSession.CandidateInput> stabilizerFormation(
+            List<PlacementAuditSession.CandidateInput> inputs, Block heldBlock) {
+        if (heldBlock == null || !DRACONIC_STABILIZER.equals(BuiltInRegistries.BLOCK.getKey(heldBlock))) {
+            return inputs;
+        }
+        var primary = inputs.getFirst();
+        if (primary.preUseState().is(heldBlock)
+                || (!primary.eventState().is(heldBlock)
+                        && !DRACONIC_STRUCTURE_BLOCK.equals(BuiltInRegistries.BLOCK.getKey(primary.eventState().getBlock())))) {
+            return inputs;
+        }
+
+        Map<BlockPos, List<BlockState>> preimages = new HashMap<>();
+        for (var input : inputs) {
+            preimages.computeIfAbsent(input.position(), ignored -> new ArrayList<>(2)).add(input.preUseState());
+        }
+        var primaryHistory = preimages.get(primary.position());
+        if (!primary.eventState().is(heldBlock)
+                && (primaryHistory.size() != 2 || !primaryHistory.get(1).is(heldBlock))) {
+            return inputs;
+        }
+        List<PlacementAuditSession.CandidateInput> witnessed = new ArrayList<>(inputs.size());
+        for (var input : inputs) {
+            var history = preimages.get(input.position());
+            int swapIndex = input.position().equals(primary.position()) ? 1 : 0;
+            BlockState replaced = null;
+            if (history.size() == swapIndex + 1 && history.get(swapIndex).is(heldBlock)
+                    && DRACONIC_STRUCTURE_BLOCK.equals(BuiltInRegistries.BLOCK.getKey(input.eventState().getBlock()))) {
+                replaced = history.get(swapIndex);
+            }
+            witnessed.add(new PlacementAuditSession.CandidateInput(input.actor(), input.dimensionId(),
+                    input.position(), input.preUseState(), input.eventState(), replaced));
+        }
+        return witnessed;
     }
 
     private static List<PlacementAuditSession.FinalObservation> captureFinalObservations(

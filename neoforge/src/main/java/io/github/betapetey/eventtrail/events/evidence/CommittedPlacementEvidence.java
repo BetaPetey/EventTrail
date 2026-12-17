@@ -26,7 +26,19 @@ public record CommittedPlacementEvidence(
         BlockState finalState,
         CanonicalBlockStateSnapshot canonicalFinalState,
         BlockEntityEvidence blockEntityEvidence,
-        BlockEffectTruncation truncation) {
+        BlockEffectTruncation truncation,
+        boolean replacement) {
+
+    public CommittedPlacementEvidence(long timestamp, UUID operationId, int memberIndex, int retainedMemberCount,
+                                      boolean firstSnapshot, ActorProvenance actor, PlacementItemProvenance itemProvenance,
+                                      ResourceLocation dimensionId, BlockPos position, BlockState preUseState,
+                                      BlockState eventState, BlockState finalState,
+                                      CanonicalBlockStateSnapshot canonicalFinalState, BlockEntityEvidence blockEntityEvidence,
+                                      BlockEffectTruncation truncation) {
+        this(timestamp, operationId, memberIndex, retainedMemberCount, firstSnapshot, actor, itemProvenance,
+                dimensionId, position, preUseState, eventState, finalState, canonicalFinalState, blockEntityEvidence,
+                truncation, false);
+    }
 
     public CommittedPlacementEvidence {
         if (timestamp < 0L) {
@@ -48,6 +60,9 @@ public record CommittedPlacementEvidence(
         finalState = Objects.requireNonNull(finalState, "finalState");
         if (finalState.isAir() || finalState.equals(preUseState)) {
             throw new IllegalArgumentException("placement evidence requires a changed non-air final state");
+        }
+        if (replacement && (preUseState.isAir() || !BlockIdentity.blockDiffers(preUseState, finalState))) {
+            throw new IllegalArgumentException("replacement evidence requires two different blocks");
         }
         canonicalFinalState = Objects.requireNonNull(canonicalFinalState, "canonicalFinalState");
         blockEntityEvidence = Objects.requireNonNull(blockEntityEvidence, "blockEntityEvidence");

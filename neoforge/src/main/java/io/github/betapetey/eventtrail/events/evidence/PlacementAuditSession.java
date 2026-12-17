@@ -182,7 +182,8 @@ public final class PlacementAuditSession {
                     dimensionId,
                     immutablePosition,
                     input.preUseState(),
-                    input.eventState()));
+                    input.eventState(),
+                    input.replacementPreimage()));
         }
 
         if (candidates.isEmpty()) {
@@ -280,31 +281,38 @@ public final class PlacementAuditSession {
             }
 
             Candidate candidate = value.candidate();
-            evidence.add(new CommittedPlacementEvidence(
-                    timestamp,
-                    operationId,
-                    candidate.memberIndex(),
-                    candidates.size(),
-                    candidate.firstSnapshot(),
-                    actor,
-                    itemProvenance,
-                    dimensionId,
-                    candidate.position(),
-                    candidate.preUseState(),
-                    candidate.eventState(),
-                    value.observation().finalState(),
-                    CanonicalBlockStateSnapshot.capture(value.observation().finalState()),
-                    metadata,
-                    memberLimitOmissions > 0 && value == pending.getFirst()
-                            ? BlockEffectTruncation.PLACEMENT_MEMBER_LIMIT
-                            : BlockEffectTruncation.NONE));
+            BlockState finalState = value.observation().finalState();
+            BlockState replaced = candidate.replacementPreimage;
+            boolean replacement = replaced != null && candidate.eventState().equals(finalState);
+            BlockEffectTruncation truncation = memberLimitOmissions > 0 && value == pending.getFirst()
+                    ? BlockEffectTruncation.PLACEMENT_MEMBER_LIMIT
+                    : BlockEffectTruncation.NONE;
+            if (replacement && candidate.firstSnapshot() && BlockIdentity.blockDiffers(candidate.preUseState(), replaced)) {
+                // The next native snapshot attests the intermediate block. Its block entity is no longer live.
+                var intermediateMetadata = replaced.hasBlockEntity()
+                        ? BlockEntityEvidence.failed() : BlockEntityEvidence.absent();
+                evidence.add(committed(candidate, candidate.preUseState(), replaced, replaced,
+                        intermediateMetadata, truncation, false));
+                truncation = BlockEffectTruncation.NONE;
+            }
+            evidence.add(committed(candidate, replacement ? replaced : candidate.preUseState(),
+                    candidate.eventState(), finalState, metadata, truncation, replacement));
         }
 
         closed = true;
         terminalSummary = summary(
-                evidence.size(), rejectedFinalMembers, metadataBytesRetained, metadataOmissions);
+                pending.size(), rejectedFinalMembers, metadataBytesRetained, metadataOmissions);
         clearRetainedCandidates();
         return new Completion(evidence, terminalSummary);
+    }
+
+    private CommittedPlacementEvidence committed(Candidate candidate, BlockState preimage, BlockState eventState,
+                                                  BlockState finalState, BlockEntityEvidence metadata,
+                                                  BlockEffectTruncation truncation, boolean replacement) {
+        return new CommittedPlacementEvidence(timestamp, operationId, candidate.memberIndex(), candidates.size(),
+                candidate.firstSnapshot(), actor, itemProvenance, dimensionId, candidate.position(),
+                preimage, eventState, finalState, CanonicalBlockStateSnapshot.capture(finalState), metadata,
+                truncation, replacement);
     }
 
     /**
@@ -412,7 +420,13 @@ public final class PlacementAuditSession {
             ResourceLocation dimensionId,
             BlockPos position,
             BlockState preUseState,
-            BlockState eventState) {
+            BlockState eventState,
+            BlockState replacementPreimage) {
+        public CandidateInput(ActorProvenance actor, ResourceLocation dimensionId, BlockPos position,
+                              BlockState preUseState, BlockState eventState) {
+            this(actor, dimensionId, position, preUseState, eventState, null);
+        }
+
         public CandidateInput {
             actor = Objects.requireNonNull(actor, "actor");
             dimensionId = Objects.requireNonNull(dimensionId, "dimensionId");
@@ -432,6 +446,7 @@ public final class PlacementAuditSession {
         private final BlockPos position;
         private final BlockState preUseState;
         private final BlockState eventState;
+        private final BlockState replacementPreimage;
 
         private Candidate(
                 PlacementAuditSession owner,
@@ -442,7 +457,8 @@ public final class PlacementAuditSession {
                 ResourceLocation dimensionId,
                 BlockPos position,
                 BlockState preUseState,
-                BlockState eventState) {
+                BlockState eventState,
+                BlockState replacementPreimage) {
             this.owner = owner;
             this.operationId = operationId;
             this.memberIndex = memberIndex;
@@ -452,6 +468,7 @@ public final class PlacementAuditSession {
             this.position = position;
             this.preUseState = preUseState;
             this.eventState = eventState;
+            this.replacementPreimage = replacementPreimage;
         }
 
         public UUID operationId() {
