@@ -2474,8 +2474,11 @@ public final class UniversalContainerTracker {
                     return;
                 }
 
-                if (roleResult.transfers().stream().anyMatch(transfer ->
-                        !isTransferCompatibleWithAction(player, token, transfer))) {
+                boolean incompatibleTransfer = roleResult.transfers().stream().anyMatch(transfer ->
+                        !isTransferCompatibleWithAction(player, token, transfer));
+                boolean commandTaintedPortTake = (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
+                        && token.packagePortCommandTainted();
+                if (incompatibleTransfer || commandTaintedPortTake) {
                     session.clearUnresolvedActionEvidence();
                     session.cursorProvenanceLost = true;
                     if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
@@ -3146,7 +3149,7 @@ public final class UniversalContainerTracker {
             acceptingDepositRoles.addAll(
                     token.beforeAcceptingDepositRoles.getOrDefault(transfer.item(), Set.of()));
         }
-        return PhysicalInventoryActionRolePolicy.allows(
+        return !token.packagePortCommandTainted() && PhysicalInventoryActionRolePolicy.allows(
                 transfer,
                 token.clickedRole,
                 token.clickType,
@@ -4571,6 +4574,7 @@ public final class UniversalContainerTracker {
         private final long countedMark;
         private final long guardFailureMark = GuardedMenuAdapter.failuresOnThisThread();
         private final long commandEntriesMark = CommandEntryCount.count();
+        private final boolean packagePortCommandAtCapture;
 
         private ActionToken(
                 ServerPlayer player,
@@ -4601,6 +4605,7 @@ public final class UniversalContainerTracker {
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
             this.worldGridCraft = worldGridCraft;
+            this.packagePortCommandAtCapture = session.isCreatePackagePort() && CommandPresence.inCommand();
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -4626,8 +4631,14 @@ public final class UniversalContainerTracker {
             this.actionGuard = Optional.empty();
             this.beforeAcceptingDepositRoles = Map.of();
             this.worldGridCraft = null;
+            this.packagePortCommandAtCapture = false;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
+        }
+
+        private boolean packagePortCommandTainted() {
+            return session.isCreatePackagePort() && (packagePortCommandAtCapture
+                    || CommandEntryCount.count() != commandEntriesMark || CommandPresence.inCommand());
         }
 
         /** r4: the fail-safe key of {@code session}'s adapter, or null (vanilla adapters, or no session). */
@@ -4715,6 +4726,11 @@ public final class UniversalContainerTracker {
             this.physicalLocation = physicalLocation;
             this.strategy = strategy;
             this.adapter = Objects.requireNonNull(adapter, "adapter");
+        }
+
+        private boolean isCreatePackagePort() {
+            return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                    && WholeMenuPhysicalTargetResolver.isCreatePackagePortMenu(menu);
         }
 
         private InventorySlotRole ownedSlotRole(int index) {

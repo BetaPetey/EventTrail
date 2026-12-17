@@ -5,6 +5,7 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBacking;
 import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
 import io.github.betapetey.eventtrail.mixin.CompoundContainerAccessor;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.CompoundContainer;
@@ -62,7 +63,14 @@ public final class WholeMenuPhysicalTargetResolver {
     private static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
             "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove");
 
+    private static final String CREATE_PACKAGE_PORT = "com.simibubi.create.content.logistics.packagePort.";
+    private static final int PACKAGE_PORT_PLAYER_SLOTS = 36;
+
     private WholeMenuPhysicalTargetResolver() {}
+
+    public static boolean isCreatePackagePortMenu(AbstractContainerMenu menu) {
+        return menu != null && menu.getClass().getName().equals(CREATE_PACKAGE_PORT + "PackagePortMenu");
+    }
 
     public static Optional<ResolvedTarget> resolve(
             AbstractContainerMenu menu,
@@ -194,16 +202,85 @@ public final class WholeMenuPhysicalTargetResolver {
             return Optional.empty();
         }
         try {
-            boolean namedMachineMenu = OwnedBackingProof.namesMenu(shape, menu.getClass());
-            var proof = namedMachineMenu ? OwnedBackingProof.machineMenuProof(owner, shape, failureReporter)
-                    : OwnedBackingProof.blockProof(owner, failureReporter);
-            return describeOwned(menu, playerInventory, owner, proof, null, null, namedMachineMenu ? shape : null)
-                    .map(owned -> new ResolvedTarget(null, List.of(owner), List.of(position.immutable()),
-                            position, blockKey(level, position), BackingContextKind.WORLD_BLOCK, owned));
+            Optional<OwnedMenu> described;
+            if (isCreatePackagePortMenu(menu)) {
+                described = describePackagePort(menu, playerInventory, owner, level, position);
+            } else {
+                boolean namedMachineMenu = OwnedBackingProof.namesMenu(shape, menu.getClass());
+                var proof = namedMachineMenu ? OwnedBackingProof.machineMenuProof(owner, shape, failureReporter)
+                        : OwnedBackingProof.blockProof(owner, failureReporter);
+                described = describeOwned(menu, playerInventory, owner, proof, null, null, namedMachineMenu ? shape : null);
+            }
+            return described.map(owned -> new ResolvedTarget(null, List.of(owner), List.of(position.immutable()),
+                    position, blockKey(level, position), BackingContextKind.WORLD_BLOCK, owned));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
             failureReporter.accept(failure);
             return Optional.empty();
         }
+    }
+
+    private static Optional<OwnedMenu> describePackagePort(AbstractContainerMenu menu, Inventory inventory,
+            BlockEntity owner, Level level, BlockPos pos) throws ReflectiveOperationException {
+        int deviceCells = OwnedBackingProof.PACKAGE_PORT_CELLS;
+        if (menu.slots.size() != deviceCells + PACKAGE_PORT_PLAYER_SLOTS
+                || !isPackagePortOwner(owner, level, pos)) return Optional.empty();
+        Class<?> menuBase = menu.getClass().getSuperclass();
+        if (!menuBase.getName().equals("com.simibubi.create.foundation.gui.menu.MenuBase")
+                || OwnedBackingProof.readMachineMenuField(menuBase, "contentHolder", menu) != owner
+                || OwnedBackingProof.readMachineMenuField(menuBase, "player", menu) != inventory.player
+                || OwnedBackingProof.readMachineMenuField(menuBase, "playerInventory", menu) != inventory
+                || inventory.player.containerMenu != menu) return Optional.empty();
+
+        Slot first = menu.slots.getFirst();
+        if (first == null || first.getClass() != SlotItemHandler.class) return Optional.empty();
+        IItemHandler store = ((SlotItemHandler) first).getItemHandler();
+        var declared = new ArrayList<MenuPhysicalBacking.DeclaredSlot>(menu.slots.size());
+        // The native layout has the device cells first, then the player grid and then the hotbar.
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot == null || slot.index != i) return Optional.empty();
+            if (i < deviceCells) {
+                if (slot.getClass() != SlotItemHandler.class || ((SlotItemHandler) slot).getItemHandler() != store
+                        || slot.getSlotIndex() != i) return Optional.empty();
+            } else {
+                int playerCell = (i - deviceCells + 9) % PACKAGE_PORT_PLAYER_SLOTS;
+                if (slot.getClass() != Slot.class || slot.container != inventory || slot.getSlotIndex() != playerCell) {
+                    return Optional.empty();
+                }
+            }
+        }
+        var leaf = OwnedBackingProof.packagePortLeaf(owner, store);
+        if (leaf == null) return Optional.empty();
+        var cells = new ArrayList<OwnedBackingProof.Cell>(deviceCells);
+        for (int i = 0; i < deviceCells; i++) {
+            int cell = i;
+            cells.add(new OwnedBackingProof.Cell(leaf, cell));
+            declared.add(new MenuPhysicalBacking.DeclaredSlot(i, menu.slots.get(i), InventorySlotRole.STORAGE,
+                    Optional.of(new MenuSlotAccess(leaf.identity(), cell, () -> leaf.read(cell)))));
+        }
+        for (int i = deviceCells; i < menu.slots.size(); i++) {
+            declared.add(new MenuPhysicalBacking.DeclaredSlot(i, menu.slots.get(i), InventorySlotRole.PLAYER,
+                    Optional.empty()));
+        }
+        var backing = new MenuPhysicalBacking.Backing(leaf.identity(), leaf.size(), leaf::read);
+        return Optional.of(new OwnedMenu(new MenuPhysicalBacking.Description(
+                owner, List.of(backing), declared, true), cells));
+    }
+
+    private static boolean isPackagePortOwner(BlockEntity owner, Level level, BlockPos pos) {
+        var block = level.getBlockState(pos).getBlock();
+        if (owner.getBlockState().getBlock() != block) return false;
+        var typeKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(owner.getType());
+        if (typeKey == null) return false;
+        String blockId = BuiltInRegistries.BLOCK.getKey(block).toString();
+        String ownerName = owner.getClass().getName();
+        return switch (blockId) {
+            case "create:white_postbox" -> typeKey.toString().equals("create:package_postbox")
+                    && ownerName.equals(CREATE_PACKAGE_PORT + "postbox.PostboxBlockEntity");
+            case "create:package_frogport" -> typeKey.toString().equals("create:package_frogport")
+                    && ownerName.equals(CREATE_PACKAGE_PORT + "frogport.FrogportBlockEntity");
+            default -> false;
+        };
     }
 
     /** The interacted object or its vanilla inventory capability must be the owner of every real slot. */

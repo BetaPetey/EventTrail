@@ -46,6 +46,8 @@ public final class OwnedBackingProof {
     private static final Logger LOGGER = LogManager.getLogger(OwnedBackingProof.class);
     private static RateLimitedDiagnosticGate sharedWarning = new RateLimitedDiagnosticGate(60_000);
     private static final Map<StoreReference, Registration> REGISTRY = new HashMap<>();
+    private static final Map<StoreReference, Registration> PACKAGE_PORT_REGISTRY = new HashMap<>();
+    static final int PACKAGE_PORT_CELLS = 18;
     private static final ReferenceQueue<Object> COLLECTED_STORES = new ReferenceQueue<>();
 
     record MachineMenuShape(Set<String> menus, Set<String> leaves, Map<String, InventorySlotRole> slotRoles,
@@ -116,6 +118,7 @@ public final class OwnedBackingProof {
     /** Clear the process-local authority at a server lifecycle boundary. */
     public static void clear() {
         REGISTRY.clear();
+        PACKAGE_PORT_REGISTRY.clear();
         sharedWarning = new RateLimitedDiagnosticGate(60_000);
         while (COLLECTED_STORES.poll() != null) {
             // Discard registrations from the previous server.
@@ -132,6 +135,46 @@ public final class OwnedBackingProof {
 
     static Inspection machineMenuProof(BlockEntity owner, MachineMenuShape shape, Consumer<Throwable> reporter) {
         return new Inspection(owner, reporter, null, null, Field::get, shape);
+    }
+
+    /**
+     * Create exposes the SmartInventory through the menu, but the synchronized handler owns the actual item list.
+     * This route names just that field and verifies both paths from the menu wrapper to the native handler.
+     */
+    static Leaf packagePortLeaf(BlockEntity owner, Object store) throws ReflectiveOperationException {
+        if (!(store instanceof IItemHandler menuInventory)
+                || !store.getClass().getName().equals("com.simibubi.create.foundation.item.SmartInventory")) return null;
+        Class<?> port = owner.getClass().getSuperclass();
+        Class<?> smartInventory = store.getClass();
+        Class<?> container = smartInventory.getSuperclass();
+        if (!port.getName().equals("com.simibubi.create.content.logistics.packagePort.PackagePortBlockEntity")
+                || !container.getName().equals("com.simibubi.create.foundation.blockEntity.ItemHandlerContainer")) {
+            return null;
+        }
+        try {
+            if (readField(port, "inventory", owner) != store) return null;
+            Object wrapped = readField(smartInventory, "wrapped", store);
+            if (!(wrapped instanceof ItemStackHandler handler)
+                    || !wrapped.getClass().getName().equals(smartInventory.getName() + "$SyncedStackHandler")
+                    || wrapped.getClass().getSuperclass() != ItemStackHandler.class
+                    || smartInventory.getMethod("getSlots").getDeclaringClass() != smartInventory
+                    || smartInventory.getMethod("getStackInSlot", int.class).getDeclaringClass() != smartInventory
+                    || wrapped.getClass().getMethod("getSlots").getDeclaringClass() != ItemStackHandler.class
+                    || wrapped.getClass().getMethod("getStackInSlot", int.class).getDeclaringClass()
+                            != ItemStackHandler.class
+                    || readField(container, "inv", store) != wrapped
+                    || readField(wrapped.getClass(), "blockEntity", wrapped) != owner
+                    || menuInventory.getSlots() != PACKAGE_PORT_CELLS || handler.getSlots() != PACKAGE_PORT_CELLS) {
+                return null;
+            }
+            Object contents = readField(ItemStackHandler.class, "stacks", handler);
+            if (contents == null || contents.getClass() != NonNullList.class
+                    || ((NonNullList<?>) contents).size() != PACKAGE_PORT_CELLS) return null;
+            registerPackagePort(handler, contents, owner);
+            return new Leaf(handler, Kind.HANDLER, PACKAGE_PORT_CELLS, owner, contents);
+        } catch (Rejected refusal) {
+            return null;
+        }
     }
 
     static Inspection entityProof(Object owner, Container container, Consumer<Throwable> reporter) {
@@ -392,19 +435,54 @@ public final class OwnedBackingProof {
                 && level.getBlockEntity(owner.getBlockPos()) == owner;
     }
 
-    private static void register(Object store, Class<?> leafClass, BlockEntity owner) throws Rejected {
-        StoreReference collected;
-        while ((collected = (StoreReference) COLLECTED_STORES.poll()) != null) REGISTRY.remove(collected);
-        StoreReference lookup = new StoreReference(store, null);
-        Registration registration = REGISTRY.get(lookup);
-        if (registration == null) {
-            if (REGISTRY.size() >= MAX_REGISTERED) {
-                REGISTRY.values().removeIf(Registration::expired);
-                if (REGISTRY.size() >= MAX_REGISTERED) throw new Rejected(Refusal.LIMIT);
-            }
-            REGISTRY.put(new StoreReference(store, COLLECTED_STORES), new Registration(owner));
-            return;
+    private static void registerPackagePort(ItemStackHandler handler, Object contents, BlockEntity owner)
+            throws Rejected {
+        boolean addedHandler = register(handler, handler.getClass(), owner, PACKAGE_PORT_REGISTRY);
+        try {
+            register(contents, handler.getClass(), owner, PACKAGE_PORT_REGISTRY);
+        } catch (Rejected refusal) {
+            if (addedHandler) PACKAGE_PORT_REGISTRY.remove(new StoreReference(handler, null));
+            throw refusal;
         }
+    }
+
+    private static void register(Object store, Class<?> leafClass, BlockEntity owner) throws Rejected {
+        register(store, leafClass, owner, REGISTRY);
+    }
+
+    private static boolean register(Object store, Class<?> leafClass, BlockEntity owner,
+            Map<StoreReference, Registration> registry) throws Rejected {
+        StoreReference collected;
+        while ((collected = (StoreReference) COLLECTED_STORES.poll()) != null) {
+            REGISTRY.remove(collected);
+            PACKAGE_PORT_REGISTRY.remove(collected);
+        }
+        StoreReference lookup = new StoreReference(store, null);
+        Registration registration = registry.get(lookup);
+        if (registration != null) {
+            requireExclusiveOwner(registration, leafClass, owner);
+            return false;
+        }
+        // Both allowances share a single identity check. A cell list can alias even when the handlers differ.
+        var otherRegistry = registry == REGISTRY ? PACKAGE_PORT_REGISTRY : REGISTRY;
+        Registration other = otherRegistry.get(lookup);
+        if (other != null) {
+            if (!other.expired()) {
+                requireExclusiveOwner(other, leafClass, owner);
+                return false;
+            }
+            otherRegistry.remove(lookup);
+        }
+        if (registry.size() >= MAX_REGISTERED) {
+            registry.values().removeIf(Registration::expired);
+            if (registry.size() >= MAX_REGISTERED) throw new Rejected(Refusal.LIMIT);
+        }
+        registry.put(new StoreReference(store, COLLECTED_STORES), new Registration(owner));
+        return true;
+    }
+
+    private static void requireExclusiveOwner(Registration registration, Class<?> leafClass, BlockEntity owner)
+            throws Rejected {
         registration.owners.removeIf(reference -> {
             BlockEntity previous = reference.get();
             return previous == null || !isLive(previous);
