@@ -26,6 +26,7 @@ io.github.betapetey.eventtrail.events.parts.EnderIoPartSlots	enderio	enderio	sup
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartReader	integrated	integrateddynamics	part-reader
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartSlots	integrated	integrateddynamics	support
+io.github.betapetey.eventtrail.events.platform.SupplementariesPickupAuditBridge	supplementaries	supplementaries	support
 io.github.betapetey.eventtrail.events.reliquifiedtwilightforest.ReliquifiedSlotClickProof	reliquifiedtwilightforest	reliquified_twilight_forest	support
 io.github.betapetey.eventtrail.events.snowrealmagic.SnowRealMagicCoveredBreak	snowrealmagic	snowrealmagic	support
 io.github.betapetey.eventtrail.events.spells.ArsCastAuditBridge	ars	ars_nouveau	support
@@ -341,6 +342,9 @@ io.github.betapetey.eventtrail.mixin.storagemotion.StorageInMotionMotionMixin	st
 io.github.betapetey.eventtrail.mixin.storagenetwork.StorageNetworkDrawerMixin	storagenetwork	storagenetwork	mixin
 io.github.betapetey.eventtrail.mixin.storageracks.StorageRacksClickMixin	storageracks	storageracks	mixin
 io.github.betapetey.eventtrail.mixin.storageracks.StorageRacksControllerInventoryMixin	storageracks	storageracks	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesBombPickupMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesQuiverPickupMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesSlingshotPickupMixin	supplementaries	supplementaries	mixin
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsLabelBlockMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsPlayerPacketMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsStorageMixin	transferlabels	transfer_labels	mixin

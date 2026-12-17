@@ -17,11 +17,15 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.BlockHitResult;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -31,7 +35,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
-/** Records player breaks only at Minecraft's exact committed removal boundary. */
+/** Observes committed player breaks and Turbine Rotor item use at their native boundaries. */
 @Mixin(ServerPlayerGameMode.class)
 abstract class ServerPlayerGameModeMixin {
     @Unique
@@ -49,6 +53,23 @@ abstract class ServerPlayerGameModeMixin {
     private PlayerBreakAuditSession eventtrail$activeBreak;
     @Unique
     private AuditBlockLocations.Frame eventtrail$breakFrame;
+
+    @WrapOperation(
+            method = "useItemOn(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;"
+                    + "Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;"
+                    + "Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/block/state/BlockState;useItemOn"
+                            + "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/Level;"
+                            + "Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;"
+                            + "Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/ItemInteractionResult;"),
+            require = 1,
+            expect = 1,
+            allow = 1)
+    private ItemInteractionResult eventtrail$observeRotorBlockUse(BlockState state, ItemStack stack, Level level,
+            Player player, InteractionHand hand, BlockHitResult hit, Operation<ItemInteractionResult> original) {
+        return PlayerActionScopes.observeRotorBlockUse(state, stack, level, player, hand, hit, original::call);
+    }
 
     @WrapMethod(
             method = "destroyBlock(Lnet/minecraft/core/BlockPos;)Z",

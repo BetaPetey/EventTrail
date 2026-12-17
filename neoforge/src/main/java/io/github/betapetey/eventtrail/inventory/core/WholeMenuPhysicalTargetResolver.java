@@ -327,7 +327,8 @@ public final class WholeMenuPhysicalTargetResolver {
             if (role == null) {
                 role = horseEquipment && index < 2
                         ? InventorySlotRole.STORAGE
-                        : StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, true);
+                        : StandardPhysicalMenuAdapter.classifyOwnedSlot(
+                                owner instanceof BlockEntity ? menu : null, slot, true);
             }
             InventorySlotRole previousRole = backing.represented.putIfAbsent(projected, role);
             if (previousRole != null && previousRole != role) return Optional.empty();

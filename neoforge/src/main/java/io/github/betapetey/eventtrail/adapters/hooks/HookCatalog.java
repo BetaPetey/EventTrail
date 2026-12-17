@@ -49,6 +49,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOME_ASSEMBLY_R
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_BACKPACKS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_LINKED_GROUPS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.SOPHISTICATED_STORAGE_CREATE;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.SUPPLEMENTARIES;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.STORAGE_IN_MOTION;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.MY_NETHERS_DELIGHT;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.NETHER_CHESTED;
@@ -433,6 +434,11 @@ public final class HookCatalog {
         one(rows, RFTOOLS_STORAGE, "rftools.RftoolsCraftGridMixin", "rftools.RftoolsCraftSourceMixin");
         // Cobblemon lectern and fossil machine right-click transfers.
         one(rows, COBBLEMON, "cobblemon.CobblemonPlayerPacketMixin");
+        // Supplementaries: dropped arrows absorbed into the Quiver and projectile contact recoveries.
+        one(rows, SUPPLEMENTARIES,
+                "supplementaries.SupplementariesQuiverPickupMixin",
+                "supplementaries.SupplementariesBombPickupMixin",
+                "supplementaries.SupplementariesSlingshotPickupMixin");
         // Plonk: the placed items deposit on the player's own place-item key (row plonk#1).
         one(rows, PLONK, "plonk.PlonkPlaceItemMixin");
         // Transfer Labels: the label removal by the player's own left-click (row transfer_labels#2).

@@ -17,6 +17,7 @@ import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -32,6 +33,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -52,6 +54,23 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     private static final Field PARENT = declaredField(ComponentItemHandler.class, "parent");
     private static final Field INNER_SLOT = declaredField(ItemHandlerCopySlot.class, "slotItemHandler");
     private static final AtomicBoolean WARNED = new AtomicBoolean();
+
+    record HeldMenuShape(Set<String> accessMenus, Set<String> prefixMenus, String itemNamespace) {}
+
+    static final HeldMenuShape IMMERSIVE_ENGINEERING_HELD_MENUS = new HeldMenuShape(
+            Set.of("blusunrize.immersiveengineering.common.gui.ToolboxMenu",
+                    "blusunrize.immersiveengineering.common.gui.RevolverContainer"),
+            Set.of("blusunrize.immersiveengineering.common.gui.RevolverContainer"), "immersiveengineering");
+
+    private final HeldMenuShape shape;
+
+    public HeldItemHandlerMenuAdapter() {
+        this(IMMERSIVE_ENGINEERING_HELD_MENUS);
+    }
+
+    HeldItemHandlerMenuAdapter(HeldMenuShape shape) {
+        this.shape = Objects.requireNonNull(shape);
+    }
 
     @Override public String adapterId() { return "eventtrail-held-item-handler-1"; }
     @Override public boolean exact() { return true; }
@@ -86,7 +105,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             }
             return Optional.of(new MenuPhysicalBacking.Description(handler,
                     List.of(new MenuPhysicalBacking.Backing(handler, proof.size(), handler::getStackInSlot)),
-                    declared, false, List.of(handler, proof.stack())));
+                    declared, accessItemId(context.menu(), proof.stack()) != null, List.of(handler, proof.stack())));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
             return Optional.empty();
@@ -107,8 +126,10 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     }
 
     /**
-     * Only these two native menus have portable access authority. The transaction backing retains the exact
-     * handler, stack and slot bindings separately and is rechecked by the tracker at both access boundaries.
+     * Only these native menus have portable access authority: the Toolbox, the Speedloader and the Revolver (the
+     * Revolver opens the Speedloader's menu class but shows a leading part of its 21-cell store). The transaction
+     * backing retains the exact handler, stack and slot bindings separately and is rechecked by the tracker at both
+     * access boundaries.
      */
     public Optional<HeldAccess> captureHeldAccess(MenuAdapterContext context) {
         try {
@@ -120,11 +141,14 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             if (route == null) return Optional.empty();
 
             Proof proof = prove(context);
-            if (proof == null || proof.size() != route.cells()) return Optional.empty();
+            if (proof == null) return Optional.empty();
             ItemStack stack = proof.stack();
             String itemId = BuiltInRegistries.ITEM.getResourceKey(stack.getItem())
                     .map(ResourceKey::location).map(Object::toString).orElse(null);
-            if (!route.itemId().equals(itemId)) return Optional.empty();
+            if (route == NativeAccess.SPEEDLOADER && NativeAccess.REVOLVER.itemId().equals(itemId)) {
+                route = NativeAccess.REVOLVER;
+            }
+            if (!route.itemId().equals(itemId) || !route.covers(proof)) return Optional.empty();
             for (int i = 0; i < proof.slots().length; i++) {
                 if (proof.cells()[i] != PLAYER_CELL
                         && !route.slotClass().equals(proof.slots()[i].getClass().getName())) return Optional.empty();
@@ -154,11 +178,53 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
 
     public record HeldAccess(MenuAccessTarget target, BooleanSupplier nativeGuard) {}
 
+    /** The Revolver's store has 21 cells (javap, pinned Immersive Engineering 12.4.2-194); its menu shows a leading part. */
+    private static final int REVOLVER_STORE_CELLS = 21;
+
+    /** {@code cells} is the exact number of shown cells, or -1 for a leading part (at least one) of the Revolver's store. */
     private record NativeAccess(String itemId, String slotClass, int cells) {
         private static final NativeAccess TOOLBOX =
                 new NativeAccess("immersiveengineering:toolbox", IE_GUI + "IESlot$ContainerCallback", 23);
         private static final NativeAccess SPEEDLOADER =
                 new NativeAccess("immersiveengineering:speedloader", IE_GUI + "IESlot$Bullet", 8);
+        private static final NativeAccess REVOLVER =
+                new NativeAccess("immersiveengineering:revolver", IE_GUI + "IESlot$Bullet", -1);
+
+        private boolean covers(Proof proof) {
+            if (cells >= 0) return proof.size() == cells && proof.handler().getSlots() == cells;
+            return proof.size() >= 1 && proof.size() < REVOLVER_STORE_CELLS
+                    && proof.handler().getSlots() == REVOLVER_STORE_CELLS;
+        }
+    }
+
+    @Override
+    public Optional<MenuAccessTarget> resolveContainerAccessTarget(MenuAdapterContext context) {
+        // Access-point key (holder and slot, not the item), declared durable because ACTION_SCOPED admits only durable.
+        try {
+            Proof proof = prove(context);
+            if (proof == null) return Optional.empty();
+
+            ResourceLocation itemId = accessItemId(context.menu(), proof.stack());
+            if (itemId == null) return Optional.empty();
+            return Optional.of(new MenuAccessTarget(heldTarget(context.player(), proof), itemId.toString()));
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            warnOnce(failure.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    private ResourceLocation accessItemId(AbstractContainerMenu menu, ItemStack stack) {
+        if (!isNamed(menu, shape.accessMenus())) return null;
+        ResourceLocation id = BuiltInRegistries.ITEM.getKey(stack.getItem());
+        return isInItemNamespace(id) ? id : null;
+    }
+
+    private boolean isInItemNamespace(ResourceLocation id) {
+        return shape.itemNamespace().equals(id.getNamespace());
+    }
+
+    private static boolean isNamed(AbstractContainerMenu menu, Set<String> names) {
+        return names.contains(menu.getClass().getName());
     }
 
     @Override
@@ -178,7 +244,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
         return InventorySlotRole.UNKNOWN;
     }
 
-    private static Proof prove(MenuAdapterContext context) {
+    private Proof prove(MenuAdapterContext context) {
         try {
             if (PARENT == null || INNER_SLOT == null) {
                 warnOnce(PARENT == null ? "ComponentItemHandler.parent" : "ItemHandlerCopySlot.slotItemHandler");
@@ -227,19 +293,32 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                 cells[index] = cell;
             }
 
-            if (handler == null || representedCount != represented.length
-                    || !(PARENT.get(handler) instanceof ItemStack stack) || stack.isEmpty()) return null;
+            if (handler == null || !(PARENT.get(handler) instanceof ItemStack stack) || stack.isEmpty()) return null;
             int heldSlot = PLAYER_CELL;
             for (int index = 0; index <= LAST_HELD_SLOT; index++) {
                 if (inventory.getItem(index) != stack) continue;
                 if (heldSlot != PLAYER_CELL) return null;
                 heldSlot = index;
             }
-            return heldSlot == PLAYER_CELL ? null : new Proof(handler, stack, heldSlot, slots, cells, representedCount);
+            if (heldSlot == PLAYER_CELL) return null;
+            if (representedCount != represented.length && !coversNamedPrefix(menu, stack, represented, representedCount)) {
+                return null;
+            }
+            return new Proof(handler, stack, heldSlot, slots, cells, representedCount);
         } catch (IllegalAccessException | RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
             return null;
         }
+    }
+
+    private boolean coversNamedPrefix(AbstractContainerMenu menu, ItemStack stack,
+                                      boolean[] represented, int representedCount) {
+        if (representedCount < 1 || !isNamed(menu, shape.prefixMenus())
+                || !isInItemNamespace(BuiltInRegistries.ITEM.getKey(stack.getItem()))) return false;
+        for (int cell = 0; cell < representedCount; cell++) {
+            if (!represented[cell]) return false;
+        }
+        return true;
     }
 
     private static SlotItemHandler nativeHandlerSlot(Slot slot) throws IllegalAccessException {

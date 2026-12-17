@@ -3094,6 +3094,17 @@ public final class UniversalContainerTracker {
                 && (before.device().containsKey(copy.getKey()) || before.player().containsKey(copy.getKey()));
     }
 
+    private static boolean commandRanDuringOwnedFuelDeposit(
+            ActionToken token, PhysicalInventoryRoleResolver.RoleTransfer transfer) {
+        var session = token.session;
+        return transfer.direction() == TransactionDirection.DEPOSIT
+                && transfer.role() == InventorySlotRole.MACHINE_FUEL
+                && session.target.backingContextKind() == BackingContextKind.WORLD_BLOCK
+                && StandardPhysicalMenuAdapter.MOB_GRINDING_SPAWNER_MENU.equals(session.menu.getClass().getName())
+                && session.ownedSlotRole(1) == InventorySlotRole.MACHINE_FUEL
+                && (CommandEntryCount.count() != token.commandEntriesMark || CommandPresence.inCommand());
+    }
+
     /**
      * Confirms that resolved role evidence agrees with the actual clicked path.
      * This rejects synchronous processing that could otherwise make an input
@@ -3103,6 +3114,7 @@ public final class UniversalContainerTracker {
             ServerPlayer player,
             ActionToken token,
             PhysicalInventoryRoleResolver.RoleTransfer transfer) {
+        if (commandRanDuringOwnedFuelDeposit(token, transfer)) return false;
         ItemStack probe = transfer.item().stackWithCount(1);
         MenuAdapterContext context = new MenuAdapterContext(
                 token.session.menu, player, token.session.physicalContainer != null);

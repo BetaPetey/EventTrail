@@ -37,6 +37,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
@@ -377,6 +378,40 @@ public final class PlayerActionScopes {
             report("open", failure);
             return NOOP;
         }
+    }
+
+    @FunctionalInterface
+    public interface BlockItemUse {
+        ItemInteractionResult use(BlockState state, ItemStack stack, Level level, Player actor, InteractionHand hand,
+                                  BlockHitResult hit);
+    }
+
+    /** Observes the server game mode's exact block item-use call inside the packet's own use scope. */
+    public static ItemInteractionResult observeRotorBlockUse(BlockState state, ItemStack stack, Level level,
+            Player actor, InteractionHand hand, BlockHitResult hit, BlockItemUse original) {
+        Open open = active();
+        DirectStoreActions.Watch watch = open == null ? null : open.directStore;
+        boolean entered = false;
+        if (watch != null && watch.rotor != null) {
+            try {
+                boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
+                        && actor == watch.player && actor == useOnPlayerAt(level, hit.getBlockPos());
+                entered = watch.rotor.enter(watch.player, state, stack, hand, admitted, watch.commandAtBegin);
+            } catch (Throwable failure) {
+                report("rotor use start", failure);
+            }
+        }
+        ItemInteractionResult result = original.use(state, stack, level, actor, hand, hit);
+        if (entered) {
+            try {
+                boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
+                        && open == active() && actor == useOnPlayerAt(level, hit.getBlockPos());
+                watch.rotor.complete(watch.player, result, admitted, watch.commandAtBegin);
+            } catch (Throwable failure) {
+                report("rotor use completion", failure);
+            }
+        }
+        return result;
     }
 
     public static Scope openUse(ServerPlayer player, ServerboundUseItemPacket packet) {

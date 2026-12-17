@@ -8,14 +8,18 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.BrewingStandMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.neoforged.neoforge.items.SlotItemHandler;
 
 /** Final bounded fallback for ordinary physical menu actions. */
 public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter {
+    public static final String MOB_GRINDING_SPAWNER_MENU = "mob_grinding_utils.inventory.server.ContainerMGUSpawner";
+
     @Override
     public String adapterId() {
         return "standard-bounded-physical";
@@ -67,6 +71,27 @@ public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter
             };
         }
         return InventorySlotRole.STORAGE;
+    }
+
+    /** The spawner's separate one-cell handler is the fuel store at menu row 1. */
+    public static boolean isMobGrindingSpawnerFuel(String menuName, int menuSlot, int nativeSlot, int handlerCells) {
+        return isMobGrindingSpawnerMenu(menuName) && menuSlot == 1 && nativeSlot == 0 && handlerCells == 1;
+    }
+
+    private static boolean isMobGrindingSpawnerMenu(String menuName) {
+        return MOB_GRINDING_SPAWNER_MENU.equals(menuName);
+    }
+
+    public static InventorySlotRole classifyOwnedSlot(AbstractContainerMenu menu, Slot slot, boolean proven) {
+        // The exact menu name is tested before any slot lookup, so no other menu's slot methods run here.
+        if (proven && menu != null && isMobGrindingSpawnerMenu(menu.getClass().getName())
+                && slot instanceof SlotItemHandler handlerSlot
+                && slot.index >= 0 && slot.index < menu.slots.size() && menu.getSlot(slot.index) == slot
+                && isMobGrindingSpawnerFuel(MOB_GRINDING_SPAWNER_MENU, slot.index, slot.getSlotIndex(),
+                        handlerSlot.getItemHandler().getSlots())) {
+            return InventorySlotRole.MACHINE_FUEL;
+        }
+        return classifyOwnedSlot(slot, proven);
     }
 
     /** Roles for the owner-proven path; the legacy furnace and brewing rules are unchanged. */
