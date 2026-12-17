@@ -1,6 +1,8 @@
 package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.EventTrailConfig;
+import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.CommittedItemDropEvidence;
@@ -15,6 +17,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
@@ -26,8 +29,10 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -42,6 +47,7 @@ public final class NeoForgeItemDropAuditBridge {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
     private static final ThreadLocal<ActiveOperation> ACTIVE = new ThreadLocal<>();
     private static final Boundary INACTIVE = new Boundary(null);
+    private static final int TWILIGHT_RESULT_SLOT = 1;
 
     private NeoForgeItemDropAuditBridge() {
     }
@@ -58,7 +64,10 @@ public final class NeoForgeItemDropAuditBridge {
     /**
      * Captures the exact slot/cursor quantity owned by a vanilla discard click. Any other click opens the player's
      * scoped drop window instead: a toss the click makes is kept only when the same item and components left the
-     * player's inventory, cursor or vanilla crafting grid during the click.
+     * player's inventory, cursor or vanilla crafting grid during the click. The one narrow exception is a QUICK_MOVE
+     * of slot 1: the exact entity a hooked native result spill returns (only Twilight Forest's Uncrafting Table
+     * supplies one, through {@link #twilightResultSpill}), proved there by identity, matching stack and world
+     * admission, is kept once without such a loss, and never spends custody that belongs to another toss.
      */
     public static Boundary beginMenuDiscard(
             ServerPlayer player,
@@ -67,7 +76,8 @@ public final class NeoForgeItemDropAuditBridge {
             int button,
             ClickType clickType) {
         if (!isExplicitMenuDiscard(menu, slot, button, clickType)) {
-            return beginScopedDrop(player, menu, PRODUCTION_CLOSE_IO);
+            return beginScopedDrop(player, menu, PRODUCTION_CLOSE_IO,
+                    clickType == ClickType.QUICK_MOVE && slot == TWILIGHT_RESULT_SLOT);
         }
         ItemStack source;
         int count;
@@ -207,13 +217,22 @@ public final class NeoForgeItemDropAuditBridge {
      * operation is active on this thread (an active one is left exactly as it is: never rejected, never joined), the
      * menu is the player's open menu, on the server thread, with drop tracking on, outside any command, and for a
      * listed real player. The custody snapshot is taken here; the window opens through the forced-close begin with a
-     * scoped holder, so at the end a toss is kept only when custody pays for it.
+     * scoped holder, so at the end a toss is kept only when custody pays for it. The one narrow exception is the
+     * slot-1 QUICK_MOVE window {@link #beginMenuDiscard} opens: there the exact result entity proved by
+     * {@link #twilightResultSpill} is kept once without custody, and any other observation of that same entity
+     * instance is never credited again.
      */
     static Boundary beginScopedDrop(ServerPlayer player, AbstractContainerMenu menu, ForcedCloseIo io) {
+        return beginScopedDrop(player, menu, io, false);
+    }
+
+    private static Boundary beginScopedDrop(
+            ServerPlayer player, AbstractContainerMenu menu, ForcedCloseIo io, boolean resultQuickMove) {
         if (ACTIVE.get() != null || player == null || menu == null || menu != player.containerMenu || io == null) {
             return INACTIVE;
         }
         try {
+            long commandEntries = resultQuickMove ? CommandEntryCount.count() : 0;
             if (!(player.level() instanceof ServerLevel level)
                     || !level.getServer().isSameThread()
                     || !EventTrailConfig.TRACK_ITEM_DROPS.get()
@@ -221,12 +240,89 @@ public final class NeoForgeItemDropAuditBridge {
                     || NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null).isEmpty()) {
                 return INACTIVE;
             }
-            return beginForcedCloseDrop(player, new ScopedDropIo(menu, possession(player, menu), io));
+            Slot resultSlot = resultQuickMove && menu.slots.size() > TWILIGHT_RESULT_SLOT
+                    ? menu.getSlot(TWILIGHT_RESULT_SLOT) : null;
+            return beginForcedCloseDrop(player,
+                    new ScopedDropIo(menu, possession(player, menu), io, resultSlot, commandEntries));
         } catch (RuntimeException | LinkageError failure) {
             ACTIVE.remove();
             logFailure("begin scoped item drop", failure);
             return INACTIVE;
         }
+    }
+
+    /**
+     * Twilight Forest calls this at the result-only tail of quickMoveStack, after the inventory accepted part
+     * of the result and Slot.onTake committed the craft. The ordinary toss observer still establishes admission.
+     * A failure of EventTrail's own work is logged and the native result is returned; the native call runs at most
+     * once, and its own failure passes on unchanged.
+     */
+    public static ItemEntity twilightResultSpill(
+            AbstractContainerMenu menu, Player player, ItemStack residual, Supplier<ItemEntity> original) {
+        NativeSpill call = new NativeSpill(original);
+        ActiveOperation operation = ACTIVE.get();
+        try {
+            return resultSpill(menu, player, residual, operation, call);
+        } catch (RuntimeException | LinkageError failure) {
+            if (failure == call.failure) throw failure;
+            if (operation != null) operation.abortSession();
+            logFailure("observe Twilight Forest result spill", failure);
+            return call.get();
+        }
+    }
+
+    private static ItemEntity resultSpill(
+            AbstractContainerMenu menu, Player player, ItemStack residual, ActiveOperation operation,
+            NativeSpill original) {
+        if (residual.isEmpty() || !(player instanceof ServerPlayer serverPlayer)
+                || serverPlayer.containerMenu != menu) {
+            return original.get();
+        }
+        if (operation == null) {
+            // A command at entry could not open a drop window. Count an actual spill from that refused action.
+            boolean commandAtEntry = CommandPresence.inCommand()
+                    && EventTrailConfig.TRACK_ITEM_DROPS.get()
+                    && NeoForgePlayerProvenance.isAdmittedPlayer(serverPlayer);
+            if (!commandAtEntry) return original.get();
+            ItemStack expected = residual.copy();
+            ItemEntity entity = original.get();
+            if (serverPlayer.level() instanceof ServerLevel level
+                    && worldAdmitted(level, entity) && ItemStack.matches(expected, entity.getItem())) {
+                commandResultGap();
+            }
+            return entity;
+        }
+        if (operation.player != serverPlayer || !(operation.closeIo instanceof ScopedDropIo scoped)
+                || scoped.menu != menu || !scoped.isResultClick() || scoped.spill != null) {
+            return original.get();
+        }
+
+        ResultSpill spill = new ResultSpill(residual);
+        scoped.spill = spill;
+        ItemEntity entity;
+        try {
+            entity = original.get();
+        } finally {
+            scoped.spill = null;
+        }
+        if (ACTIVE.get() == operation && spill.admitted != null) {
+            boolean proved = entity == spill.admitted && spill.matchedAtAdmission
+                    && worldAdmitted(operation.level, entity) && ItemStack.matches(spill.expected, entity.getItem());
+            scoped.resultAdmitted |= proved;
+            scoped.resultCommand |= spill.commandObserved || CommandPresence.inCommand();
+            if (proved && spill.evidenceIndex >= 0) scoped.nativeTosses.put(spill.evidenceIndex, entity);
+        }
+        return entity;
+    }
+
+    private static boolean worldAdmitted(ServerLevel level, ItemEntity entity) {
+        return entity != null && entity.level() == level && entity.isAddedToLevel() && !entity.isRemoved()
+                && level.getEntity(entity.getUUID()) == entity;
+    }
+
+    private static void commandResultGap() {
+        RecordingGaps.drop(AdapterKey.TWILIGHT_FOREST, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
+                "command-during-result-spill");
     }
 
     /**
@@ -324,7 +420,7 @@ public final class NeoForgeItemDropAuditBridge {
 
     /** Correlates the exact pre-hook candidate before a listener can mutate it. */
     public static void observeTossCandidate(
-            net.minecraft.world.entity.player.Player player,
+            Player player,
             ItemStack candidateStack) {
         ActiveOperation operation = ACTIVE.get();
         if (operation == null) return;
@@ -332,8 +428,9 @@ public final class NeoForgeItemDropAuditBridge {
         try {
             ActorProvenance candidateActor = player == operation.player ? operation.actor() : null;
             if (operation.forcedClose()) {
-                if (operation.closeIo instanceof ScopedDropIo && CommandPresence.inCommand()) {
-                    candidateActor = null;
+                if (operation.closeIo instanceof ScopedDropIo scoped) {
+                    if (scoped.spill != null) scoped.spill.beginToss(player, operation.player, candidateStack);
+                    if (CommandPresence.inCommand()) candidateActor = null;
                 }
                 operation.closeSession.acceptCandidate(candidateActor, candidateStack);
             } else {
@@ -353,7 +450,7 @@ public final class NeoForgeItemDropAuditBridge {
      * (/give's overflow), so the player's pickup of it writes no row. A command's toss opens no operation here, so it
      * writes no drop row either (neither /give's overflow nor its short-lived pickup-animation item).
      */
-    public static void observeTossResult(net.minecraft.world.entity.player.Player player, ItemEntity entity) {
+    public static void observeTossResult(Player player, ItemEntity entity) {
         NeoForgeItemPickupAuditBridge.observeCommandToss(entity);
         ActiveOperation operation = ACTIVE.get();
         if (operation == null) return;
@@ -372,8 +469,23 @@ public final class NeoForgeItemDropAuditBridge {
             BlockPos position = entity == null ? null : entity.blockPosition();
             ItemStack admittedStack = entity == null ? ItemStack.EMPTY : entity.getItem();
             if (operation.forcedClose()) {
-                operation.closeSession.observe(
+                boolean recorded = operation.closeSession.observe(
                         observedActor, entityId, dimension, position, admittedStack, admitted);
+                if (operation.closeIo instanceof ScopedDropIo scoped && scoped.resultSlot != null) {
+                    int evidenceIndex = recorded ? scoped.evidenceCount++ : -1;
+                    if (evidenceIndex >= 0) {
+                        // The exact instance behind each recorded index, so a repeat of a proved result is found.
+                        if (scoped.observedEntities == null) scoped.observedEntities = new HashMap<>();
+                        scoped.observedEntities.put(evidenceIndex, entity);
+                    }
+                    if (scoped.spill != null
+                            && scoped.spill.endToss(admitted ? entity : null, admittedStack, evidenceIndex)
+                            && evidenceIndex >= 0) {
+                        // Reserve this observation before the native call returns. It must never spend generic custody.
+                        if (scoped.nativeTosses == null) scoped.nativeTosses = new HashMap<>();
+                        scoped.nativeTosses.put(evidenceIndex, null);
+                    }
+                }
             } else {
                 operation.session.observe(
                         observedActor, entityId, dimension, position, admittedStack, admitted);
@@ -389,12 +501,15 @@ public final class NeoForgeItemDropAuditBridge {
      * toss's open candidate (refused and counted) so its later tosses are not taken for tosses nested inside it. An
      * explicit discard is left to its own rules, as before (its one candidate never gets an observation).
      */
-    public static void observeTossFailure(net.minecraft.world.entity.player.Player player) {
+    public static void observeTossFailure(Player player) {
         ActiveOperation operation = ACTIVE.get();
         if (operation == null || !operation.forcedClose()) return;
 
         try {
             operation.closeSession.tossFailed();
+            if (operation.closeIo instanceof ScopedDropIo scoped && scoped.spill != null) {
+                scoped.spill.endToss(null, ItemStack.EMPTY, -1);
+            }
         } catch (RuntimeException | LinkageError failure) {
             operation.abortSession();
             logFailure("close a failed item toss", failure);
@@ -470,14 +585,54 @@ public final class NeoForgeItemDropAuditBridge {
                 operation.closeSession.actor(),
                 operation.level.dimension().location());
         ACTIVE.remove();
+        boolean commandDuringResult = scoped.resultSlot != null
+                && (scoped.resultCommand || CommandPresence.inCommand()
+                        || CommandEntryCount.count() != scoped.commandEntries);
+        if (scoped.resultAdmitted && commandDuringResult) commandResultGap();
         if (completion.evidence().isEmpty()) return;
 
-        ScopedDropCustody.Decision decision = ScopedDropCustody.decide(
-                scoped.before, possession(operation.player, scoped.menu), completion.evidence());
-        if (decision.kept().isEmpty() || !scoped.admitCapture()) return;
-        for (CommittedItemDropEvidence evidence : decision.kept()) {
+        List<CommittedItemDropEvidence> kept = reconcileScopedDrop(
+                scoped, possession(operation.player, scoped.menu), completion.evidence(), commandDuringResult);
+        if (kept.isEmpty() || !scoped.admitCapture()) return;
+        for (CommittedItemDropEvidence evidence : kept) {
             scoped.write(evidence);
         }
+    }
+
+    private static List<CommittedItemDropEvidence> reconcileScopedDrop(
+            ScopedDropIo scoped, ScopedDropCustody.Snapshot after, List<CommittedItemDropEvidence> tosses,
+            boolean commandDuringResult) {
+        if (scoped.nativeTosses == null) {
+            return ScopedDropCustody.decide(scoped.before, after, tosses).kept();
+        }
+
+        // Split by observation index, because a UUID or an equal stack is not proof of the source call.
+        // Even a refused native result cannot spend custody that belongs to a different toss.
+        // Another observation that returned the very instance of a proved result (identity, never an equal stack)
+        // is that one entity again: it never enters generic custody, so only the native observation can keep it.
+        Set<ItemEntity> provedResults = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (ItemEntity result : scoped.nativeTosses.values()) {
+            if (result != null) provedResults.add(result);
+        }
+        List<CommittedItemDropEvidence> generic = new ArrayList<>();
+        for (int index = 0; index < tosses.size(); index++) {
+            if (scoped.nativeTosses.containsKey(index)) continue;
+            ItemEntity observed = scoped.observedEntities == null ? null : scoped.observedEntities.get(index);
+            if (observed != null && provedResults.contains(observed)) continue;
+            generic.add(tosses.get(index));
+        }
+        Set<CommittedItemDropEvidence> custody = Collections.newSetFromMap(new IdentityHashMap<>());
+        custody.addAll(ScopedDropCustody.decide(scoped.before, after, generic).kept());
+        Set<ItemEntity> resultEntities = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<CommittedItemDropEvidence> kept = new ArrayList<>();
+        for (int index = 0; index < tosses.size(); index++) {
+            CommittedItemDropEvidence toss = tosses.get(index);
+            ItemEntity result = scoped.nativeTosses.get(index);
+            if (custody.contains(toss) || (!commandDuringResult && result != null && resultEntities.add(result))) {
+                kept.add(toss);
+            }
+        }
+        return kept;
     }
 
     /** Expires an input operation whose enclosing call did not return normally. */
@@ -558,11 +713,29 @@ public final class NeoForgeItemDropAuditBridge {
         private final AbstractContainerMenu menu;
         private final ScopedDropCustody.Snapshot before;
         private final ForcedCloseIo delegate;
+        private final Slot resultSlot;
+        private final long commandEntries;
 
-        private ScopedDropIo(AbstractContainerMenu menu, ScopedDropCustody.Snapshot before, ForcedCloseIo delegate) {
+        private int evidenceCount;
+        private ResultSpill spill;
+        private Map<Integer, ItemEntity> nativeTosses;
+        private Map<Integer, ItemEntity> observedEntities;
+        private boolean resultAdmitted;
+        private boolean resultCommand;
+
+        private ScopedDropIo(
+                AbstractContainerMenu menu, ScopedDropCustody.Snapshot before, ForcedCloseIo delegate,
+                Slot resultSlot, long commandEntries) {
             this.menu = menu;
             this.before = before;
             this.delegate = delegate;
+            this.resultSlot = resultSlot;
+            this.commandEntries = commandEntries;
+        }
+
+        private boolean isResultClick() {
+            return resultSlot != null && menu.slots.size() > TWILIGHT_RESULT_SLOT
+                    && menu.getSlot(TWILIGHT_RESULT_SLOT) == resultSlot;
         }
 
         @Override
@@ -573,6 +746,72 @@ public final class NeoForgeItemDropAuditBridge {
         @Override
         public void write(CommittedItemDropEvidence evidence) {
             delegate.write(evidence);
+        }
+    }
+
+    /** The native spill call, made at most once. Its own failure is kept so that it passes on unchanged. */
+    private static final class NativeSpill {
+        private final Supplier<ItemEntity> original;
+        private boolean called;
+        private ItemEntity result;
+        private Throwable failure;
+
+        private NativeSpill(Supplier<ItemEntity> original) {
+            this.original = original;
+        }
+
+        private ItemEntity get() {
+            if (!called) {
+                called = true;
+                try {
+                    result = original.get();
+                } catch (RuntimeException | Error thrown) {
+                    failure = thrown;
+                    throw thrown;
+                }
+            }
+            if (failure instanceof RuntimeException runtime) throw runtime;
+            if (failure instanceof Error error) throw error;
+            return result;
+        }
+    }
+
+    /** The first direct toss reached by this one native invocation, with its pre-listener stack. */
+    private static final class ResultSpill {
+        private final ItemStack source;
+        private final ItemStack expected;
+        private boolean entered;
+        private boolean ownCandidate;
+        private int depth;
+        private ItemEntity admitted;
+        private boolean matchedAtCandidate;
+        private boolean matchedAtAdmission;
+        private boolean commandObserved;
+        private int evidenceIndex = -1;
+
+        private ResultSpill(ItemStack source) {
+            this.source = source;
+            this.expected = source.copy();
+            this.commandObserved = CommandPresence.inCommand();
+        }
+
+        private void beginToss(Player actor, Player owner, ItemStack stack) {
+            depth++;
+            if (!entered) {
+                entered = true;
+                ownCandidate = actor == owner && stack == source;
+                matchedAtCandidate = ownCandidate && ItemStack.matches(expected, stack);
+            }
+        }
+
+        private boolean endToss(ItemEntity entity, ItemStack stack, int index) {
+            if (depth == 0 || --depth != 0 || !ownCandidate) return false;
+            ownCandidate = false;
+            admitted = entity;
+            matchedAtAdmission = matchedAtCandidate && entity != null && ItemStack.matches(expected, stack);
+            commandObserved |= CommandPresence.inCommand();
+            evidenceIndex = index;
+            return true;
         }
     }
 

@@ -192,6 +192,7 @@
     "transferlabels.TransferLabelsStorageMixin",
     "transferlabels.TransferLabelsLabelBlockMixin",
     "mantle.MantleLecternBookMixin",
+    "twilightforest.TwilightUncraftingResultSpillMixin",
     "farmandcharm.FarmAndCharmCartAccessor",
     "farmandcharm.FarmAndCharmPendingSowAccessor",
     "farmandcharm.FarmAndCharmPlowCartPullMixin",

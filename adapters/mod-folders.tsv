@@ -349,3 +349,4 @@ io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsLabelBlockMixi
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsPlayerPacketMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsStorageMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.translocators.TranslocatorsCraftingGridMixin	translocators	translocators	mixin
+io.github.betapetey.eventtrail.mixin.twilightforest.TwilightUncraftingResultSpillMixin	twilightforest	twilightforest	mixin
