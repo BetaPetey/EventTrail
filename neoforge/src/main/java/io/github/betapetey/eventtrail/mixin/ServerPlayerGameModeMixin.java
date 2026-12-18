@@ -135,7 +135,8 @@ abstract class ServerPlayerGameModeMixin {
             BlockPos position,
             BlockState state,
             Operation<BlockEvent.BreakEvent> original) {
-        BlockEvent.BreakEvent event = original.call(level, gameType, player, position, state);
+        BlockEvent.BreakEvent event = PlayerActionScopes.observeFrameBreak(level, player, position,
+                () -> original.call(level, gameType, player, position, state));
         PlayerBreakAuditSession session = this.eventtrail$activeBreak;
         if (session == null || event.isCanceled() || !EventTrailManager.getInstance().admitCapture()) {
             return event;

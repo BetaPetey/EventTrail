@@ -2,10 +2,16 @@ package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import net.minecraft.core.NonNullList;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.entity.decoration.GlowItemFrame;
+import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.wrapper.InvWrapper;
@@ -114,6 +120,34 @@ final class DirectStoreSources {
     }
 
     private record CookingStore(Field field, Container backing, List<Field> aliases, List<Object> identity) {
+    }
+
+    private static final String FRAME_BLOCK = "fuzs.fastitemframes.world.level.block.ItemFrameBlock";
+    private static final String FRAME_HOLDER = "fuzs.fastitemframes.world.level.block.entity.ItemFrameBlockEntity";
+    private static final ResourceLocation FRAME = ResourceLocation.parse("fastitemframes:item_frame");
+    private static final ResourceLocation GLOW_FRAME = ResourceLocation.parse("fastitemframes:glow_item_frame");
+
+    static boolean fastItemFramesHolder(Block block, BlockEntity holder) {
+        if (holder == null || !holder.getClass().getName().equals(FRAME_HOLDER)
+                || !block.getClass().getName().equals(FRAME_BLOCK)) return false;
+        ResourceLocation id = BuiltInRegistries.BLOCK.getKey(block);
+        return FRAME.equals(id) || GLOW_FRAME.equals(id);
+    }
+
+    /** Read the live field without calling the mod's lazy representation initializer. */
+    static ItemFrame fastItemFramesReceiver(Block block, BlockEntity holder) throws Unreadable {
+        if (!fastItemFramesHolder(block, holder)) return null;
+        try {
+            Field field = holder.getClass().getDeclaredField("itemFrame");
+            if (field.getType() != ItemFrame.class || !Modifier.isPrivate(field.getModifiers())
+                    || Modifier.isStatic(field.getModifiers()) || !field.trySetAccessible()) return null;
+            Object value = field.get(holder);
+            Class<?> variant = GLOW_FRAME.equals(BuiltInRegistries.BLOCK.getKey(block))
+                    ? GlowItemFrame.class : ItemFrame.class;
+            return value != null && value.getClass() == variant ? (ItemFrame) value : null;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError denied) {
+            throw new Unreadable("frame representation");
+        }
     }
 
     private DirectStoreSources() {

@@ -37,11 +37,15 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.ItemInteractionResult;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageTypes;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
+import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.player.Player;
@@ -193,6 +197,10 @@ public final class PlayerActionScopes {
         boolean itemRows;
         /** GF-DIRECTSTORE: the direct-store watch of the clicked block entity, or null. */
         DirectStoreActions.Watch directStore;
+        DirectStoreActions.Watch frameBreakStore;
+        long frameActionCommandCount;
+        boolean frameActionInCommand;
+        boolean frameDestroyPacket;
         /** GF-VANILLA-ENTITY: the entity-store watch of the clicked entity, or null. */
         EntityStoreActions.Watch entityStore;
         /** GF-PICKUP-DIRECT: the click's kept takes, in order. */
@@ -432,6 +440,9 @@ public final class PlayerActionScopes {
                     || action == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK;
             Scope scope = open(PlayerActionScopeRules.Kind.PLAYER_ACTION, player, destroy ? packet.getPos() : null,
                     playerActionDetailHand(player, action), null);
+            if (scope instanceof Open open) {
+                open.frameDestroyPacket = destroy && action != ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK;
+            }
             // GF-DIRECTSTORE: a left click's start only (abort and stop destroy never begin a direct store).
             if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
                 watchDirectStore(scope, packet.getPos(), InteractionHand.MAIN_HAND);
@@ -453,9 +464,200 @@ public final class PlayerActionScopes {
         try {
             open.directStore = DirectStoreActions.begin(open.player, open.player.serverLevel(), clicked, hand,
                     open.frame.kind == PlayerActionScopeRules.Kind.USE_ON);
+            stampFrameWatch(open, open.directStore);
         } catch (Throwable failure) {
             report("direct store", failure);
         }
+    }
+
+    private static void stampFrameWatch(Open open, DirectStoreActions.Watch watch) {
+        if (watch != null && watch.frameStore != null) {
+            watch.frameStore.actionEntryCount = open.frameActionCommandCount;
+            watch.frameStore.commandAtEntry |= open.frameActionInCommand;
+        }
+    }
+
+    /** Bracket the native break callback before the existing committed-break decision sees its cancellation. */
+    public static BlockEvent.BreakEvent observeFrameBreak(Level level, ServerPlayer player, BlockPos position,
+                                                           Supplier<BlockEvent.BreakEvent> original) {
+        DirectStoreActions.Watch watch = frameBreakWatch(level, player, position);
+        if (watch == null) return original.get();
+        var frame = watch.frameStore;
+        if (frame.breakEventOpen || frame.breakCanceled) {
+            frame.invalid = true;
+            return original.get();
+        }
+        frame.breakEventOpen = true;
+        try {
+            var event = original.get();
+            frame.breakCanceled = event.isCanceled();
+            return event;
+        } finally {
+            frame.breakEventOpen = false;
+        }
+    }
+
+    private static DirectStoreActions.Watch frameBreakWatch(Level level, ServerPlayer player, BlockPos position) {
+        try {
+            Open open = active();
+            if (open == null || open.player != player || player.serverLevel() != level
+                    || open.frame.foreign() || open.frame.suspended()) return null;
+            var key = new PlayerActionScopeFrame.Key(level, position);
+            if (!open.frame.isClicked(key)) return null;
+            boolean delayed = open.frame.kind == PlayerActionScopeRules.Kind.DESTROY;
+            if (!delayed && (!open.frameDestroyPacket || !open.frame.destroying(key))) return null;
+            var watch = blockStoreWatch(open);
+            if (watch == null && (!level.hasChunkAt(position)
+                    || !DirectStoreSources.fastItemFramesHolder(level.getBlockState(position).getBlock(),
+                            level.getBlockEntity(position)))) return null;
+            if (delayed && (DirectStoreActions.frameCommandActive() || !delayedPlayerDestroy())) return null;
+            // A stop packet or a later destroy tick may reach the final break callback without a start watch.
+            if (watch == null) {
+                watch = DirectStoreActions.begin(player, player.serverLevel(), position, InteractionHand.MAIN_HAND, false);
+                if (watch == null || watch.frameStore == null) {
+                    DirectStoreActions.finish(watch, null);
+                    return null;
+                }
+                open.frameBreakStore = watch;
+                stampFrameWatch(open, watch);
+                // A late watch never heard the item joins earlier in this scope, so its spill proof must not clear
+                // their drop veto.
+                if (open.frame.anyDrop()) watch.frameStore.extraJoin = true;
+            }
+            return watch.frameStore != null && !watch.useOn && watch.level == level
+                    && watch.position.equals(position) ? watch : null;
+        } catch (Throwable failure) {
+            report("frame break", failure);
+            return null;
+        }
+    }
+
+    /**
+     * A bare destroy scope proves a frame gesture only for vanilla's continuation of a player's delayed break.
+     * Other calls to destroyBlock can supply a player without a player packet or a vanilla destroy tick.
+     */
+    private static boolean delayedPlayerDestroy() {
+        String mode = net.minecraft.server.level.ServerPlayerGameMode.class.getName();
+        return FRAME_DESTROY_CALLER.walk(frames -> frames
+                .dropWhile(frame -> !frame.getClassName().equals(mode) || !frame.getMethodName().equals("destroyBlock")
+                        || !frame.getDescriptor().equals("(Lnet/minecraft/core/BlockPos;)Z"))
+                .skip(1)
+                .findFirst()
+                .filter(frame -> frame.getClassName().equals(mode) && frame.getMethodName().equals("tick")
+                        && frame.getDescriptor().equals("()V"))
+                .isPresent());
+    }
+
+    private static final StackWalker FRAME_DESTROY_CALLER = StackWalker.getInstance();
+
+    public static boolean watchingFastItemFrames() {
+        return activeFrameWatch() != null;
+    }
+
+    private static DirectStoreActions.Watch activeFrameWatch() {
+        try {
+            Open open = active();
+            if (open == null || open.frame.foreign() || open.frame.suspended() || open.frame.ticketWorkSeen()) {
+                return null;
+            }
+            var watch = blockStoreWatch(open);
+            return watch != null && watch.frameStore != null
+                    && !ExplosionRemovalAudit.removingBlocksNow(watch.level) ? watch : null;
+        } catch (Throwable failure) {
+            // Runs inside every vanilla ItemFrame call on the required hooks: no watch, so the original runs unchanged.
+            report("frame watch", failure);
+            return null;
+        }
+    }
+
+    /** The ItemFrame hooks' caller check failed inside a vanilla frame call: counted and logged, never thrown. */
+    public static void frameCallerFailed(Throwable failure) {
+        report("frame caller", failure);
+    }
+
+    private static DirectStoreActions.FrameStore startFrameNative(DirectStoreActions.Watch watch, ItemFrame receiver,
+                                                                  Player player, InteractionHand hand) {
+        if (watch == null) return null;
+        try {
+            return DirectStoreActions.beginFrameNative(watch, receiver, player, hand);
+        } catch (Throwable failure) {
+            watch.frameStore.invalid = true;
+            report("frame receiver", failure);
+            return null;
+        }
+    }
+
+    /** The original actor and packet hand enter vanilla interaction on the exact frame held by the clicked block. */
+    public static InteractionResult observeFrameUse(ItemFrame receiver, Player player, InteractionHand hand,
+                                                     Supplier<InteractionResult> original) {
+        var watch = activeFrameWatch();
+        var frame = startFrameNative(watch, receiver, player, hand);
+        if (frame == null) return original.get();
+        boolean success = false;
+        try {
+            var result = original.get();
+            success = result.consumesAction();
+            return result;
+        } finally {
+            DirectStoreActions.endFrameNative(watch, frame, success);
+        }
+    }
+
+    /** Only the pinned break callback dispatches to this observation, while its break event is still open. */
+    public static boolean observeFrameHurt(ItemFrame receiver, DamageSource source, BooleanSupplier original) {
+        var watch = activeFrameWatch();
+        if (watch == null || !watch.frameStore.breakEventOpen || source.getEntity() != watch.player
+                || source.getDirectEntity() != watch.player || !source.is(DamageTypes.PLAYER_ATTACK)) {
+            return original.getAsBoolean();
+        }
+        var frame = startFrameNative(watch, receiver, watch.player, null);
+        if (frame == null) return original.getAsBoolean();
+        boolean success = false;
+        try {
+            success = original.getAsBoolean();
+            return success;
+        } finally {
+            DirectStoreActions.endFrameNative(watch, frame, success);
+        }
+    }
+
+    /** The displayed-item-only call made by vanilla hurt, with the same native receiver and player. */
+    public static void observeFrameDrop(ItemFrame receiver, Entity actor, boolean dropFrame, Runnable original) {
+        var watch = activeFrameWatch();
+        var frame = watch == null ? null : watch.frameStore;
+        if (frame == null || watch.useOn || !frame.nativeOpen || frame.receiver != receiver) {
+            original.run();
+            return;
+        }
+        if (frame.dropSeen || dropFrame || actor != watch.player) {
+            frame.invalid = true;
+            original.run();
+            return;
+        }
+        frame.dropSeen = true;
+        frame.dropOpen = true;
+        try {
+            original.run();
+        } finally {
+            frame.dropOpen = false;
+        }
+    }
+
+    /** The invocation returning the item entity made from the display, before any later pickup. */
+    public static ItemEntity observeFrameSpill(ItemFrame receiver, ItemStack stack, Supplier<ItemEntity> original) {
+        var watch = activeFrameWatch();
+        var frame = watch == null ? null : watch.frameStore;
+        if (frame == null || !frame.dropOpen || frame.receiver != receiver) return original.get();
+        try {
+            if (frame.spawnStack != null) frame.invalid = true;
+            frame.spawnStack = stack.copy();
+        } catch (Throwable failure) {
+            frame.invalid = true;
+            report("frame spill", failure);
+        }
+        var spawned = original.get();
+        frame.nativeSpill = spawned;
+        return spawned;
     }
 
     /** GF-DIRECTSTORE, the lectern take: a newly opened outermost button scope watches the one lectern holding this screen's book. */
@@ -1061,6 +1263,10 @@ public final class PlayerActionScopes {
     private static Scope open(PlayerActionScopeRules.Kind kind, ServerPlayer player, BlockPos clicked,
                               InteractionHand hand, String fallbackDetail, boolean pulled) {
         if (player == null) return NOOP;
+        boolean frameAction = clicked != null && (kind == PlayerActionScopeRules.Kind.USE_ON
+                || kind == PlayerActionScopeRules.Kind.PLAYER_ACTION || kind == PlayerActionScopeRules.Kind.DESTROY);
+        long frameCommandCount = frameAction ? CommandEntryCount.count() : 0;
+        boolean frameInCommand = frameAction && DirectStoreActions.frameCommandActive();
         MinecraftServer server = player.server;
         if (server == null) return NOOP;
         Admission admission = admission(server::isSameThread, () -> OPEN.get() > 0 && ACTIVE.get() != null,
@@ -1080,6 +1286,8 @@ public final class PlayerActionScopes {
         List<ItemStack> inventoryBefore = kind.isUse() ? inventory(player) : null;
         Open open = new Open(new PlayerActionScopeFrame(kind, level, clicked, Thread.currentThread(), pulled), player,
                 detail, inventoryBefore);
+        open.frameActionCommandCount = frameCommandCount;
+        open.frameActionInCommand = frameInCommand;
         ACTIVE.set(open);
         OPEN.incrementAndGet();
         return open;
@@ -1877,6 +2085,10 @@ public final class PlayerActionScopes {
         try {
             Entity entity = event.getEntity();
             if (entity instanceof ItemEntity item) {
+                DirectStoreActions.noteFrameJoin(blockStoreWatch(open), item, event.getLevel(),
+                        open.frame.foreign() || open.frame.suspended());
+            }
+            if (entity instanceof ItemEntity item) {
                 joined(open.frame, event.getLevel(), false,
                         BlockPos.containing(item.getX(), item.getY(), item.getZ()));
                 DirectStoreActions.noteSpill(open.directStore, item, event.getLevel(),
@@ -2055,9 +2267,10 @@ public final class PlayerActionScopes {
 
     /** GF-DIRECTSTORE: the watch's close, with what this scope saw while it was open (DirectStoreActions' order). */
     private static void finishDirectStore(Open open, boolean clickedRow) {
-        DirectStoreActions.Watch watch = open.directStore;
+        DirectStoreActions.Watch watch = blockStoreWatch(open);
         if (watch == null) return;
         open.directStore = null;
+        open.frameBreakStore = null;
         try {
             PlayerActionScopeFrame.Key clicked = new PlayerActionScopeFrame.Key(watch.level, watch.position);
             DirectStoreActions.finish(watch, DirectStoreActions.scopeEvidence(open.frame, clicked, open.itemRows,
@@ -2068,9 +2281,13 @@ public final class PlayerActionScopes {
         }
     }
 
+    private static DirectStoreActions.Watch blockStoreWatch(Open open) {
+        return open.directStore == null ? open.frameBreakStore : open.directStore;
+    }
+
     /** GF-DIRECTSTORE: the open direct-store watch's clicked key, or null when the scope has none. */
     private static PlayerActionScopeFrame.Key watchedKey(Open open) {
-        DirectStoreActions.Watch watch = open.directStore;
+        DirectStoreActions.Watch watch = blockStoreWatch(open);
         return watch == null ? null : new PlayerActionScopeFrame.Key(watch.level, watch.position);
     }
 

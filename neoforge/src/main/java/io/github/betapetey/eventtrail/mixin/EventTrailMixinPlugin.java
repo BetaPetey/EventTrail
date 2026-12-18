@@ -93,6 +93,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "ServerPlayerDeathMixin",
             "ServerPlayerForcedCloseDropMixin",
             "ServerPlayerGameModeMixin",
+            "FastItemFramesBlockStoreMixin",
             "TntBlockActionEvidenceMixin",
             "graves.ContainersDropItemStackSpillMixin",
             "graves.GiveItemToPlayerSpillMixin");

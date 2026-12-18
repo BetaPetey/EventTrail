@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.events.platform;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.inventory.action.DestroyedTakes;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
@@ -28,6 +29,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
@@ -386,6 +388,7 @@ public final class DirectStoreActions {
         final String blockTranslationKey;
         final boolean useOn;
         final Spills spills = new Spills();
+        FrameStore frameStore;
         final long commandAtBegin;
         final ContainerTarget bareClothTarget;
         final AuditBlockLocations.Frame clothFrame;
@@ -733,6 +736,10 @@ public final class DirectStoreActions {
                         clicked.immutable(), answer, nativeTarget, useOn,
                         commandAtBegin, bareCloth, clothFrame);
                 watch.rotor = rotor;
+                if (answer == null && position.equals(clicked)
+                        && DirectStoreSources.fastItemFramesHolder(state.getBlock(), blockEntity)) {
+                    watch.frameStore = new FrameStore(hand, commandAtBegin, frameCommandActive());
+                }
                 if (useOn) CLOTH_WATCH.set(watch);
                 return watch;
             } catch (DirectStoreSources.Unreadable unreadable) {
@@ -747,6 +754,147 @@ public final class DirectStoreActions {
             failed("begin", failure);
             return null;
         }
+    }
+
+    /** The two native methods commit one display change on the holder's own unspawned receiver. */
+    static final class FrameStore {
+        final InteractionHand hand;
+        long actionEntryCount;
+        boolean commandAtEntry;
+        ItemFrame receiver;
+        ItemStack before;
+        ItemStack after;
+        ItemStack handAfter;
+        ItemStack spawnStack;
+        ItemEntity nativeSpill;
+        ItemEntity joinedSpill;
+        boolean breakEventOpen;
+        boolean breakCanceled;
+        boolean nativeOpen;
+        boolean dropSeen;
+        boolean dropOpen;
+        boolean extraJoin;
+        boolean provenSpill;
+        boolean invalid;
+
+        FrameStore(InteractionHand hand, long actionEntryCount, boolean commandAtEntry) {
+            this.hand = hand;
+            this.actionEntryCount = actionEntryCount;
+            this.commandAtEntry = commandAtEntry;
+        }
+    }
+
+    static boolean frameCommandActive() {
+        return CommandPresence.inCommand();
+    }
+
+    static boolean frameReceiver(Watch watch, ItemFrame receiver) throws DirectStoreSources.Unreadable {
+        return receiver != null && receiver.isAlive() && receiver.level() == watch.level
+                && watch.level.getEntity(receiver.getUUID()) == null
+                && watch.level.hasChunkAt(watch.position)
+                && watch.level.getBlockState(watch.position).getBlock() == watch.block
+                && watch.level.getBlockEntity(watch.position) == watch.blockEntity && !watch.blockEntity.isRemoved()
+                && DirectStoreSources.fastItemFramesReceiver(watch.block, watch.blockEntity) == receiver;
+    }
+
+    static FrameStore beginFrameNative(Watch watch, ItemFrame receiver, Player player, InteractionHand hand)
+            throws DirectStoreSources.Unreadable {
+        FrameStore frame = watch.frameStore;
+        if (frame == null || frame.invalid || player != watch.player || watch.useOn != (hand != null)
+                || (hand != null ? frame.hand != hand : !frame.breakEventOpen)
+                || !frameReceiver(watch, receiver)) return null;
+        if (frame.receiver != null) {
+            frame.invalid = true;
+            return null;
+        }
+        ItemStack displayed = receiver.getItem();
+        if (watch.useOn ? !displayed.isEmpty() || watch.held.isEmpty()
+                || !ItemStack.matches(watch.held, player.getItemInHand(hand)) : displayed.isEmpty()) return null;
+        frame.receiver = receiver;
+        frame.before = displayed.copy();
+        frame.nativeOpen = true;
+        return frame;
+    }
+
+    static void endFrameNative(Watch watch, FrameStore frame, boolean success) {
+        frame.nativeOpen = false;
+        try {
+            if (!success || !frameReceiver(watch, frame.receiver)) {
+                frame.invalid = true;
+                return;
+            }
+            frame.after = frame.receiver.getItem().copy();
+            if (watch.useOn) frame.handAfter = watch.player.getItemInHand(frame.hand).copy();
+        } catch (Throwable failure) {
+            frame.invalid = true;
+            failed("frame mutation", failure);
+        }
+    }
+
+    static void noteFrameJoin(Watch watch, ItemEntity item, Object level, boolean maskedByScope) {
+        if (watch == null || watch.ended) return;
+        FrameStore frame = watch.frameStore;
+        if (frame == null) return;
+        if (maskedByScope || level != watch.level || frame.joinedSpill != null) {
+            frame.extraJoin = true;
+        } else {
+            frame.joinedSpill = item;
+        }
+    }
+
+    private static boolean frameSpillProven(Watch watch) {
+        FrameStore frame = watch.frameStore;
+        if (watch.useOn || frame.invalid || frame.extraJoin || frame.joinedSpill == null
+                || frame.nativeSpill != frame.joinedSpill || frame.spawnStack == null
+                || frame.before == null || !ItemStack.matches(frame.before, frame.spawnStack)) return false;
+        ItemEntity entity = frame.joinedSpill;
+        return !entity.isRemoved() && entity.level() == watch.level && watch.level.getEntity(entity.getUUID()) == entity
+                && ItemStack.matches(frame.spawnStack, entity.getItem());
+    }
+
+    private static List<PhysicalInventoryActionCorrelator.Transfer> frameBalance(Watch watch)
+            throws DirectStoreSources.Unreadable {
+        FrameStore frame = watch.frameStore;
+        if (frame.invalid || frame.after == null || !frameReceiver(watch, frame.receiver)
+                || !ItemStack.matches(frame.after, frame.receiver.getItem())) return null;
+        Map<InventoryItemIdentity, Long> playerAfter = playerTotals(watch.inventory);
+        var actor = CreativeStoreMoves.actor(watch.player, false);
+        if (actor == null || !actor.admitted() || actor.removed() || !actor.onServerThread()) return null;
+        boolean creative = actor.mode() == GameType.CREATIVE;
+        if (watch.useOn) {
+            if (frame.extraJoin || frame.joinedSpill != null
+                    || !ItemStack.matches(watch.held.copyWithCount(1), frame.after)) return null;
+            ItemStack handAfter = watch.held.copyWithCount(watch.held.getCount() - (creative ? 0 : 1));
+            if (!ItemStack.matches(handAfter, frame.handAfter)
+                    || !ItemStack.matches(handAfter, watch.player.getItemInHand(frame.hand))) return null;
+            Map<InventoryItemIdentity, Long> stored = frameTotals(frame.after);
+            if (!creative) return balance(Map.of(), watch.playerBefore, stored, playerAfter);
+            var proof = CreativeStoreMoves.prove(actor, watch.held, Map.of(), stored, watch.playerBefore,
+                    playerAfter, item -> false);
+            return proof.proven() ? List.of(proof.transfer()) : null;
+        }
+
+        if (!frame.breakCanceled || !frame.dropSeen || frame.before.isEmpty() || !frame.after.isEmpty()) return null;
+        Map<InventoryItemIdentity, Long> lost = frameTotals(frame.before);
+        if (frame.provenSpill) {
+            if (!watch.playerBefore.equals(playerAfter)) return null;
+            return balance(lost, Map.of(), Map.of(), frameTotals(frame.joinedSpill.getItem()));
+        }
+        // ItemFrame.dropItem clears its display before the creative player's no-return branch.
+        if (!creative || !watch.player.hasInfiniteMaterials() || frame.spawnStack != null
+                || frame.joinedSpill != null || frame.extraJoin || !watch.playerBefore.equals(playerAfter)) return null;
+        var proof = CreativeStoreMoves.prove(actor, ItemStack.EMPTY, lost, Map.of(), watch.playerBefore,
+                playerAfter, item -> true);
+        return proof.proven() ? List.of(proof.transfer()) : null;
+    }
+
+    private static Map<InventoryItemIdentity, Long> frameTotals(ItemStack stack) {
+        return Map.of(InventoryItemIdentity.of(stack), (long) stack.getCount());
+    }
+
+    private static boolean frameCommandTainted(Watch watch) {
+        return watch.frameStore.commandAtEntry || frameCommandActive()
+                || watch.frameStore.actionEntryCount != CommandEntryCount.count();
     }
 
     private record Spill(Object level, BlockPos cell, ItemStack stack) {
@@ -811,6 +959,11 @@ public final class DirectStoreActions {
                     || DirectStoreClaims.claimed(watch.level, watch.position)
                     || (!watch.position.equals(watch.clicked) && DirectStoreClaims.claimed(watch.level, watch.clicked))
                     || (watch.rotor != null && DirectStoreClaims.claimed(watch.level, watch.rotor.position()));
+            if (watch.frameStore != null && evidence != null && evidence.dropped() && frameSpillProven(watch)) {
+                watch.frameStore.provenSpill = true;
+                evidence = new ScopeEvidence(evidence.foreign(), false, evidence.itemRows(),
+                        evidence.blockRows(), evidence.bridgeOwned(), evidence.otherBlockChange());
+            }
             ScopeEvidence accepted = acceptSpill(watch.useOn, watch.answer == null, watch.level, watch.position,
                     evidence, watch.spills);
             watch.spillAccepted = accepted != evidence;
@@ -950,6 +1103,13 @@ public final class DirectStoreActions {
             if (watch.spillAccepted) return Refusal.ITEM_DROPPED;
             transfers = List.of(watch.rotor.transfer());
             destroyed = List.of();
+        } else if (watch.frameStore != null) {
+            try {
+                transfers = frameBalance(watch);
+            } catch (DirectStoreSources.Unreadable unreadable) {
+                return Refusal.UNREADABLE;
+            }
+            destroyed = List.of();
         } else if (watch.answer == null) {
             List<DirectStoreSources.Reading> after;
             Map<InventoryItemIdentity, Long> playerAfter;
@@ -1015,6 +1175,7 @@ public final class DirectStoreActions {
             transfers = reading.transfers();
             destroyed = reading.destroyed();
         }
+        if (transfers == null) return Refusal.UNBALANCED;
         if (destroyed.isEmpty()) {
             if (transfers.isEmpty()) return Refusal.NO_CHANGE;
         }
@@ -1042,6 +1203,11 @@ public final class DirectStoreActions {
         }
         if (target.isEmpty()) return Refusal.NO_LOCATION;
         if (!clothItem.isEmpty() && watch.commandAtBegin != CommandEntryCount.count()) return Refusal.BLOCK_CHANGED;
+        if (watch.frameStore != null && frameCommandTainted(watch)) {
+            UniversalContainerTracker.reportUnattributableAction(null,
+                    watch.useOn ? "FastItemFrames put during command" : "FastItemFrames take during command");
+            return Refusal.BLOCK_CHANGED;
+        }
         boolean lossEnabled = !destroyed.isEmpty() && (ContainerTransactionRecordingPolicy.enabled(TransactionDirection.WITHDRAWAL)
                 || ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT));
         if (!lossEnabled) {

@@ -53,6 +53,7 @@
     "ServerPlayerDeathMixin",
     "ServerPlayerForcedCloseDropMixin",
     "ServerPlayerGameModeMixin",
+    "FastItemFramesBlockStoreMixin",
     "TntBlockActionEvidenceMixin",
     "graves.ContainersDropItemStackSpillMixin",
     "graves.GiveItemToPlayerSpillMixin"

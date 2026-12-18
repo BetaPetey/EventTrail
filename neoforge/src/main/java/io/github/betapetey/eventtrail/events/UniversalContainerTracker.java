@@ -2450,8 +2450,7 @@ public final class UniversalContainerTracker {
                     // refused, the nested pass (if it ran) refused too, and the escrow rule published nothing. The
                     // detail is the first pass's reason only; the nested reason stays in the debug line above.
                     if (!escrowPublished) {
-                        RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
-                                String.valueOf(result.failureReason()));
+                        reportUnattributableAction(session.adapter, String.valueOf(result.failureReason()));
                     }
                     return;
                 }
@@ -2743,6 +2742,11 @@ public final class UniversalContainerTracker {
         GuardedMenuAdapter.countFailureOnThisThread();
         AdapterFailSafe.invalid(key, site, reason);
         return true;
+    }
+
+    /** Counts one refused action at the caller's existing attribution boundary. */
+    public static void reportUnattributableAction(MenuTransactionAdapter adapter, String detail) {
+        RecordingGaps.drop(adapterKey(adapter), RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE, detail);
     }
 
     private static AdapterKey adapterKey(MenuTransactionAdapter adapter) {
