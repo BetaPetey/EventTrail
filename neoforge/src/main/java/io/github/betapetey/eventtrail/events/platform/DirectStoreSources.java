@@ -108,6 +108,8 @@ final class DirectStoreSources {
     private static final Set<String> CONTAINER_READS = Set.of("getItem", "getContainerSize", "setItem", "getItems");
 
     private static final String KITCHEN_ENTITY = "net.blay09.mods.cookingforblockheads.block.entity.";
+    private static final String NEST_BLOCK = "net.blay09.mods.farmingforblockheads.block.ChickenNestBlock";
+    private static final String NEST_HOLDER = "net.blay09.mods.farmingforblockheads.block.entity.ChickenNestBlockEntity";
     private static final String BALM_CONTAINER = "net.blay09.mods.balm.api.container.";
     private static final List<OvenView> OVEN_VIEWS = List.of(
             new OvenView("inputContainer", 0, 3),
@@ -119,7 +121,7 @@ final class DirectStoreSources {
     private record OvenView(String name, int min, int max) {
     }
 
-    private record CookingStore(Field field, Container backing, List<Field> aliases, List<Object> identity) {
+    private record BalmStore(Field field, Container backing, List<Field> aliases, List<Object> identity) {
     }
 
     private static final String FRAME_BLOCK = "fuzs.fastitemframes.world.level.block.ItemFrameBlock";
@@ -214,15 +216,15 @@ final class DirectStoreSources {
      */
     static List<Reading> read(Object owner, Layout layout) throws Unreadable {
         if (owner == null || layout == null || layout.refused()) throw new Unreadable("layout");
-        CookingStore cooking = cookingStore(owner);
+        BalmStore owned = balmStore(owner);
         List<Reading> readings = new ArrayList<>();
         for (Candidate candidate : layout.candidates()) {
-            if (cooking != null) {
+            if (owned != null) {
                 // Only the verified views of this backing are redundant. Read every other candidate as usual.
-                if (cooking.aliases().contains(candidate.field())) continue;
-                if (cooking.field().equals(candidate.field())) {
-                    Reading backing = readValue(owner, candidate.shape(), cooking.backing());
-                    readings.add(new Reading(backing.refs(), backing.copies(), true, cooking.identity()));
+                if (owned.aliases().contains(candidate.field())) continue;
+                if (owned.field().equals(candidate.field())) {
+                    Reading backing = readValue(owner, candidate.shape(), owned.backing());
+                    readings.add(new Reading(backing.refs(), backing.copies(), true, owned.identity()));
                     continue;
                 }
             }
@@ -374,11 +376,19 @@ final class DirectStoreSources {
         return listenersAreOwner(owner, container);
     }
 
+    static boolean chickenNestBlock(Block block) {
+        return block != null && block.getClass().getName().equals(NEST_BLOCK);
+    }
+
+    static boolean chickenNestHolder(BlockEntity holder) {
+        return holder != null && holder.getClass().getName().equals(NEST_HOLDER);
+    }
+
     /**
-     * Cooking for Blockheads 21.1.24 constructs these exact Balm 21.0.66 stores from slot counts.
+     * Cooking for Blockheads 21.1.24 and Farming for Blockheads 21.1.14 construct these exact Balm 21.0.66 stores.
      * The anonymous container's enclosing instance must be the clicked owner, including an inherited Cabinet.
      */
-    private static CookingStore cookingStore(Object owner) {
+    private static BalmStore balmStore(Object owner) {
         Class<?> type = owner.getClass();
         String name = type.getName();
         boolean cabinet = name.equals(KITCHEN_ENTITY + "CabinetBlockEntity");
@@ -390,6 +400,7 @@ final class DirectStoreSources {
             case KITCHEN_ENTITY + "FridgeBlockEntity" -> 27;
             case KITCHEN_ENTITY + "OvenBlockEntity" -> 20;
             case KITCHEN_ENTITY + "ToasterBlockEntity", KITCHEN_ENTITY + "ToolRackBlockEntity" -> 2;
+            case NEST_HOLDER -> 1;
             default -> 0;
         };
         if (slots == 0) return null;
@@ -431,7 +442,7 @@ final class DirectStoreSources {
                     identity.add(view);
                 }
             }
-            return new CookingStore(field, backing, List.copyOf(aliases), List.copyOf(identity));
+            return new BalmStore(field, backing, List.copyOf(aliases), List.copyOf(identity));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             return null;
         }

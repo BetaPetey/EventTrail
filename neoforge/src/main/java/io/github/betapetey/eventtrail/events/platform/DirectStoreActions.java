@@ -397,6 +397,7 @@ public final class DirectStoreActions {
         final Spills spills = new Spills();
         FrameStore frameStore;
         final long commandAtBegin;
+        boolean chickenNestCommandAtBegin;
         final ContainerTarget bareClothTarget;
         final AuditBlockLocations.Frame clothFrame;
         TurbineRotorActions.Witness rotor;
@@ -1051,6 +1052,7 @@ public final class DirectStoreActions {
         try {
             if (player == null || level == null || clicked == null) return null;
             long commandAtBegin = CommandEntryCount.count();
+            boolean commandActiveAtBegin = CommandPresence.inCommand();
             BlockPos position = clicked.immutable();
             DirectStoreReaders.Answer answer = null;
             if (DirectStoreReaders.any() && level.hasChunkAt(clicked)) {
@@ -1162,6 +1164,8 @@ public final class DirectStoreActions {
                         clicked.immutable(), answer, nativeTarget, useOn,
                         commandAtBegin, bareCloth, clothFrame);
                 watch.rotor = rotor;
+                watch.chickenNestCommandAtBegin = commandActiveAtBegin && useOn && answer == null
+                        && DirectStoreSources.chickenNestHolder(blockEntity);
                 if (stoveHolder) {
                     watch.stove = new StovePlacement(hand, DirectStoreSources.stoveStore(watch.block, blockEntity));
                 }
@@ -1539,6 +1543,8 @@ public final class DirectStoreActions {
             if (!clothItem.isEmpty()) world = now.lootPending() ? Refusal.LOOT_PENDING : null;
         }
         if (world != null) return world;
+        boolean chickenNest = watch.answer == null && (DirectStoreSources.chickenNestBlock(watch.block)
+                || DirectStoreSources.chickenNestHolder(watch.blockEntity));
         List<PhysicalInventoryActionCorrelator.Transfer> transfers;
         List<DestroyedPart> destroyed;
         if (watch.rotor != null) {
@@ -1591,6 +1597,18 @@ public final class DirectStoreActions {
                 TransactionDirection direction = firstClothPut ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL;
                 if (!exactClothTransfer(balanced, clothItem, direction, watch.layout,
                         watch.before.get(selection.index()), selection.index())) return Refusal.UNBALANCED;
+            }
+            if (chickenNest) {
+                if (!watch.useOn || !DirectStoreSources.chickenNestBlock(watch.block)
+                        || !DirectStoreSources.chickenNestHolder(watch.blockEntity)
+                        || watch.before.size() != 1 || watch.before.getFirst().ownership().isEmpty()) {
+                    return Refusal.UNPROVEN_STORE;
+                }
+                if (watch.spillAccepted) return Refusal.ITEM_DROPPED;
+                // Native use takes one from slot zero. Creative overflow needs a native delivery receipt.
+                if (balanced == null || balanced.size() != 1
+                        || balanced.getFirst().direction() != TransactionDirection.WITHDRAWAL
+                        || balanced.getFirst().quantity() != 1) return Refusal.UNBALANCED;
             }
             if (balanced == null) balanced = servingBalance(storeBefore, watch.playerBefore, storeAfter, playerAfter,
                     watch.held, watch.useOn);
@@ -1664,6 +1682,11 @@ public final class DirectStoreActions {
         stoveCommand = stoveCommandRefusal(watch);
         if (stoveCommand != null) return stoveCommand;
         if (!clothItem.isEmpty() && watch.commandAtBegin != CommandEntryCount.count()) return Refusal.BLOCK_CHANGED;
+        if (chickenNest && (watch.chickenNestCommandAtBegin || CommandPresence.inCommand()
+                || watch.commandAtBegin != CommandEntryCount.count())) {
+            UniversalContainerTracker.reportUnattributableAction(null, "Chicken Nest take during command");
+            return Refusal.BLOCK_CHANGED;
+        }
         if (altarCommandTainted(watch)) return refuseAltarCommand();
         if (watch.frameStore != null && frameCommandTainted(watch)) {
             UniversalContainerTracker.reportUnattributableAction(null,
