@@ -24,10 +24,12 @@ import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.decoration.ItemFrame;
@@ -51,6 +53,8 @@ import net.minecraft.world.level.block.state.properties.BooleanProperty;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import org.apache.logging.log4j.LogManager;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -397,6 +401,7 @@ public final class DirectStoreActions {
         final AuditBlockLocations.Frame clothFrame;
         TurbineRotorActions.Witness rotor;
         StovePlacement stove;
+        AltarUse altar;
         ClothUse clothUse;
         boolean clothUseSeen;
         boolean spillAccepted;
@@ -779,6 +784,262 @@ public final class DirectStoreActions {
         watch.clothUseSeen = true;
     }
 
+    private static final String CATACLYSM = "com.github.L_Ender.cataclysm.";
+    private static final StackWalker ALTAR_POP_CALLER = StackWalker.getInstance();
+    private static final String BLOCK_USE_DESCRIPTOR =
+            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;"
+            + "Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;"
+            + "Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/ItemInteractionResult;";
+    private static final String POSITIONAL_POP_DESCRIPTOR =
+            "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/item/ItemStack;)V";
+
+    private enum AltarKind {
+        FIRE("AltarOfFire_Block_Entity"),
+        ABYSS("AltarOfAbyss_Block_Entity"),
+        AMETHYST("AltarOfAmethyst_Block_Entity");
+
+        final String holderClass;
+
+        AltarKind(String holderClass) {
+            this.holderClass = CATACLYSM + "blockentities." + holderClass;
+        }
+
+        static AltarKind of(Block block) {
+            return switch (block.getClass().getName()) {
+                case CATACLYSM + "blocks.Altar_Of_Fire_Block" -> FIRE;
+                case CATACLYSM + "blocks.Altar_Of_Abyss_Block" -> ABYSS;
+                case CATACLYSM + "blocks.Altar_Of_Amethyst_Block" -> AMETHYST;
+                default -> null;
+            };
+        }
+
+        Field backingField(Watch watch) {
+            if (!watch.blockEntity.getClass().getName().equals(holderClass) || watch.layout == null
+                    || watch.layout.candidates().size() != 1 || altarSlot(watch.before) == null) return null;
+            Field field = watch.layout.candidates().getFirst().field();
+            boolean handler = this == AMETHYST;
+            return field.getDeclaringClass() == watch.blockEntity.getClass() && Modifier.isPrivate(field.getModifiers())
+                    && field.getName().equals(handler ? "inventory" : "items")
+                    && field.getType() == (handler ? ItemStackHandler.class : NonNullList.class)
+                    ? field : null;
+        }
+    }
+
+    private static ItemStack altarSlot(List<DirectStoreSources.Reading> readings) {
+        if (readings == null || readings.size() != 1) return null;
+        var reading = readings.getFirst();
+        return reading.proven() && reading.copies().size() == 1 ? reading.copies().getFirst() : null;
+    }
+
+    /** Proof of one committed native useItemOn, bracketed by the packet watch's own snapshots. */
+    static final class AltarUse {
+        private final AltarKind kind;
+        private final InteractionHand hand;
+        private final Field field;
+        private final Object backing;
+        private final int selected;
+        private final boolean commandAtEntry;
+        private boolean seen;
+        private boolean repeated;
+        private ItemStack slotAfter;
+        private ItemStack handAfter;
+        private Map<InventoryItemIdentity, Long> inventoryAfter;
+        private int spillsAfter;
+        private boolean observing;
+        private boolean commandSeen;
+        private ItemEntity ejection;
+
+        private AltarUse(Watch watch, AltarKind kind, InteractionHand hand) throws IllegalAccessException {
+            this.kind = kind;
+            this.hand = hand;
+            this.field = kind.backingField(watch);
+            this.backing = field == null ? null : field.get(watch.blockEntity);
+            this.selected = watch.inventory.selected;
+            this.commandAtEntry = frameCommandActive();
+        }
+
+        static AltarUse capture(Watch watch, InteractionHand hand) throws IllegalAccessException {
+            AltarKind kind = AltarKind.of(watch.block);
+            return kind == null ? null : new AltarUse(watch, kind, hand);
+        }
+
+        boolean enter(Watch watch, BlockState state, ItemStack stack, InteractionHand usedHand, boolean admitted)
+                throws IllegalAccessException, DirectStoreSources.Unreadable {
+            noteCommand();
+            if (seen) {
+                repeated = true;
+                return false;
+            }
+            seen = true;
+            if (!admitted || usedHand == null || usedHand != hand || state.getBlock() != watch.block
+                    || !watch.level.hasChunkAt(watch.position) || watch.level.getBlockState(watch.position) != state
+                    || watch.spills.overflowed || !watch.spills.entries.isEmpty()
+                    || !ItemStack.matches(watch.held, stack) || !ItemStack.matches(watch.held, hand(watch))
+                    || !samePlayerAndStore(watch)) return false;
+            if (kind != AltarKind.AMETHYST
+                    && (watch.player.isShiftKeyDown() || watch.held.getItem() == watch.block.asItem())) return false;
+            ItemStack current = altarSlot(DirectStoreSources.read(watch.blockEntity, watch.layout));
+            observing = current != null && ItemStack.matches(altarSlot(watch.before), current)
+                    && watch.playerBefore.equals(playerTotals(watch.inventory));
+            return observing;
+        }
+
+        /** Command presence seen at entry, use or join is kept until close. */
+        private void noteCommand() {
+            if (frameCommandActive() || CommandCreditGuard.active()) commandSeen = true;
+        }
+
+        /**
+         * Keeps only the altar's own native pop: inside the observed call, at the exact clicked cell, from the pinned
+         * popResource in this altar's useItemOn, before the slot is cleared. Every other join is masked.
+         */
+        boolean ownsJoin(Watch watch, ItemEntity item, Object level, BlockPos cell)
+                throws IllegalAccessException, DirectStoreSources.Unreadable {
+            noteCommand();
+            if (commandSeen || kind == AltarKind.AMETHYST || !observing || ejection != null || item == null
+                    || level != watch.level || item.level() != watch.level || !watch.position.equals(cell)
+                    || !samePlayerAndStore(watch) || !nativePop(watch)) return false;
+            ItemStack before = altarSlot(watch.before);
+            ItemStack current = altarSlot(DirectStoreSources.read(watch.blockEntity, watch.layout));
+            if (before == null || before.isEmpty() || current == null || !ItemStack.matches(before, current)
+                    || !ItemStack.matches(before, item.getItem())) return false;
+            ejection = item;
+            return true;
+        }
+
+        /**
+         * The innermost entity add must come directly from the positional pop in this altar's item-use method.
+         *
+         * <p>The add frame is {@code ServerLevel}'s, or the class of the watch's own level (a level type that is not
+         * {@code ServerLevel} itself, such as the test harness's), with the exact {@code (Entity)Z} descriptor; only
+         * {@code Block.popResource} frames may follow it, then this altar's own {@code useItemOn}. This fails closed:
+         * when another frame wraps {@code popResource} (another mod's mixin, say) or {@code useItemOn}, that frame
+         * breaks the chain, the join is masked and the take logs no row (the existing attribution gap), never a row
+         * credited to the wrong player.</p>
+         */
+        private static boolean nativePop(Watch watch) {
+            String altarBlock = watch.block.getClass().getName();
+            return ALTAR_POP_CALLER.walk(frames -> {
+                var chain = frames.dropWhile(frame -> !frame.getMethodName().equals("addFreshEntity")).iterator();
+                if (!chain.hasNext()) return false;
+                var add = chain.next();
+                if ((!add.getClassName().equals(ServerLevel.class.getName())
+                        && !add.getClassName().equals(watch.level.getClass().getName()))
+                        || !add.getDescriptor().equals("(Lnet/minecraft/world/entity/Entity;)Z")) return false;
+                boolean positionalPop = false;
+                while (chain.hasNext()) {
+                    var frame = chain.next();
+                    if (!frame.getClassName().equals(Block.class.getName())
+                            || !frame.getMethodName().equals("popResource")) {
+                        return positionalPop && frame.getClassName().equals(altarBlock)
+                                && frame.getMethodName().equals("useItemOn")
+                                && frame.getDescriptor().equals(BLOCK_USE_DESCRIPTOR);
+                    }
+                    positionalPop |= frame.getDescriptor().equals(POSITIONAL_POP_DESCRIPTOR);
+                }
+                return false;
+            });
+        }
+
+        /** The same admitted, live entity still holds the moved stack at the clicked cell when the watch closes. */
+        private boolean ejected(Watch watch, ItemStack moved) {
+            ItemEntity item = ejection;
+            return item != null && item.isAddedToLevel() && !item.isRemoved() && item.level() == watch.level
+                    && watch.level.getEntity(item.getUUID()) == item && watch.position.equals(item.blockPosition())
+                    && ItemStack.matches(moved, item.getItem());
+        }
+
+        void complete(Watch watch, ItemInteractionResult result, boolean admitted)
+                throws IllegalAccessException, DirectStoreSources.Unreadable {
+            observing = false;
+            noteCommand();
+            if (repeated || !admitted || result != ItemInteractionResult.SUCCESS || watch.spills.overflowed
+                    || !samePlayerAndStore(watch)) return;
+            var slot = altarSlot(DirectStoreSources.read(watch.blockEntity, watch.layout));
+            if (slot == null) return;
+            handAfter = hand(watch).copy();
+            inventoryAfter = playerTotals(watch.inventory);
+            spillsAfter = watch.spills.entries.size();
+            slotAfter = slot;
+        }
+
+        private boolean samePlayerAndStore(Watch watch) throws IllegalAccessException {
+            return backing != null && worldGuards(watch.expected, new LiveWorld(watch)) == null
+                    && watch.blockEntity.getLevel() == watch.level
+                    && watch.player.isCreative() == (watch.expected.mode() == GameType.CREATIVE)
+                    && (hand != InteractionHand.MAIN_HAND || watch.inventory.selected == selected)
+                    && field.get(watch.blockEntity) == backing;
+        }
+
+        private boolean storeChanged(Watch watch) throws IllegalAccessException, DirectStoreSources.Unreadable {
+            if (!samePlayerAndStore(watch)) return false;
+            var current = altarSlot(DirectStoreSources.read(watch.blockEntity, watch.layout));
+            return current != null && !ItemStack.matches(altarSlot(watch.before), current);
+        }
+
+        private ItemStack hand(Watch watch) {
+            return watch.player.getItemInHand(hand);
+        }
+
+        private List<PhysicalInventoryActionCorrelator.Transfer> balance(Watch watch,
+                List<DirectStoreSources.Reading> after, Map<InventoryItemIdentity, Long> playerAfter,
+                List<PhysicalInventoryActionCorrelator.Transfer> ordinary) throws IllegalAccessException {
+            ItemStack closedSlot = altarSlot(after);
+            if (repeated || slotAfter == null || closedSlot == null || !samePlayerAndStore(watch)
+                    || watch.spills.overflowed || watch.spills.entries.size() != spillsAfter
+                    || !ItemStack.matches(slotAfter, closedSlot)
+                    || !ItemStack.matches(handAfter, hand(watch)) || !inventoryAfter.equals(playerAfter)) return null;
+
+            ItemStack before = altarSlot(watch.before);
+            boolean creative = watch.expected.mode() == GameType.CREATIVE;
+            boolean amethyst = kind == AltarKind.AMETHYST;
+            ItemStack moved;
+            ItemStack expectedHand;
+            TransactionDirection direction;
+            boolean spill = !amethyst && !before.isEmpty();
+            if (watch.spillAccepted != spill || spillsAfter != (spill ? 1 : 0) || spill != (ejection != null)) return null;
+            if (before.isEmpty()) {
+                if (watch.held.isEmpty() || slotAfter.isEmpty()) return null;
+                // The pinned handler limits the insertion to the offered item's component-aware maximum.
+                int count = amethyst ? Math.min(watch.held.getCount(), watch.held.getMaxStackSize()) : 1;
+                if (!ItemStack.matches(watch.held.copyWithCount(count), slotAfter)) return null;
+                moved = slotAfter;
+                direction = TransactionDirection.DEPOSIT;
+                expectedHand = creative ? watch.held
+                        : watch.held.copyWithCount(watch.held.getCount() - moved.getCount());
+            } else {
+                if (amethyst && !watch.held.isEmpty()) return null;
+                int count = amethyst ? Math.min(before.getCount(), before.getMaxStackSize()) : before.getCount();
+                if (!ItemStack.matches(before.copyWithCount(before.getCount() - count), slotAfter)) return null;
+                moved = before.copyWithCount(count);
+                direction = TransactionDirection.WITHDRAWAL;
+                expectedHand = amethyst && !creative ? moved : watch.held;
+            }
+            if (!ItemStack.matches(expectedHand, handAfter)) return null;
+            var transfer = new PhysicalInventoryActionCorrelator.Transfer(
+                    direction, InventoryItemIdentity.of(moved), moved.getCount());
+            var exact = List.of(transfer);
+            // The shared spill balance still checks custody after this exact native ejection is admitted.
+            if (spill) {
+                return ItemStack.matches(moved, watch.spills.entries.getFirst().stack()) && ejected(watch, moved)
+                        ? exact : null;
+            }
+            if (!creative) return exact.equals(ordinary) ? ordinary : null;
+            return watch.playerBefore.equals(playerAfter) ? exact : null;
+        }
+    }
+
+    private static boolean altarCommandTainted(Watch watch) {
+        return watch.altar != null && (watch.altar.commandAtEntry || watch.altar.commandSeen || frameCommandActive()
+                || watch.commandAtBegin != CommandEntryCount.count());
+    }
+
+    private static Refusal refuseAltarCommand() {
+        UniversalContainerTracker.reportUnattributableAction(null, "Cataclysm altar transfer during command");
+        return Refusal.BLOCK_CHANGED;
+    }
+
     private DirectStoreActions() {
     }
 
@@ -904,6 +1165,7 @@ public final class DirectStoreActions {
                 if (stoveHolder) {
                     watch.stove = new StovePlacement(hand, DirectStoreSources.stoveStore(watch.block, blockEntity));
                 }
+                if (answer == null && position.equals(clicked)) watch.altar = AltarUse.capture(watch, hand);
                 if (answer == null && position.equals(clicked)
                         && DirectStoreSources.fastItemFramesHolder(state.getBlock(), blockEntity)) {
                     watch.frameStore = new FrameStore(hand, commandAtBegin, frameCommandActive());
@@ -1089,6 +1351,8 @@ public final class DirectStoreActions {
     static void noteSpill(Watch watch, ItemEntity item, Object level, BlockPos cell, boolean masked) {
         if (watch == null || watch.ended || watch.spills.overflowed) return;
         try {
+            // At an altar, only its own native ejection may join; any other join fails the spill closed.
+            if (watch.altar != null && !watch.altar.ownsJoin(watch, item, level, cell)) masked = true;
             watch.spills.note(level, cell, masked || item == null ? null : item.getItem(), masked);
         } catch (Throwable failure) {
             watch.spills.overflowed = true;
@@ -1137,10 +1401,14 @@ public final class DirectStoreActions {
             watch.spillAccepted = accepted != evidence;
             evidence = accepted;
             refusal = scopeGuards(claimed, evidence);
-            if (refusal == null) refusal = record(watch);
+            if (refusal == null) refusal = record(watch); // records only after the take or put is proven
             else if (!claimed) {
                 Refusal stoveCommand = stoveCommandRefusal(watch);
                 if (stoveCommand != null) refusal = stoveCommand;
+            }
+            // A command's masked item join leaves the spill refusal in place and still reports a changed altar.
+            if (refusal == Refusal.ITEM_DROPPED && altarCommandTainted(watch) && watch.altar.storeChanged(watch)) {
+                UniversalContainerTracker.reportUnattributableAction(null, "Cataclysm altar transfer during command");
             }
         } catch (Throwable failure) {
             warn("finish", failure); // counted once, below
@@ -1314,6 +1582,7 @@ public final class DirectStoreActions {
                 }
                 default -> { }
             }
+            if (altarCommandTainted(watch)) return refuseAltarCommand();
             Map<InventoryItemIdentity, Long> storeBefore = DirectStoreSources.totals(watch.before.get(selection.index()));
             Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(after.get(selection.index()));
             List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
@@ -1331,6 +1600,15 @@ public final class DirectStoreActions {
                         watch.blockEntity.getClass(), storeBefore, watch.playerBefore, storeAfter, playerAfter,
                         item -> !CreativeStoreMoves.hasRoomFor(watch.inventory, item));
             }
+            if (watch.altar != null) {
+                try {
+                    balanced = watch.altar.balance(watch, after, playerAfter, balanced);
+                } catch (IllegalAccessException unreadable) {
+                    return Refusal.UNREADABLE;
+                }
+                if (watch.spillAccepted && balanced == null) return Refusal.UNBALANCED;
+            }
+            // With a spill, the altar's exact list above is a gate only; spillBalance supplies the rows.
             if (watch.spillAccepted) balanced = spillBalance(storeBefore, watch.playerBefore, storeAfter, playerAfter,
                     watch.spills);
             if (balanced == null) return Refusal.UNBALANCED;
@@ -1386,6 +1664,7 @@ public final class DirectStoreActions {
         stoveCommand = stoveCommandRefusal(watch);
         if (stoveCommand != null) return stoveCommand;
         if (!clothItem.isEmpty() && watch.commandAtBegin != CommandEntryCount.count()) return Refusal.BLOCK_CHANGED;
+        if (altarCommandTainted(watch)) return refuseAltarCommand();
         if (watch.frameStore != null && frameCommandTainted(watch)) {
             UniversalContainerTracker.reportUnattributableAction(null,
                     watch.useOn ? "FastItemFrames put during command" : "FastItemFrames take during command");

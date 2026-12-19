@@ -394,7 +394,7 @@ public final class PlayerActionScopes {
                                   BlockHitResult hit);
     }
 
-    /** Observes the server game mode's exact block item-use call inside the packet's own use scope. */
+    /** Observes rotor and altar custody around the server game mode's exact call in the packet's own use scope. */
     public static ItemInteractionResult observeRotorBlockUse(BlockState state, ItemStack stack, Level level,
             Player actor, InteractionHand hand, BlockHitResult hit, BlockItemUse original) {
         Open open = active();
@@ -409,7 +409,27 @@ public final class PlayerActionScopes {
                 report("rotor use start", failure);
             }
         }
+        DirectStoreActions.AltarUse altar = watch == null ? null : watch.altar;
+        boolean altarEntered = false;
+        if (altar != null) {
+            try {
+                boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
+                        && actor == watch.player && actor == useOnPlayerAt(level, hit.getBlockPos());
+                altarEntered = altar.enter(watch, state, stack, hand, admitted);
+            } catch (Throwable failure) {
+                report("altar use start", failure);
+            }
+        }
         ItemInteractionResult result = original.use(state, stack, level, actor, hand, hit);
+        if (altarEntered) {
+            try {
+                boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
+                        && open == active() && actor == useOnPlayerAt(level, hit.getBlockPos());
+                altar.complete(watch, result, admitted);
+            } catch (Throwable failure) {
+                report("altar use completion", failure);
+            }
+        }
         if (entered) {
             try {
                 boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
