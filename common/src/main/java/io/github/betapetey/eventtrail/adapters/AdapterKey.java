@@ -186,7 +186,9 @@ public enum AdapterKey {
     TWILIGHT_FOREST(Kind.BRIDGE, "twilightforest", "Twilight Forest"),
     WAYSTONES(Kind.BRIDGE, "waystones", "Waystones"),
     /** Farmer's Delight: the Stove's native food placement (row farmersdelight#3). */
-    FARMERS_DELIGHT(Kind.BRIDGE, "farmersdelight", "Farmer's Delight");
+    FARMERS_DELIGHT(Kind.BRIDGE, "farmersdelight", "Farmer's Delight"),
+    /** Draconic Evolution mining drops delivered to the acting player's personal Ender Chest. */
+    DRACONIC_ENDER_COLLECTION(Kind.BRIDGE, "draconicevolution", "Draconic Evolution Ender Collection");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

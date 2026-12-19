@@ -67,6 +67,7 @@ import static io.github.betapetey.eventtrail.adapters.AdapterKey.PLONK;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.TRANSFER_LABELS;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.MANTLE;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.FARM_AND_CHARM;
+import static io.github.betapetey.eventtrail.adapters.AdapterKey.DRACONIC_ENDER_COLLECTION;
 import static io.github.betapetey.eventtrail.adapters.AdapterKey.TWILIGHT_FOREST;
 
 /**
@@ -454,6 +455,10 @@ public final class HookCatalog {
         // Let's Do Farm & Charm: the plow and seeder carts a player pulls on foot (row farm_and_charm#6).
         one(rows, FARM_AND_CHARM, "farmandcharm.FarmAndCharmCartAccessor", "farmandcharm.FarmAndCharmPendingSowAccessor", "farmandcharm.FarmAndCharmPlowCartPullMixin", "farmandcharm.FarmAndCharmSeederCartPullMixin", "farmandcharm.FarmAndCharmPendingSowMixin");
 
+        // Draconic Evolution's mined drops and the corresponding personal Ender Chest receipt.
+        one(rows, DRACONIC_ENDER_COLLECTION,
+                "draconicevolution.DraconicEnderCollectionMixin",
+                "draconicevolution.DraconicEnderCollectionReceiptMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
             if (byClass.put(row.hookClass(), row) != null) {

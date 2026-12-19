@@ -194,6 +194,8 @@
     "transferlabels.TransferLabelsLabelBlockMixin",
     "mantle.MantleLecternBookMixin",
     "twilightforest.TwilightUncraftingResultSpillMixin",
+    "draconicevolution.DraconicEnderCollectionMixin",
+    "draconicevolution.DraconicEnderCollectionReceiptMixin",
     "farmandcharm.FarmAndCharmCartAccessor",
     "farmandcharm.FarmAndCharmPendingSowAccessor",
     "farmandcharm.FarmAndCharmPlowCartPullMixin",
