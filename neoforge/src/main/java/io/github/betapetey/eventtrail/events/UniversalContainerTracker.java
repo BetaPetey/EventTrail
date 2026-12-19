@@ -185,6 +185,9 @@ public final class UniversalContainerTracker {
     private static final String ITEMS_NOT_TRACKED_KEY = "eventtrail.items-not-tracked:";
     // R2-menu: fail-safe sites of the tracker's own adapter-failure and integrity reports (a bounded set).
     private static final String SITE_OPEN_TARGET = "menu open target";
+    private static final String MEKANISM_BUILDER_MAIN_MENU =
+            "mekanism.common.registration.impl.ContainerTypeDeferredRegister$ContainerBuilder$1";
+    private static final String MEKANISM_GENERATOR_TILES = "mekanism.generators.common.tile";
     private static final String SITE_OPEN_BACKING = "menu open backing";
     private static final String SITE_OPEN_ACCESS_TARGET = "menu open access target";
     private static final String SITE_OPEN_ACCESS_GUARD = "menu open access guard";
@@ -572,7 +575,7 @@ public final class UniversalContainerTracker {
 
         UUID id = player.getUUID();
         SESSIONS.remove(id);
-        RecentTarget recent = consumeRecentTarget(
+        RecentTarget clicked = consumeRecentTarget(
                 RECENT_TARGETS, id, player.level().dimension(), System.currentTimeMillis());
 
         // af-2 (Owner R-M1 b): one counted gate per container open. Transaction tracking is on exactly while
@@ -586,18 +589,18 @@ public final class UniversalContainerTracker {
         if (!transactionTracking && !accessTracking) return;
 
         Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> clickedPhysical =
-                recent == null
+                clicked == null
                         ? Optional.empty()
                         : WholeMenuPhysicalTargetResolver.resolveLegacy(
                                 menu,
                                 player.getInventory(),
                                 player.level(),
-                                recent.pos,
+                                clicked.pos,
                                 MAX_MENU_DESCRIPTORS);
         // chested-03 fix: the click wins when its proof passes; otherwise a rider's own vehicle screen opens through
         // the riding target, which proves entity ownership only (never a legacy block match). The adapter path and
         // the "items not tracked" rows keep the click, as before.
-        OpenTarget opening = openTarget(recent,
+        OpenTarget opening = openTarget(clicked,
                 click -> clickedPhysical.isPresent() || ownedProofPasses(player, menu, click),
                 player.serverLevel(), player.getVehicle(), System.currentTimeMillis());
         Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget> physical =
@@ -606,7 +609,7 @@ public final class UniversalContainerTracker {
         if (physical.isEmpty() && (opening.target() == null || opening.legacyMatchAllowed())) {
             var backing = WholeMenuPhysicalTargetResolver.resolveByBacking(
                     menu, player.getInventory(), player.level(), MAX_MENU_DESCRIPTORS);
-            if (backing.isPresent() && (recent == null || !ownedProofPasses(player, menu, recent))) {
+            if (backing.isPresent() && (clicked == null || !ownedProofPasses(player, menu, clicked))) {
                 physical = backing;
                 openedByBacking = true;
             }
@@ -646,7 +649,7 @@ public final class UniversalContainerTracker {
                 // Own-slot "opened" line (Owner decision A, 11-14): no adapter and no vanilla handling takes this
                 // screen (NO_MATCH). Only a screen proven to be the clicked block's gets OPEN/CLOSE rows marked "items
                 // not tracked"; any other gets no row and a count, as an unresolved target before.
-                if (accessTracking && !itemsNotTrackedOpen(player, menu, recent)) {
+                if (accessTracking && !itemsNotTrackedOpen(player, menu, clicked)) {
                     NeoForgeContainerAccessAuditBridge.unresolvedTarget();
                 }
                 return;
@@ -705,6 +708,7 @@ public final class UniversalContainerTracker {
                 }
             }
 
+            RecentTarget recent = generatorOwnerClick(player, menu, family, clicked, adapterPhysicalTarget);
             familyStep = "backing";
             if (strategy == ObservationStrategy.ACTION_SCOPED_PHYSICAL
                     && selection.adapter().usesHandlerBackedView()
@@ -2479,7 +2483,10 @@ public final class UniversalContainerTracker {
                         !isTransferCompatibleWithAction(player, token, transfer));
                 boolean commandTaintedTake = (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
                         && token.commandTaintedStorageTransfer();
-                if (incompatibleTransfer || commandTaintedTake) {
+                boolean commandTaintedGeneratorTake =
+                        (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
+                                && token.generatorCommandTainted();
+                if (incompatibleTransfer || commandTaintedTake || commandTaintedGeneratorTake) {
                     session.clearUnresolvedActionEvidence();
                     session.cursorProvenanceLost = true;
                     if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
@@ -2487,7 +2494,11 @@ public final class UniversalContainerTracker {
                     }
                     LOGGER.debug("Container action for {} changed a role outside the proven click path",
                             EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
-                    RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_OUTSIDE_CLICK_PATH, null);
+                    if (token.generatorCommandTainted()) {
+                        reportUnattributableAction(session.adapter, "command during generator action");
+                    } else {
+                        RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_OUTSIDE_CLICK_PATH, null);
+                    }
                     return;
                 }
                 if (adapterFailedSince(adapterFailures)) {
@@ -3158,7 +3169,8 @@ public final class UniversalContainerTracker {
             acceptingDepositRoles.addAll(
                     token.beforeAcceptingDepositRoles.getOrDefault(transfer.item(), Set.of()));
         }
-        return !token.commandTaintedStorageTransfer() && PhysicalInventoryActionRolePolicy.allows(
+        return !token.commandTaintedStorageTransfer() && !token.generatorCommandTainted()
+                && PhysicalInventoryActionRolePolicy.allows(
                 transfer,
                 token.clickedRole,
                 token.clickType,
@@ -3588,6 +3600,38 @@ public final class UniversalContainerTracker {
 
     static boolean shouldRememberInteraction(boolean canceled, boolean targetUseDenied) {
         return !canceled && !targetUseDenied;
+    }
+
+    /**
+     * Mekanism's bounding block forwards use to its recorded main position. Accept that route
+     * only for an already selected generator builder menu and the exact live bounding block entity.
+     */
+    private static RecentTarget generatorOwnerClick(ServerPlayer player, AbstractContainerMenu menu, AdapterKey key,
+            RecentTarget clicked, Optional<MenuPhysicalBlockTarget> resolved) {
+        if (key != AdapterKey.MEKANISM || clicked == null || clicked.entityInteraction != null
+                || resolved.isEmpty() || matchesResolvedPhysicalTarget(clicked, resolved)
+                || !MEKANISM_BUILDER_MAIN_MENU.equals(menu.getClass().getName())) return clicked;
+        var target = resolved.orElseThrow();
+        if (!clicked.dimension.equals(target.dimension())) return clicked;
+        BlockEntity owner = player.level().getBlockEntity(target.position());
+        if (owner == null || !MEKANISM_GENERATOR_TILES.equals(owner.getClass().getPackageName())) return clicked;
+        String ownerType = owner.getClass().getSimpleName();
+        if (!"TileEntityAdvancedSolarGenerator".equals(ownerType)
+                && !"TileEntityWindGenerator".equals(ownerType)) return clicked;
+        BlockEntity part = player.level().getBlockEntity(clicked.pos);
+        if (part == null || part.isRemoved() || part.getLevel() != player.level()
+                || !part.getBlockPos().equals(clicked.pos)
+                || !"mekanism.common.tile.TileEntityBoundingBlock".equals(part.getClass().getName())) return clicked;
+        try {
+            // Keep the shared tracker linkable on servers without Mekanism.
+            if (target.position().equals(part.getClass().getMethod("getMainPos").invoke(part))) {
+                return new RecentTarget(clicked.dimension, target.position(),
+                        physicalContainerLabel(player, target.position(), null), clicked.whenMs);
+            }
+        } catch (ReflectiveOperationException | LinkageError failure) {
+            LOGGER.debug("Could not resolve the Mekanism generator's bounding block");
+        }
+        return clicked;
     }
 
     static boolean matchesResolvedPhysicalTarget(
@@ -4627,6 +4671,7 @@ public final class UniversalContainerTracker {
         private final long commandEntriesMark = CommandEntryCount.count();
         private final boolean commandSensitiveStorage;
         private final boolean storageCommandAtCapture;
+        private final boolean commandAtCapture;
 
         private ActionToken(
                 ServerPlayer player,
@@ -4660,6 +4705,7 @@ public final class UniversalContainerTracker {
             // Create package port and Reliquary belt (guardsPhysicalMenuCommandCredit) plus SecurityCraft held items.
             this.commandSensitiveStorage = session.guardsPhysicalMenuCommandCredit() || session.isSecurityCraftHeldItem();
             this.storageCommandAtCapture = commandSensitiveStorage && CommandPresence.inCommand();
+            this.commandAtCapture = CommandPresence.inCommand();
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -4687,6 +4733,7 @@ public final class UniversalContainerTracker {
             this.worldGridCraft = null;
             this.commandSensitiveStorage = false;
             this.storageCommandAtCapture = false;
+            this.commandAtCapture = false;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -4694,6 +4741,14 @@ public final class UniversalContainerTracker {
         private boolean commandTaintedStorageTransfer() {
             return commandSensitiveStorage && (storageCommandAtCapture
                     || CommandEntryCount.count() != commandEntriesMark || CommandPresence.inCommand());
+        }
+
+        private boolean generatorCommandTainted() {
+            return commandDuringAction() && session.isMekanismGeneratorMenu();
+        }
+
+        private boolean commandDuringAction() {
+            return commandAtCapture || CommandEntryCount.count() != commandEntriesMark || CommandPresence.inCommand();
         }
 
         /** r4: the fail-safe key of {@code session}'s adapter, or null (vanilla adapters, or no session). */
@@ -4801,6 +4856,15 @@ public final class UniversalContainerTracker {
         private boolean savesHeldContentsOnClose() {
             return adapter == HELD_ITEM && physicalBacking != null
                     && HeldItemHandlerMenuAdapter.savesHeldContentsOnClose(menu);
+        }
+
+        private boolean isMekanismGeneratorMenu() {
+            // The selected adapter already proved the exact tile/menu pair and membership of every backing cell.
+            if (physicalBacking == null || !MEKANISM_BUILDER_MAIN_MENU.equals(menu.getClass().getName())
+                    || adapterKey(adapter) != AdapterKey.MEKANISM) return false;
+            List<Object> owners = physicalBacking.ownershipMembers();
+            return owners.size() == 1 && owners.getFirst() instanceof BlockEntity owner
+                    && MEKANISM_GENERATOR_TILES.equals(owner.getClass().getPackageName());
         }
 
         private InventorySlotRole ownedSlotRole(int index) {

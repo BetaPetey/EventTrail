@@ -49,7 +49,8 @@ import java.util.IdentityHashMap;
  * and the bounded enrichment/smelting/crushing electric-machine family.
  * It also covers builder main menus for the Personal Chest, Personal Barrel, Dynamic Tank,
  * Dynamic Valve, Induction Casing, Induction Port and Thermal Evaporation Controller, with
- * STORAGE for the two personal stores' plain NORMAL cells.
+ * STORAGE for the two personal stores' plain NORMAL cells. The six standalone Mekanism Generators
+ * main screens use their owned energy, fuel and upgrade cells.
  *
  * <p>This class deliberately lives behind EventTrail's optional-adapter loader.
  * No neutral EventTrail class has a static reference to Mekanism. Other
@@ -78,6 +79,7 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
      */
     private static final String BUILDER_MENU_ENCLOSING_CLASS =
             "mekanism.common.registration.impl.ContainerTypeDeferredRegister$ContainerBuilder";
+    private static final String BUILDER_MAIN_MENU = BUILDER_MENU_ENCLOSING_CLASS + "$1";
     private static final String PERSONAL_CHEST_TILE = "mekanism.common.tile.TileEntityPersonalChest";
     private static final String PERSONAL_BARREL_TILE = "mekanism.common.tile.TileEntityPersonalBarrel";
 
@@ -310,6 +312,9 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
         if (menuType.getSuperclass() == MekanismTileContainer.class
                 && hasName(menuType.getEnclosingClass(), BUILDER_MENU_ENCLOSING_CLASS)
                 && isBuilderMenuTile(tileType)) return true;
+        if (menuType.getSuperclass() == MekanismTileContainer.class
+                && hasName(menuType, BUILDER_MAIN_MENU)
+                && isStandaloneGenerator(tileType)) return true;
         return MekanismTileContainer.class.isAssignableFrom(menuType)
                 && !DigitalMinerConfigContainer.class.isAssignableFrom(menuType)
                 && tileType != null
@@ -355,6 +360,20 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                     "mekanism.common.tile.multiblock.TileEntityInductionCasing",
                     "mekanism.common.tile.multiblock.TileEntityInductionPort",
                     "mekanism.common.tile.multiblock.TileEntityThermalEvaporationController" -> true;
+            default -> false;
+        };
+    }
+
+    /** Generators is optional even when Mekanism is installed. Match only its exact standalone tile names. */
+    private static boolean isStandaloneGenerator(Class<?> tileType) {
+        if (tileType == null) return false;
+        return switch (tileType.getName()) {
+            case "mekanism.generators.common.tile.TileEntityHeatGenerator",
+                    "mekanism.generators.common.tile.TileEntityBioGenerator",
+                    "mekanism.generators.common.tile.TileEntityGasGenerator",
+                    "mekanism.generators.common.tile.TileEntitySolarGenerator",
+                    "mekanism.generators.common.tile.TileEntityAdvancedSolarGenerator",
+                    "mekanism.generators.common.tile.TileEntityWindGenerator" -> true;
             default -> false;
         };
     }
