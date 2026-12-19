@@ -448,6 +448,7 @@ public final class HookCatalog {
         one(rows, MANTLE, "mantle.MantleLecternBookMixin");
         // Twilight Forest: the Uncrafting Table result's shift-click spill.
         one(rows, TWILIGHT_FOREST, "twilightforest.TwilightUncraftingResultSpillMixin");
+        one(rows, AdapterKey.WAYSTONES, "waystones.WaystonesWarpPlateMixin");
         // Let's Do Farm & Charm: the plow and seeder carts a player pulls on foot (row farm_and_charm#6).
         one(rows, FARM_AND_CHARM, "farmandcharm.FarmAndCharmCartAccessor", "farmandcharm.FarmAndCharmPendingSowAccessor", "farmandcharm.FarmAndCharmPlowCartPullMixin", "farmandcharm.FarmAndCharmSeederCartPullMixin", "farmandcharm.FarmAndCharmPendingSowMixin");
 

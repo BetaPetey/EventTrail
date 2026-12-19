@@ -183,7 +183,8 @@ public enum AdapterKey {
     /** Supplementaries Notice Board direct-store reader (no menu, no hook). */
     SUPPLEMENTARIES(Kind.BRIDGE, "supplementaries", "Supplementaries"),
     /** Twilight Forest: the result spill from a shift-click at the Uncrafting Table. */
-    TWILIGHT_FOREST(Kind.BRIDGE, "twilightforest", "Twilight Forest");
+    TWILIGHT_FOREST(Kind.BRIDGE, "twilightforest", "Twilight Forest"),
+    WAYSTONES(Kind.BRIDGE, "waystones", "Waystones");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

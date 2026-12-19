@@ -143,6 +143,7 @@
     "createmobspawners.CreateMobSpawnersSpawnerEntityMixin",
     "createoreexcavation.CreateOreExcavationExcavatorMixin",
     "createoreexcavation.CreateOreExcavationPlayerPacketMixin",
+    "waystones.WaystonesWarpPlateMixin",
     "ecologics.EcologicsPlayerPacketMixin",
     "ecologics.EcologicsPotBlockMixin",
     "sgjourney.SgJourneyCoverBlockMixin",
