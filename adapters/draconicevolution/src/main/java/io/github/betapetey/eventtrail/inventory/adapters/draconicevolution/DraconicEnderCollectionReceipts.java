@@ -57,10 +57,20 @@ public final class DraconicEnderCollectionReceipts {
             if (!path.hasNext() || !at(path.next(), "net.neoforged.neoforge.common.CommonHooks", "fireBlockBreak")) {
                 return false;
             }
+            boolean sawGameMode = false;
+            boolean sawFrameBreak = false;
             boolean destroying = false;
             while (path.hasNext()) {
                 var frame = path.next();
-                if (!frame.getClassName().equals("net.minecraft.server.level.ServerPlayerGameMode")) return false;
+                if (!frame.getClassName().equals("net.minecraft.server.level.ServerPlayerGameMode")) {
+                    // Our game-mode mixin brackets fireBlockBreak with this one call before destroyBlock.
+                    if (!sawGameMode || sawFrameBreak || destroying
+                            || !at(frame, "io.github.betapetey.eventtrail.events.platform.PlayerActionScopes",
+                                    "observeFrameBreak")) return false;
+                    sawFrameBreak = true;
+                    continue;
+                }
+                sawGameMode = true;
                 if (frame.getMethodName().equals("destroyBlock")) destroying = true;
                 if (destroying && (frame.getMethodName().equals("handleBlockBreakAction")
                         || frame.getMethodName().equals("tick"))) return true;
