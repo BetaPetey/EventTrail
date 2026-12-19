@@ -15,10 +15,12 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Container;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
@@ -38,15 +40,18 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntFunction;
 
 /**
- * Proves that every storage slot reaches one native component handler on a stack in the opener's own inventory.
+ * Proves that every storage slot reaches one native backing on a stack in the opener's own inventory.
  * The registry gives mod-specific adapters precedence over this route.
  */
 public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter {
     private static final int LAST_HELD_SLOT = 40;
     private static final int PLAYER_CELL = -1;
     private static final String IE_GUI = "blusunrize.immersiveengineering.common.gui.";
+    private static final String SC_INVENTORY = "net.geforcemods.securitycraft.inventory.";
+    private static final int PLAYER_INVENTORY_CELLS = 36;
     private static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
             "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove", "getStackCopy", "setStackCopy");
     private static final Set<String> HANDLER_ACCESS = Set.of("getSlots", "getStackInSlot", "setStackInSlot",
@@ -89,7 +94,6 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             Proof proof = prove(context);
             if (proof == null) return Optional.empty();
 
-            ComponentItemHandler handler = proof.handler();
             List<MenuPhysicalBacking.DeclaredSlot> declared = new ArrayList<>(proof.slots().length);
             for (int index = 0; index < proof.slots().length; index++) {
                 Slot slot = proof.slots()[index];
@@ -98,14 +102,14 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                     declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.PLAYER,
                             Optional.empty()));
                 } else {
-                    MenuSlotAccess access = new MenuSlotAccess(handler, cell, () -> handler.getStackInSlot(cell));
+                    MenuSlotAccess access = new MenuSlotAccess(proof.backing(), cell, () -> proof.reader().apply(cell));
                     declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.STORAGE,
                             Optional.of(access)));
                 }
             }
-            return Optional.of(new MenuPhysicalBacking.Description(handler,
-                    List.of(new MenuPhysicalBacking.Backing(handler, proof.size(), handler::getStackInSlot)),
-                    declared, accessItemId(context.menu(), proof.stack()) != null, List.of(handler, proof.stack())));
+            return Optional.of(new MenuPhysicalBacking.Description(proof.backing(),
+                    List.of(new MenuPhysicalBacking.Backing(proof.backing(), proof.size(), proof.reader())),
+                    declared, accessItemId(context.menu(), proof.stack()) != null, proof.ownershipMembers()));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
             return Optional.empty();
@@ -191,9 +195,10 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                 new NativeAccess("immersiveengineering:revolver", IE_GUI + "IESlot$Bullet", -1);
 
         private boolean covers(Proof proof) {
-            if (cells >= 0) return proof.size() == cells && proof.handler().getSlots() == cells;
+            if (!(proof.backing() instanceof ComponentItemHandler handler)) return false;
+            if (cells >= 0) return proof.size() == cells && handler.getSlots() == cells;
             return proof.size() >= 1 && proof.size() < REVOLVER_STORE_CELLS
-                    && proof.handler().getSlots() == REVOLVER_STORE_CELLS;
+                    && handler.getSlots() == REVOLVER_STORE_CELLS;
         }
     }
 
@@ -246,10 +251,6 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
 
     private Proof prove(MenuAdapterContext context) {
         try {
-            if (PARENT == null || INNER_SLOT == null) {
-                warnOnce(PARENT == null ? "ComponentItemHandler.parent" : "ItemHandlerCopySlot.slotItemHandler");
-                return null;
-            }
             if (context == null || context.player() == null || context.menu() == null) return null;
             ServerPlayer player = context.player();
             AbstractContainerMenu menu = context.menu();
@@ -262,6 +263,13 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                     || menuSize < 1 || menuSize > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) return null;
 
             Slot[] slots = menu.slots.toArray(new Slot[menuSize]);
+            SecurityCraftMenu nativeMenu = securityCraftMenu(menu);
+            if (nativeMenu != null) return nativeMenu.prove(menu, player, inventory, slots);
+            if (PARENT == null || INNER_SLOT == null) {
+                warnOnce(PARENT == null ? "ComponentItemHandler.parent" : "ItemHandlerCopySlot.slotItemHandler");
+                return null;
+            }
+
             int[] cells = new int[slots.length];
             ComponentItemHandler handler = null;
             boolean[] represented = null;
@@ -294,20 +302,122 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             }
 
             if (handler == null || !(PARENT.get(handler) instanceof ItemStack stack) || stack.isEmpty()) return null;
-            int heldSlot = PLAYER_CELL;
-            for (int index = 0; index <= LAST_HELD_SLOT; index++) {
-                if (inventory.getItem(index) != stack) continue;
-                if (heldSlot != PLAYER_CELL) return null;
-                heldSlot = index;
-            }
+            int heldSlot = uniqueInventorySlot(inventory, stack);
             if (heldSlot == PLAYER_CELL) return null;
             if (representedCount != represented.length && !coversNamedPrefix(menu, stack, represented, representedCount)) {
                 return null;
             }
-            return new Proof(handler, stack, heldSlot, slots, cells, representedCount);
+            return new Proof(handler, stack, heldSlot, slots, cells, representedCount,
+                    handler::getStackInSlot, List.of(handler, stack));
         } catch (IllegalAccessException | RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
             return null;
+        }
+    }
+
+    private static int uniqueInventorySlot(Inventory inventory, ItemStack stack) {
+        int heldSlot = PLAYER_CELL;
+        for (int index = 0; index <= LAST_HELD_SLOT; index++) {
+            if (inventory.getItem(index) != stack) continue;
+            if (heldSlot != PLAYER_CELL) return PLAYER_CELL;
+            heldSlot = index;
+        }
+        return heldSlot;
+    }
+
+    public static boolean isSecurityCraftHeldMenu(AbstractContainerMenu menu) {
+        return securityCraftMenu(menu) != null;
+    }
+
+    public static boolean savesHeldContentsOnClose(AbstractContainerMenu menu) {
+        return securityCraftMenu(menu) == SecurityCraftMenu.DISGUISE_MODULE;
+    }
+
+    private static SecurityCraftMenu securityCraftMenu(AbstractContainerMenu menu) {
+        return switch (menu.getClass().getName()) {
+            case SC_INVENTORY + "BriefcaseMenu" -> SecurityCraftMenu.BRIEFCASE;
+            case SC_INVENTORY + "KeycardHolderMenu" -> SecurityCraftMenu.KEYCARD_HOLDER;
+            case SC_INVENTORY + "DisguiseModuleMenu" -> SecurityCraftMenu.DISGUISE_MODULE;
+            default -> null;
+        };
+    }
+
+    /** SecurityCraft 1.10.2.1 uses a leading range of ordinary Container-backed slots. */
+    private enum SecurityCraftMenu {
+        BRIEFCASE("briefcaseInventory", "ItemContainer", "containerStack", "inventory", "$1", "briefcase", 12),
+        KEYCARD_HOLDER("keycardHolderInv", "ItemContainer", "containerStack", "inventory", "$1", "keycard_holder", 5),
+        DISGUISE_MODULE("inventory", "ModuleItemContainer", "module", "moduleInventory", "$AddonSlot",
+                "disguise_module", 1);
+
+        private final String menuField;
+        private final String containerClass;
+        private final String stackField;
+        private final String listField;
+        private final String slotSuffix;
+        private final ResourceLocation itemId;
+        private final int storageCells;
+
+        SecurityCraftMenu(String menuField, String containerClass, String stackField, String listField,
+                          String slotSuffix, String itemPath, int storageCells) {
+            this.menuField = menuField;
+            this.containerClass = SC_INVENTORY + containerClass;
+            this.stackField = stackField;
+            this.listField = listField;
+            this.slotSuffix = slotSuffix;
+            this.itemId = ResourceLocation.fromNamespaceAndPath("securitycraft", itemPath);
+            this.storageCells = storageCells;
+        }
+
+        private Proof prove(AbstractContainerMenu menu, ServerPlayer player, Inventory inventory, Slot[] slots)
+                throws IllegalAccessException {
+            if (slots.length != storageCells + PLAYER_INVENTORY_CELLS) return null;
+            Field backingField = declaredField(menu.getClass(), menuField);
+            if (backingField == null || !backingField.getType().getName().equals(containerClass)
+                    || !(backingField.get(menu) instanceof Container backing)
+                    || backing.getClass() != backingField.getType()
+                    || backing.getContainerSize() != storageCells) return null;
+
+            Field parent = declaredField(backing.getClass(), stackField);
+            Field items = declaredField(backing.getClass(), listField);
+            if (parent == null || parent.getType() != ItemStack.class
+                    || !(parent.get(backing) instanceof ItemStack stack) || stack.isEmpty()
+                    || !itemId.equals(BuiltInRegistries.ITEM.getKey(stack.getItem()))
+                    || items == null || items.getType() != NonNullList.class
+                    || !(items.get(backing) instanceof NonNullList<?> contents)
+                    || contents.size() != storageCells) return null;
+
+            int heldSlot = uniqueInventorySlot(inventory, stack);
+            if ((heldSlot != inventory.selected && heldSlot != LAST_HELD_SLOT) || heldSlot == PLAYER_CELL
+                    || !menu.stillValid(player)) return null;
+
+            if (this == DISGUISE_MODULE) {
+                Field ownerMenu = declaredField(backing.getClass(), "menu");
+                if (ownerMenu == null || ownerMenu.getType() != menu.getClass()
+                        || ownerMenu.get(backing) != menu) return null;
+            }
+
+            String storageSlotClass = menu.getClass().getName() + slotSuffix;
+            int[] cells = new int[slots.length];
+            for (int index = 0; index < slots.length; index++) {
+                Slot slot = slots[index];
+                if (slot == null) return null;
+                if (index < storageCells) {
+                    if (slot.container != backing || !storageSlotClass.equals(slot.getClass().getName())
+                            || slot.getClass().getSuperclass() != Slot.class
+                            || slot.getSlotIndex() != index) return null;
+                    cells[index] = index;
+                } else {
+                    // All three constructors add the 27 main inventory slots, followed by the nine hotbar slots.
+                    int playerCell = (index - storageCells + 9) % PLAYER_INVENTORY_CELLS;
+                    if (slot.container != inventory || slot.getClass() != Slot.class
+                            || slot.getSlotIndex() != playerCell) return null;
+                    cells[index] = PLAYER_CELL;
+                }
+            }
+
+            // The live cells are authoritative even before DisguiseModuleMenu saves its component on close.
+            return new Proof(backing, stack, heldSlot, slots, cells, storageCells,
+                    cell -> (ItemStack) contents.get(cell), List.of(backing, stack, contents));
         }
     }
 
@@ -358,6 +468,6 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
         } catch (RuntimeException | LinkageError | StackOverflowError ignored) { }
     }
 
-    private record Proof(ComponentItemHandler handler, ItemStack stack, int heldSlot, Slot[] slots, int[] cells,
-                         int size) {}
+    private record Proof(Object backing, ItemStack stack, int heldSlot, Slot[] slots, int[] cells, int size,
+                         IntFunction<ItemStack> reader, List<Object> ownershipMembers) {}
 }

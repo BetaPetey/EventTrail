@@ -11,6 +11,7 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.ItemsNotTrackedOpens;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.adapters.hooks.OpenActionAbort;
+import io.github.betapetey.eventtrail.inventory.adapters.HeldItemHandlerMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.adapters.OtherPlayerStoreMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.adapters.PlayerEnderChestRemoteMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.adapters.StandardPhysicalMenuAdapter;
@@ -62,6 +63,7 @@ import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -205,7 +207,7 @@ public final class UniversalContainerTracker {
     private static final AtomicLong NEXT_SESSION_ID = new AtomicLong();
     private static volatile long runtimeGeneration;
     private static final StandardPhysicalMenuAdapter STANDARD_PHYSICAL = new StandardPhysicalMenuAdapter();
-    private static final io.github.betapetey.eventtrail.inventory.adapters.HeldItemHandlerMenuAdapter HELD_ITEM = new io.github.betapetey.eventtrail.inventory.adapters.HeldItemHandlerMenuAdapter();
+    private static final HeldItemHandlerMenuAdapter HELD_ITEM = new HeldItemHandlerMenuAdapter();
     private static volatile MenuTransactionAdapterRegistry ADAPTERS =
             createAdapterRegistry(List.of());
 
@@ -2475,9 +2477,9 @@ public final class UniversalContainerTracker {
 
                 boolean incompatibleTransfer = roleResult.transfers().stream().anyMatch(transfer ->
                         !isTransferCompatibleWithAction(player, token, transfer));
-                boolean commandTaintedPortTake = (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
-                        && token.packagePortCommandTainted();
-                if (incompatibleTransfer || commandTaintedPortTake) {
+                boolean commandTaintedTake = (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
+                        && token.commandTaintedStorageTransfer();
+                if (incompatibleTransfer || commandTaintedTake) {
                     session.clearUnresolvedActionEvidence();
                     session.cursorProvenanceLost = true;
                     if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
@@ -2498,7 +2500,10 @@ public final class UniversalContainerTracker {
 
                 session.cursorEscrow = result.nextEscrow();
                 session.cursorRoleEscrow = roleResult.nextEscrow();
-                session.lastPlayerTotals = after.custody().player(); // whole: the close path compares whole captures
+                session.lastPlayerTotals = after.custody().player();
+                if (session.cursorEscrow.isPresent() && session.savesHeldContentsOnClose()) {
+                    session.lastCloseHeldPins = after.held();
+                }
                 // A2-44: every transfer's evidence is built first; the action is then published once, whole.
                 List<InventoryTransactionEvidence> action = new ArrayList<>(roleResult.transfers().size());
                 for (PhysicalInventoryRoleResolver.RoleTransfer transfer : roleResult.transfers()) {
@@ -3153,7 +3158,7 @@ public final class UniversalContainerTracker {
             acceptingDepositRoles.addAll(
                     token.beforeAcceptingDepositRoles.getOrDefault(transfer.item(), Set.of()));
         }
-        return !token.packagePortCommandTainted() && PhysicalInventoryActionRolePolicy.allows(
+        return !token.commandTaintedStorageTransfer() && PhysicalInventoryActionRolePolicy.allows(
                 transfer,
                 token.clickedRole,
                 token.clickType,
@@ -3235,8 +3240,12 @@ public final class UniversalContainerTracker {
             session.clearActionState();
             return;
         }
-        if (!isExactCloseRetention(
-                session.lastPlayerTotals, current.totals, escrow.item(), escrow.quantity())) {
+        if (session.isSecurityCraftHeldItem() && !session.physicalBacking.isCurrent()) {
+            closeCursorUntraced(session, "target-lost");
+            session.clearActionState();
+            return;
+        }
+        if (!retainedOnClose(player, session, current.totals, escrow)) {
             closeCursorUntraced(session, "not-retained");
             session.clearActionState();
             return;
@@ -3261,6 +3270,39 @@ public final class UniversalContainerTracker {
                         roleEscrow.role()),
                 target.orElseThrow());
         session.clearActionState();
+    }
+
+    private static boolean retainedOnClose(
+            ServerPlayer player, Session session, Map<InventoryItemIdentity, Long> current,
+            PhysicalInventoryActionCorrelator.CursorEscrow escrow) {
+        Map<InventoryItemIdentity, Long> before = session.lastPlayerTotals;
+        if (!session.savesHeldContentsOnClose()) {
+            return isExactCloseRetention(before, current, escrow.item(), escrow.quantity());
+        }
+
+        // DisguiseModuleMenu.removed returns the cursor, then ModuleItemContainer saves its pending contents.
+        // Set aside the pinned module only if the same held object and count stayed put and only CONTAINER may differ.
+        List<HeldBackingStacks.Pin> afterPins = pinHeldBacking(player, session);
+        if (session.lastCloseHeldPins.size() != 1 || afterPins.size() != 1) return false;
+        var oldPin = session.lastCloseHeldPins.getFirst();
+        var newPin = afterPins.getFirst();
+        if (!oldPin.samePlace(newPin)) return false;
+        try {
+            ItemStack oldModule = oldPin.item().stackWithCount(1);
+            ItemStack newModule = newPin.item().stackWithCount(1);
+            oldModule.remove(DataComponents.CONTAINER);
+            newModule.remove(DataComponents.CONTAINER);
+            if (!ItemStack.isSameItemSameComponents(oldModule, newModule)) return false;
+
+            var keyed = HeldBackingStacks.key(
+                    new PhysicalInventoryActionCorrelator.Snapshot(Map.of(), before, Map.of()),
+                    session.lastCloseHeldPins,
+                    new PhysicalInventoryActionCorrelator.Snapshot(Map.of(), current, Map.of()), afterPins);
+            return keyed.heldKeyedApart() && isExactCloseRetention(
+                    keyed.before().player(), keyed.after().player(), escrow.item(), escrow.quantity());
+        } catch (RuntimeException | LinkageError failure) {
+            return false;
+        }
     }
 
     static boolean isExactCloseRetention(
@@ -3599,6 +3641,7 @@ public final class UniversalContainerTracker {
             // click must not use them; resolvePhysicalClose also refuses any close inside a click.
             if (session.actionInProgress && player.containerMenu == session.menu) {
                 session.lastPlayerTotals = null; // a close inside this click must not use the previous click's totals
+                session.lastCloseHeldPins = List.of();
                 return;
             }
             // F-1: a mutation between two clicks (an item pickup, a toss, a mod's craft) changes the inventory, not
@@ -3618,6 +3661,7 @@ public final class UniversalContainerTracker {
             session.cursorEscrow = Optional.empty();
             session.cursorRoleEscrow = Optional.empty();
             session.lastPlayerTotals = null;
+            session.lastCloseHeldPins = List.of();
             if (refused != null) closeCursorUntraced(session, refused);
         }
     }
@@ -3647,6 +3691,9 @@ public final class UniversalContainerTracker {
             if (!isHeldOnCursor(cursor.totals, escrow.item(), escrow.quantity())) return "not-on-cursor";
             Snapshot inventory = snapshotPlayerInventory(player);
             session.lastPlayerTotals = inventory.complete ? inventory.totals : null;
+            if (session.savesHeldContentsOnClose()) {
+                session.lastCloseHeldPins = inventory.complete ? pinHeldBacking(player, session) : List.of();
+            }
             return null;
         } catch (VirtualMachineError fatal) {
             throw fatal;
@@ -4578,7 +4625,8 @@ public final class UniversalContainerTracker {
         private final long countedMark;
         private final long guardFailureMark = GuardedMenuAdapter.failuresOnThisThread();
         private final long commandEntriesMark = CommandEntryCount.count();
-        private final boolean packagePortCommandAtCapture;
+        private final boolean commandSensitiveStorage;
+        private final boolean storageCommandAtCapture;
 
         private ActionToken(
                 ServerPlayer player,
@@ -4609,7 +4657,8 @@ public final class UniversalContainerTracker {
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
             this.worldGridCraft = worldGridCraft;
-            this.packagePortCommandAtCapture = session.isCreatePackagePort() && CommandPresence.inCommand();
+            this.commandSensitiveStorage = session.isCreatePackagePort() || session.isSecurityCraftHeldItem();
+            this.storageCommandAtCapture = commandSensitiveStorage && CommandPresence.inCommand();
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -4635,13 +4684,14 @@ public final class UniversalContainerTracker {
             this.actionGuard = Optional.empty();
             this.beforeAcceptingDepositRoles = Map.of();
             this.worldGridCraft = null;
-            this.packagePortCommandAtCapture = false;
+            this.commandSensitiveStorage = false;
+            this.storageCommandAtCapture = false;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
 
-        private boolean packagePortCommandTainted() {
-            return session.isCreatePackagePort() && (packagePortCommandAtCapture
+        private boolean commandTaintedStorageTransfer() {
+            return commandSensitiveStorage && (storageCommandAtCapture
                     || CommandEntryCount.count() != commandEntriesMark || CommandPresence.inCommand());
         }
 
@@ -4684,6 +4734,7 @@ public final class UniversalContainerTracker {
         private Optional<PhysicalInventoryRoleResolver.RoleEscrow> cursorRoleEscrow =
                 Optional.empty();
         private Map<InventoryItemIdentity, Long> lastPlayerTotals;
+        private List<HeldBackingStacks.Pin> lastCloseHeldPins = List.of();
         /**
          * R2-menu (review-01 MAJOR-1): an action of this session was not recorded and its cursor evidence was cleared
          * while device items may be on the cursor. Set at every exit that keeps the session after such a skip, at the
@@ -4737,6 +4788,16 @@ public final class UniversalContainerTracker {
                     && WholeMenuPhysicalTargetResolver.isCreatePackagePortMenu(menu);
         }
 
+        private boolean isSecurityCraftHeldItem() {
+            return adapter == HELD_ITEM && physicalBacking != null
+                    && HeldItemHandlerMenuAdapter.isSecurityCraftHeldMenu(menu);
+        }
+
+        private boolean savesHeldContentsOnClose() {
+            return adapter == HELD_ITEM && physicalBacking != null
+                    && HeldItemHandlerMenuAdapter.savesHeldContentsOnClose(menu);
+        }
+
         private InventorySlotRole ownedSlotRole(int index) {
             if (adapter != STANDARD_PHYSICAL || physicalBacking == null) return null;
             var declared = physicalBacking.slots();
@@ -4757,6 +4818,7 @@ public final class UniversalContainerTracker {
             cursorEscrow = Optional.empty();
             cursorRoleEscrow = Optional.empty();
             lastPlayerTotals = null;
+            lastCloseHeldPins = List.of();
         }
     }
 }
