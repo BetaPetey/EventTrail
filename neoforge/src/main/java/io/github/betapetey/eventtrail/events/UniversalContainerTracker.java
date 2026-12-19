@@ -4657,7 +4657,8 @@ public final class UniversalContainerTracker {
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
             this.worldGridCraft = worldGridCraft;
-            this.commandSensitiveStorage = session.isCreatePackagePort() || session.isSecurityCraftHeldItem();
+            // Create package port and Reliquary belt (guardsPhysicalMenuCommandCredit) plus SecurityCraft held items.
+            this.commandSensitiveStorage = session.guardsPhysicalMenuCommandCredit() || session.isSecurityCraftHeldItem();
             this.storageCommandAtCapture = commandSensitiveStorage && CommandPresence.inCommand();
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
@@ -4781,6 +4782,10 @@ public final class UniversalContainerTracker {
             this.physicalLocation = physicalLocation;
             this.strategy = strategy;
             this.adapter = Objects.requireNonNull(adapter, "adapter");
+        }
+
+        private boolean guardsPhysicalMenuCommandCredit() {
+            return isCreatePackagePort() || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
         }
 
         private boolean isCreatePackagePort() {

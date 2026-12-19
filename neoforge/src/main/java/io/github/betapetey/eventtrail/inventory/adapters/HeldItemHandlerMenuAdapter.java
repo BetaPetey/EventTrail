@@ -16,15 +16,18 @@ import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
+import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.ItemContainerContents;
 import net.neoforged.neoforge.items.ComponentItemHandler;
 import net.neoforged.neoforge.items.ItemHandlerCopySlot;
 import net.neoforged.neoforge.items.SlotItemHandler;
@@ -43,7 +46,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.IntFunction;
 
 /**
- * Proves that every storage slot reaches one native backing on a stack in the opener's own inventory.
+ * Proves that every storage slot reaches one native backing (a component store or an item container)
+ * on a stack in the opener's own inventory.
  * The registry gives mod-specific adapters precedence over this route.
  */
 public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter {
@@ -52,6 +56,11 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     private static final String IE_GUI = "blusunrize.immersiveengineering.common.gui.";
     private static final String SC_INVENTORY = "net.geforcemods.securitycraft.inventory.";
     private static final int PLAYER_INVENTORY_CELLS = 36;
+    private static final String BELT_MENU = "reliquary.common.gui.MobCharmBeltMenu";
+    private static final String BELT_SLOT = "reliquary.common.gui.SlotMobCharm";
+    private static final ResourceLocation BELT_ITEM = ResourceLocation.fromNamespaceAndPath("reliquary", "mob_charm_belt");
+    private static final int PLAYER_MENU_SLOTS = 36;
+    private static final int HOTBAR_SLOTS = 9;
     private static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
             "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove", "getStackCopy", "setStackCopy");
     private static final Set<String> HANDLER_ACCESS = Set.of("getSlots", "getStackInSlot", "setStackInSlot",
@@ -130,10 +139,8 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     }
 
     /**
-     * Only these native menus have portable access authority: the Toolbox, the Speedloader and the Revolver (the
-     * Revolver opens the Speedloader's menu class but shows a leading part of its 21-cell store). The transaction
-     * backing retains the exact handler, stack and slot bindings separately and is rechecked by the tracker at both
-     * access boundaries.
+     * Captures portable access for the native Immersive Engineering routes and Reliquary's Mob Charm Belt.
+     * The transaction backing separately retains the exact store, stack and slot bindings for both access boundaries.
      */
     public Optional<HeldAccess> captureHeldAccess(MenuAdapterContext context) {
         try {
@@ -142,20 +149,25 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                 case IE_GUI + "RevolverContainer" -> NativeAccess.SPEEDLOADER;
                 default -> null;
             };
-            if (route == null) return Optional.empty();
+            boolean belt = isReliquaryBeltMenu(context.menu());
+            if (route == null && !belt) return Optional.empty();
 
             Proof proof = prove(context);
             if (proof == null) return Optional.empty();
             ItemStack stack = proof.stack();
             String itemId = BuiltInRegistries.ITEM.getResourceKey(stack.getItem())
                     .map(ResourceKey::location).map(Object::toString).orElse(null);
-            if (route == NativeAccess.SPEEDLOADER && NativeAccess.REVOLVER.itemId().equals(itemId)) {
-                route = NativeAccess.REVOLVER;
-            }
-            if (!route.itemId().equals(itemId) || !route.covers(proof)) return Optional.empty();
-            for (int i = 0; i < proof.slots().length; i++) {
-                if (proof.cells()[i] != PLAYER_CELL
-                        && !route.slotClass().equals(proof.slots()[i].getClass().getName())) return Optional.empty();
+            if (belt) {
+                if (!BELT_ITEM.toString().equals(itemId)) return Optional.empty();
+            } else {
+                if (route == NativeAccess.SPEEDLOADER && NativeAccess.REVOLVER.itemId().equals(itemId)) {
+                    route = NativeAccess.REVOLVER;
+                }
+                if (!route.itemId().equals(itemId) || !route.covers(proof)) return Optional.empty();
+                for (int i = 0; i < proof.slots().length; i++) {
+                    if (proof.cells()[i] != PLAYER_CELL
+                            && !route.slotClass().equals(proof.slots()[i].getClass().getName())) return Optional.empty();
+                }
             }
 
             ServerPlayer player = context.player();
@@ -219,6 +231,9 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     }
 
     private ResourceLocation accessItemId(AbstractContainerMenu menu, ItemStack stack) {
+        if (isReliquaryBeltMenu(menu)) {
+            return BELT_ITEM.equals(BuiltInRegistries.ITEM.getKey(stack.getItem())) ? BELT_ITEM : null;
+        }
         if (!isNamed(menu, shape.accessMenus())) return null;
         ResourceLocation id = BuiltInRegistries.ITEM.getKey(stack.getItem());
         return isInItemNamespace(id) ? id : null;
@@ -226,6 +241,10 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
 
     private boolean isInItemNamespace(ResourceLocation id) {
         return shape.itemNamespace().equals(id.getNamespace());
+    }
+
+    public static boolean isReliquaryBeltMenu(AbstractContainerMenu menu) {
+        return BELT_MENU.equals(menu.getClass().getName());
     }
 
     private static boolean isNamed(AbstractContainerMenu menu, Set<String> names) {
@@ -265,6 +284,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             Slot[] slots = menu.slots.toArray(new Slot[menuSize]);
             SecurityCraftMenu nativeMenu = securityCraftMenu(menu);
             if (nativeMenu != null) return nativeMenu.prove(menu, player, inventory, slots);
+            if (isReliquaryBeltMenu(menu)) return proveBelt(player, menu, inventory, slots);
             if (PARENT == null || INNER_SLOT == null) {
                 warnOnce(PARENT == null ? "ComponentItemHandler.parent" : "ItemHandlerCopySlot.slotItemHandler");
                 return null;
@@ -313,6 +333,56 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             warnOnce(failure.getClass().getSimpleName());
             return null;
         }
+    }
+
+    /**
+     * Reliquary 2.0.81.1579: MobCharmBeltMenu holds the opened stack. Its leading SlotMobCharm cells each
+     * point to that same stack and route their indices into its CONTAINER component. The handler is
+     * recreated as packed contents grow or compact, so the stack anchors the store across both captures.
+     */
+    private static Proof proveBelt(ServerPlayer player, AbstractContainerMenu menu, Inventory inventory, Slot[] slots)
+            throws IllegalAccessException {
+        int storage = slots.length - PLAYER_MENU_SLOTS;
+        if (storage < 1 || player.serverLevel().getEntity(player.getUUID()) != player) return null;
+        Field menuBelt = declaredField(menu.getClass(), "belt");
+        if (menuBelt == null || !(menuBelt.get(menu) instanceof ItemStack belt) || belt.isEmpty()
+                || !BELT_ITEM.equals(BuiltInRegistries.ITEM.getKey(belt.getItem()))) return null;
+        int heldSlot = uniqueInventorySlot(inventory, belt);
+        if (heldSlot == PLAYER_CELL || (heldSlot != inventory.selected && heldSlot != LAST_HELD_SLOT)) return null;
+        if (beltContents(belt).getSlots() > storage) return null;
+
+        Slot first = slots[0];
+        if (first == null || !BELT_SLOT.equals(first.getClass().getName())) return null;
+        Class<?> slotType = first.getClass();
+        Field slotBelt = declaredField(slotType, "belt");
+        Field dummyField = declaredField(slotType, "emptyInventory");
+        if (slotBelt == null || dummyField == null
+                || !(dummyField.get(null) instanceof SimpleContainer dummy) || dummy.getContainerSize() != 0) return null;
+
+        int[] cells = new int[slots.length];
+        for (int index = 0; index < slots.length; index++) {
+            Slot slot = slots[index];
+            if (slot == null || slot.index != index) return null;
+            if (index < storage) {
+                if (slot.getClass() != slotType || slot.container != dummy
+                        || slot.getSlotIndex() != index || slotBelt.get(slot) != belt) return null;
+                cells[index] = index;
+            } else {
+                int playerCell = (index - storage + HOTBAR_SLOTS) % PLAYER_MENU_SLOTS;
+                if (slot.getClass() != Slot.class || slot.container != inventory
+                        || slot.getSlotIndex() != playerCell) return null;
+                cells[index] = PLAYER_CELL;
+            }
+        }
+
+        return new Proof(belt, belt, heldSlot, slots, cells, storage, cell -> {
+            ItemContainerContents contents = beltContents(belt);
+            return cell < contents.getSlots() ? contents.getStackInSlot(cell) : ItemStack.EMPTY;
+        }, List.of(belt));
+    }
+
+    private static ItemContainerContents beltContents(ItemStack belt) {
+        return belt.getOrDefault(DataComponents.CONTAINER, ItemContainerContents.EMPTY);
     }
 
     private static int uniqueInventorySlot(Inventory inventory, ItemStack stack) {
