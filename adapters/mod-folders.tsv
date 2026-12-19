@@ -287,6 +287,7 @@ io.github.betapetey.eventtrail.mixin.farmandcharm.FarmAndCharmPendingSowAccessor
 io.github.betapetey.eventtrail.mixin.farmandcharm.FarmAndCharmPendingSowMixin	farmandcharm	farm_and_charm	mixin
 io.github.betapetey.eventtrail.mixin.farmandcharm.FarmAndCharmPlowCartPullMixin	farmandcharm	farm_and_charm	mixin
 io.github.betapetey.eventtrail.mixin.farmandcharm.FarmAndCharmSeederCartPullMixin	farmandcharm	farm_and_charm	mixin
+io.github.betapetey.eventtrail.mixin.farmersdelight.FarmersDelightStoveEntityMixin	farmersdelight	farmersdelight	mixin
 io.github.betapetey.eventtrail.mixin.foundation.FoundationStorageBlockMixin	foundation	foundation	mixin
 io.github.betapetey.eventtrail.mixin.foundation.VineryWineBottleBlockMixin	foundation	vinery	mixin
 io.github.betapetey.eventtrail.mixin.gnkinetics.GnKineticsGearBlockMixin	gnkinetics	gnkinetics	mixin

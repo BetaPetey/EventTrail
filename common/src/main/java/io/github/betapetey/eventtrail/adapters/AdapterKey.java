@@ -184,7 +184,9 @@ public enum AdapterKey {
     SUPPLEMENTARIES(Kind.BRIDGE, "supplementaries", "Supplementaries"),
     /** Twilight Forest: the result spill from a shift-click at the Uncrafting Table. */
     TWILIGHT_FOREST(Kind.BRIDGE, "twilightforest", "Twilight Forest"),
-    WAYSTONES(Kind.BRIDGE, "waystones", "Waystones");
+    WAYSTONES(Kind.BRIDGE, "waystones", "Waystones"),
+    /** Farmer's Delight: the Stove's native food placement (row farmersdelight#3). */
+    FARMERS_DELIGHT(Kind.BRIDGE, "farmersdelight", "Farmer's Delight");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

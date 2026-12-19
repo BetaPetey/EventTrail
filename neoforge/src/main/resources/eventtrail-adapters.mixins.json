@@ -198,7 +198,8 @@
     "farmandcharm.FarmAndCharmPendingSowAccessor",
     "farmandcharm.FarmAndCharmPlowCartPullMixin",
     "farmandcharm.FarmAndCharmSeederCartPullMixin",
-    "farmandcharm.FarmAndCharmPendingSowMixin"
+    "farmandcharm.FarmAndCharmPendingSowMixin",
+    "farmersdelight.FarmersDelightStoveEntityMixin"
   ],
   "injectors": {
     "defaultRequire": 0

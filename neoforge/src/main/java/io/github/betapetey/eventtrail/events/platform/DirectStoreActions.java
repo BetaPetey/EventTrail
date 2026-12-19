@@ -29,6 +29,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
@@ -47,6 +48,7 @@ import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
 import net.minecraft.world.level.block.entity.LecternBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.neoforged.neoforge.items.ItemStackHandler;
 import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayList;
@@ -61,6 +63,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -393,6 +396,7 @@ public final class DirectStoreActions {
         final ContainerTarget bareClothTarget;
         final AuditBlockLocations.Frame clothFrame;
         TurbineRotorActions.Witness rotor;
+        StovePlacement stove;
         ClothUse clothUse;
         boolean clothUseSeen;
         boolean spillAccepted;
@@ -546,15 +550,175 @@ public final class DirectStoreActions {
         return false;
     }
 
-    private static final ThreadLocal<Watch> CLOTH_WATCH = new ThreadLocal<>();
+    private static final ThreadLocal<Watch> USE_ON_WATCH = new ThreadLocal<>();
+
+    private static final class StovePlacement {
+        final InteractionHand hand;
+        final DirectStoreSources.StoveStore before;
+        boolean seen;
+        boolean repeated;
+        boolean command;
+        boolean nativeOpen;
+        boolean confirmed;
+        int cell = -1;
+        ItemStack written;
+
+        StovePlacement(InteractionHand hand, DirectStoreSources.StoveStore before) {
+            this.hand = hand;
+            this.before = before;
+            this.command = CommandPresence.inCommand();
+        }
+
+        boolean commandTainted(Watch watch) {
+            return command || CommandPresence.inCommand() || watch.commandAtBegin != CommandEntryCount.count();
+        }
+    }
+
+    /**
+     * Brackets the pinned Stove's placeFood invocation from native tryToPlaceFoodItem.
+     * The hook supplies the handler captured at construction and invokes this only at that native call.
+     * The original game operation runs once, including when evidence gathering fails.
+     */
+    public static boolean observeStovePlacement(BlockEntity holder, Entity actor, ItemStack supplied,
+                                                ItemStackHandler constructedBacking, BooleanSupplier original) {
+        Watch watch = USE_ON_WATCH.get();
+        StovePlacement stove = watch == null || watch.ended ? null : watch.stove;
+        boolean observing = false;
+        if (stove != null && holder == watch.blockEntity && actor == watch.player) {
+            try {
+                observing = openStovePlacement(watch, stove, supplied, constructedBacking);
+            } catch (Throwable failure) {
+                warn("start stove placement", failure);
+            }
+        }
+        boolean placed;
+        if (observing) stove.nativeOpen = true;
+        try {
+            placed = original.getAsBoolean();
+        } finally {
+            if (observing) stove.nativeOpen = false;
+        }
+        if (observing) {
+            try {
+                stove.command |= CommandPresence.inCommand();
+                if (placed && !stove.repeated && !stove.commandTainted(watch)) {
+                    confirmStovePlacement(watch, stove, supplied);
+                }
+            } catch (Throwable failure) {
+                warn("confirm stove placement", failure);
+            }
+        }
+        return placed;
+    }
+
+    /** Receives the exact stack after the setter inside the pinned native placeFood call has returned. */
+    public static void noteStoveCell(ItemStackHandler backing, int cell, ItemStack stack) {
+        Watch watch = USE_ON_WATCH.get();
+        StovePlacement stove = watch == null || watch.ended ? null : watch.stove;
+        if (stove == null || !stove.nativeOpen) return;
+        if (stove.written != null || stove.before.backing() != backing || stove.cell != cell || stack == null) {
+            stove.repeated = true;
+        } else {
+            stove.written = stack;
+        }
+    }
+
+    private static boolean openStovePlacement(Watch watch, StovePlacement stove, ItemStack supplied,
+                                              ItemStackHandler constructedBacking)
+            throws DirectStoreSources.Unreadable {
+        if (stove.seen) {
+            stove.repeated = true;
+            return false;
+        }
+        stove.seen = true;
+        stove.command |= CommandPresence.inCommand();
+        if (stove.commandTainted(watch) || stove.hand == null || watch.held.isEmpty() || stove.before == null
+                || stove.before.backing() != constructedBacking
+                || PlayerActionScopes.useOnPlayerAt(watch.level, watch.position) != watch.player) return false;
+        var store = liveStoveStore(watch);
+        if (!stove.before.sameBacking(store)) return false;
+        var hand = watch.player.getItemInHand(stove.hand);
+        boolean creative = watch.expected.mode() == GameType.CREATIVE;
+        if (!ItemStack.matches(watch.held, hand) || !ItemStack.matches(watch.held, supplied)
+                || (creative ? supplied == hand : supplied != hand)
+                || creative != watch.player.getAbilities().instabuild) return false;
+
+        var before = stove.before.reading();
+        var atNative = store.reading();
+        for (int slot = 0; slot < before.copies().size(); slot++) {
+            if (before.refs().get(slot) != atNative.refs().get(slot)
+                    || !ItemStack.matches(before.copies().get(slot), atNative.copies().get(slot))) return false;
+            if (stove.cell == -1 && before.copies().get(slot).isEmpty()) stove.cell = slot;
+        }
+        return stove.cell != -1;
+    }
+
+    private static void confirmStovePlacement(Watch watch, StovePlacement stove, ItemStack supplied)
+            throws DirectStoreSources.Unreadable {
+        var store = liveStoveStore(watch);
+        if (!stove.before.sameBacking(store) || stove.written == null
+                || PlayerActionScopes.useOnPlayerAt(watch.level, watch.position) != watch.player
+                || !ItemStack.matches(watch.held.copyWithCount(watch.held.getCount() - 1), supplied)
+                || !ItemStack.matches(stoveHandAfter(watch), watch.player.getItemInHand(stove.hand))) return;
+
+        var before = stove.before.reading();
+        var after = store.reading();
+        for (int slot = 0; slot < before.copies().size(); slot++) {
+            if (slot == stove.cell) {
+                if (after.refs().get(slot) != stove.written || stove.written == supplied
+                        || !ItemStack.matches(watch.held.copyWithCount(1), after.copies().get(slot))) return;
+            } else if (before.refs().get(slot) != after.refs().get(slot)
+                    || !ItemStack.matches(before.copies().get(slot), after.copies().get(slot))) return;
+        }
+        stove.confirmed = true;
+    }
+
+    private static ItemStack stoveHandAfter(Watch watch) {
+        return watch.expected.mode() == GameType.CREATIVE ? watch.held
+                : watch.held.copyWithCount(watch.held.getCount() - 1);
+    }
+
+    private static DirectStoreSources.StoveStore liveStoveStore(Watch watch) throws DirectStoreSources.Unreadable {
+        if (!watch.level.hasChunkAt(watch.position) || watch.blockEntity.getLevel() != watch.level
+                || !watch.position.equals(watch.blockEntity.getBlockPos()) || watch.blockEntity.isRemoved()
+                || watch.level.getBlockEntity(watch.position) != watch.blockEntity
+                || watch.level.getBlockState(watch.position).getBlock() != watch.block) return null;
+        return DirectStoreSources.stoveStore(watch.block, watch.blockEntity);
+    }
+
+    private static List<PhysicalInventoryActionCorrelator.Transfer> stoveBalance(Watch watch)
+            throws DirectStoreSources.Unreadable {
+        var stove = watch.stove;
+        if (watch.spillAccepted || !stove.confirmed || stove.repeated
+                || !ItemStack.matches(stoveHandAfter(watch), watch.player.getItemInHand(stove.hand))) return null;
+        var store = liveStoveStore(watch);
+        if (!stove.before.sameBacking(store)
+                || store.reading().refs().get(stove.cell) != stove.written
+                || !ItemStack.matches(watch.held.copyWithCount(1), store.reading().copies().get(stove.cell))
+                || store.reading().refs().stream().filter(stack -> stack == stove.written).count() != 1) return null;
+        Map<InventoryItemIdentity, Long> placed = Map.of(InventoryItemIdentity.of(stove.written), 1L);
+        var playerAfter = playerTotals(watch.inventory);
+        if (watch.expected.mode() != GameType.CREATIVE) {
+            return balance(Map.of(), watch.playerBefore, placed, playerAfter);
+        }
+        var proof = CreativeStoreMoves.prove(CreativeStoreMoves.actor(watch.player, false), watch.held,
+                Map.of(), placed, watch.playerBefore, playerAfter, item -> false);
+        return proof.proven() ? List.of(proof.transfer()) : null;
+    }
+
+    private static Refusal stoveCommandRefusal(Watch watch) {
+        if (watch.stove == null || !watch.stove.seen || !watch.stove.commandTainted(watch)) return null;
+        UniversalContainerTracker.reportUnattributableAction(null, "Farmer's Delight Stove put during command");
+        return Refusal.BLOCK_CHANGED;
+    }
 
     public static boolean hasClothWatch() {
-        return PlayerActionScopes.scopeOpenOnThread() && CLOTH_WATCH.get() != null;
+        return PlayerActionScopes.scopeOpenOnThread() && USE_ON_WATCH.get() != null;
     }
 
     /** The Create hook joins only this thread's watch, at the holder's actual cell. */
     public static ClothUse openClothUse(BlockEntity holder, Player actor, BlockPos hit) {
-        Watch watch = CLOTH_WATCH.get();
+        Watch watch = USE_ON_WATCH.get();
         if (watch == null || watch.ended || holder.getLevel() != watch.level
                 || !watch.position.equals(holder.getBlockPos()) || !watch.position.equals(hit)) return null;
         return new ClothUse(watch, holder, actor);
@@ -605,7 +769,7 @@ public final class DirectStoreActions {
 
     /** A missing return or a second use makes the witness unusable for either special transition. */
     public static void noteClothUse(ClothUse use) {
-        Watch watch = CLOTH_WATCH.get();
+        Watch watch = USE_ON_WATCH.get();
         if (watch != use.watch || watch.ended) return;
         if (watch.clothUseSeen || use.head == null || use.tail == null) {
             watch.clothUse = null;
@@ -700,11 +864,12 @@ public final class DirectStoreActions {
                         }
                     }
                 }
+                boolean stoveHolder = useOn && answer == null && DirectStoreSources.isStoveHolder(blockEntity);
                 DirectStoreSources.Layout layout = null;
                 List<DirectStoreSources.Reading> before = null;
                 if (answer == null) {
                     // A bare cloth has no holder yet: Create makes it during the use, and the hook reads it there.
-                    if (!bareCloth && rotor == null) {
+                    if (!bareCloth && rotor == null && !stoveHolder) {
                         layout = DirectStoreSources.cachedLayout(blockEntity.getClass(), BlockEntity.class);
                         if (layout.refused()) {
                             DirectStoreClaims.endWatch(claims);
@@ -736,11 +901,14 @@ public final class DirectStoreActions {
                         clicked.immutable(), answer, nativeTarget, useOn,
                         commandAtBegin, bareCloth, clothFrame);
                 watch.rotor = rotor;
+                if (stoveHolder) {
+                    watch.stove = new StovePlacement(hand, DirectStoreSources.stoveStore(watch.block, blockEntity));
+                }
                 if (answer == null && position.equals(clicked)
                         && DirectStoreSources.fastItemFramesHolder(state.getBlock(), blockEntity)) {
                     watch.frameStore = new FrameStore(hand, commandAtBegin, frameCommandActive());
                 }
-                if (useOn) CLOTH_WATCH.set(watch);
+                if (useOn) USE_ON_WATCH.set(watch);
                 return watch;
             } catch (DirectStoreSources.Unreadable unreadable) {
                 DirectStoreClaims.endWatch(claims);
@@ -952,7 +1120,7 @@ public final class DirectStoreActions {
     static Refusal finish(Watch watch, ScopeEvidence evidence) {
         if (watch == null || watch.ended) return null;
         watch.ended = true;
-        if (CLOTH_WATCH.get() == watch) CLOTH_WATCH.remove();
+        if (USE_ON_WATCH.get() == watch) USE_ON_WATCH.remove();
         Refusal refusal;
         try {
             boolean claimed = DirectStoreClaims.endWatch(watch.claims)
@@ -970,6 +1138,10 @@ public final class DirectStoreActions {
             evidence = accepted;
             refusal = scopeGuards(claimed, evidence);
             if (refusal == null) refusal = record(watch);
+            else if (!claimed) {
+                Refusal stoveCommand = stoveCommandRefusal(watch);
+                if (stoveCommand != null) refusal = stoveCommand;
+            }
         } catch (Throwable failure) {
             warn("finish", failure); // counted once, below
             refusal = Refusal.FAILED;
@@ -1079,6 +1251,8 @@ public final class DirectStoreActions {
     }
 
     private static Refusal record(Watch watch) {
+        Refusal stoveCommand = stoveCommandRefusal(watch);
+        if (stoveCommand != null) return stoveCommand;
         ServerPlayer player = watch.player;
         ItemStack clothItem = ItemStack.EMPTY;
         boolean firstClothPut = watch.bareClothTarget != null;
@@ -1102,6 +1276,13 @@ public final class DirectStoreActions {
         if (watch.rotor != null) {
             if (watch.spillAccepted) return Refusal.ITEM_DROPPED;
             transfers = List.of(watch.rotor.transfer());
+            destroyed = List.of();
+        } else if (watch.stove != null) {
+            try {
+                transfers = stoveBalance(watch);
+            } catch (DirectStoreSources.Unreadable unreadable) {
+                return Refusal.UNREADABLE;
+            }
             destroyed = List.of();
         } else if (watch.frameStore != null) {
             try {
@@ -1202,6 +1383,8 @@ public final class DirectStoreActions {
             target = watch.vanishing ? watch.target0 : watch.location.currentTarget();
         }
         if (target.isEmpty()) return Refusal.NO_LOCATION;
+        stoveCommand = stoveCommandRefusal(watch);
+        if (stoveCommand != null) return stoveCommand;
         if (!clothItem.isEmpty() && watch.commandAtBegin != CommandEntryCount.count()) return Refusal.BLOCK_CHANGED;
         if (watch.frameStore != null && frameCommandTainted(watch)) {
             UniversalContainerTracker.reportUnattributableAction(null,

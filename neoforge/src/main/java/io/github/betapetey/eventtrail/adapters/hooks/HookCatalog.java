@@ -449,6 +449,8 @@ public final class HookCatalog {
         // Twilight Forest: the Uncrafting Table result's shift-click spill.
         one(rows, TWILIGHT_FOREST, "twilightforest.TwilightUncraftingResultSpillMixin");
         one(rows, AdapterKey.WAYSTONES, "waystones.WaystonesWarpPlateMixin");
+        // Farmer's Delight: the Stove's native food placement (row farmersdelight#3).
+        one(rows, AdapterKey.FARMERS_DELIGHT, "farmersdelight.FarmersDelightStoveEntityMixin");
         // Let's Do Farm & Charm: the plow and seeder carts a player pulls on foot (row farm_and_charm#6).
         one(rows, FARM_AND_CHARM, "farmandcharm.FarmAndCharmCartAccessor", "farmandcharm.FarmAndCharmPendingSowAccessor", "farmandcharm.FarmAndCharmPlowCartPullMixin", "farmandcharm.FarmAndCharmSeederCartPullMixin", "farmandcharm.FarmAndCharmPendingSowMixin");
 

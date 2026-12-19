@@ -315,6 +315,51 @@ final class DirectStoreSources {
         return new Reading(List.copyOf(refs), List.copyOf(copies), proven);
     }
 
+    private static final String FARMERS_DELIGHT_BLOCK = "vectorwing.farmersdelight.common.block.";
+    private static final String STOVE_BLOCK = FARMERS_DELIGHT_BLOCK + "StoveBlock";
+    private static final String STOVE_HOLDER = FARMERS_DELIGHT_BLOCK + "entity.StoveBlockEntity";
+    private static final String STOVE_ITEMS_OWNER = FARMERS_DELIGHT_BLOCK + "entity.AbstractStoveBlockEntity";
+
+    static boolean isStoveHolder(BlockEntity holder) {
+        return holder != null && holder.getClass().getName().equals(STOVE_HOLDER)
+                && holder.getClass().getSuperclass().getName().equals(STOVE_ITEMS_OWNER);
+    }
+
+    record StoveStore(ItemStackHandler backing, NonNullList<?> cells, Reading reading) {
+        boolean sameBacking(StoveStore other) {
+            return other != null && backing == other.backing && cells == other.cells;
+        }
+    }
+
+    /**
+     * Reads the pinned Stove's six cells for the native placement witness. The factory's ownerless handler
+     * needs the constructor identity supplied by the native bridge before any row can use this snapshot.
+     */
+    static StoveStore stoveStore(Block block, BlockEntity holder) throws Unreadable {
+        if (!isStoveHolder(holder) || !block.getClass().getName().equals(STOVE_BLOCK)
+                || !block.getClass().getSuperclass().getName().equals(FARMERS_DELIGHT_BLOCK + "AbstractStoveBlock")) {
+            return null;
+        }
+        Class<?> owner = holder.getClass().getSuperclass();
+        try {
+            Field items = privateFinalField(owner, "items");
+            if (items.getType() != ItemStackHandler.class
+                    || !(items.get(holder) instanceof ItemStackHandler backing)) return null;
+            Class<?> type = backing.getClass();
+            if (!type.getName().equals(STOVE_ITEMS_OWNER + "$1") || type.getClassLoader() != owner.getClassLoader()
+                    || type.getSuperclass() != ItemStackHandler.class || type.getDeclaredFields().length != 0
+                    || !readsUnchanged(type, ItemStackHandler.class, HANDLER_READS) || backing.getSlots() != 6) {
+                return null;
+            }
+            Field stacks = ItemStackHandler.class.getDeclaredField("stacks");
+            if (stacks.getType() != NonNullList.class || !stacks.trySetAccessible()
+                    || !(stacks.get(backing) instanceof NonNullList<?> cells) || cells.size() != 6) return null;
+            return new StoveStore(backing, cells, readHandler(backing, false));
+        } catch (ReflectiveOperationException | SecurityException failure) {
+            throw new Unreadable("stove backing");
+        }
+    }
+
     /** An owned leaf {@link ItemStackHandler}: a proven subclass bound to the owner (see the class comment). */
     static boolean ownedHandler(Object owner, Object value) {
         return value instanceof ItemStackHandler && leafOwned(owner, value, ItemStackHandler.class, HANDLER_READS);
