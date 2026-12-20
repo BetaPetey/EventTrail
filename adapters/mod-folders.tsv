@@ -124,6 +124,7 @@ io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageOpe
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageOperations	pocketstorage	pocketstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.projecte.ProjectEMenuAdapter	projecte	projecte	adapter
 io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkHeldShulkerMenuAdapter	quark	quark	adapter
+io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkSmartTransferActions	quark	quark	support
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageMenuAdapter	refinedstorage	refinedstorage	adapter
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageMobileMenuAccess	refinedstorage	refinedstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStoragePhysicalMenuAccess	refinedstorage	refinedstorage	support
@@ -335,6 +336,7 @@ io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageHandlerMixin	poc
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageItemMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageMenuMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStoragePacketMixin	pocketstorage	pocketstorage	mixin
+io.github.betapetey.eventtrail.mixin.quark.QuarkSmartTransferMixin	quark	quark	mixin
 io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedClickEventMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin
 io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin
 io.github.betapetey.eventtrail.mixin.rftools.RftoolsCraftGridMixin	rftools	rftoolsstorage	mixin

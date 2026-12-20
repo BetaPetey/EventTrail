@@ -195,6 +195,7 @@
     "transferlabels.TransferLabelsPlayerPacketMixin",
     "transferlabels.TransferLabelsStorageMixin",
     "transferlabels.TransferLabelsLabelBlockMixin",
+    "quark.QuarkSmartTransferMixin",
     "mantle.MantleLecternBookMixin",
     "twilightforest.TwilightUncraftingResultSpillMixin",
     "draconicevolution.DraconicEnderCollectionMixin",

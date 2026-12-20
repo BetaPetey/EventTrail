@@ -445,6 +445,7 @@ public final class HookCatalog {
         one(rows, PLONK, "plonk.PlonkPlaceItemMixin");
         // Transfer Labels: the label removal by the player's own left-click (row transfer_labels#2).
         one(rows, TRANSFER_LABELS, "transferlabels.TransferLabelsPlayerPacketMixin", "transferlabels.TransferLabelsStorageMixin", "transferlabels.TransferLabelsLabelBlockMixin");
+        one(rows, AdapterKey.QUARK, "quark.QuarkSmartTransferMixin");
         // Mantle: the take-book payload of a lectern (a direct withdrawal and the player's overflow drop; no menu opens).
         one(rows, MANTLE, "mantle.MantleLecternBookMixin");
         // Twilight Forest: the Uncrafting Table result's shift-click spill.
