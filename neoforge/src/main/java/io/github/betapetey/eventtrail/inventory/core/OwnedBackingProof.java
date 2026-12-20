@@ -137,6 +137,33 @@ public final class OwnedBackingProof {
         return new Inspection(owner, reporter, null, null, Field::get, shape);
     }
 
+    /** Brandon's handler owns its inherited stack list; validators and prevStack are outside that list. */
+    static Leaf draconicMachineLeaf(BlockEntity owner, Object store, int expectedSize)
+            throws ReflectiveOperationException {
+        if (!(store instanceof ItemStackHandler handler)) return null;
+        Class<?> type = handler.getClass();
+        if (!type.getName().equals("com.brandon3055.brandonscore.inventory.TileItemStackHandler")
+                || type.getSuperclass() != ItemStackHandler.class) return null;
+        if (readMachineMenuField(type, "tile", handler) != owner) return null;
+        if (type.getMethod("getSlots").getDeclaringClass() != ItemStackHandler.class
+                || type.getMethod("getStackInSlot", int.class).getDeclaringClass() != ItemStackHandler.class
+                || type.getMethod("setStackInSlot", int.class, ItemStack.class).getDeclaringClass()
+                        != ItemStackHandler.class) return null;
+        Object contents = readMachineMenuField(ItemStackHandler.class, "stacks", handler);
+        if (contents == null || contents.getClass() != NonNullList.class || handler.getSlots() != expectedSize) {
+            return null;
+        }
+        boolean addedHandler = false;
+        try {
+            addedHandler = register(handler, type, owner, REGISTRY);
+            register(contents, type, owner);
+        } catch (Rejected refusal) {
+            if (addedHandler) REGISTRY.remove(new StoreReference(handler, null));
+            return null;
+        }
+        return new Leaf(handler, Kind.HANDLER, expectedSize, owner, contents);
+    }
+
     /**
      * Create exposes the SmartInventory through the menu, but the synchronized handler owns the actual item list.
      * This route names just that field and verifies both paths from the menu wrapper to the native handler.

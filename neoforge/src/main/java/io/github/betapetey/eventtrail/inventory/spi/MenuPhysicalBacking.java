@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.spi;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.MenuInventoryLimits;
+import io.github.betapetey.eventtrail.inventory.core.DraconicOwnedMachines;
 import io.github.betapetey.eventtrail.inventory.core.OpeningPlayerSlots;
 import io.github.betapetey.eventtrail.inventory.view.BoundedMenuInventoryView;
 import net.minecraft.world.Container;
@@ -227,7 +228,8 @@ public final class MenuPhysicalBacking {
             } else if (slot.index != index) return Optional.empty();
             if (declared.role() == InventorySlotRole.UNKNOWN) return Optional.empty();
             boolean playerSlot = slot.container == player
-                    || ownedStandard && OpeningPlayerSlots.isOpeningPlayerSlot(slot, player);
+                    || ownedStandard && (OpeningPlayerSlots.isOpeningPlayerSlot(slot, player)
+                            || DraconicOwnedMachines.isOpeningPlayerSlot(menu, slot, player, index));
             if (declared.role() == InventorySlotRole.PLAYER) {
                 if (!playerSlot || declared.access().isPresent()) return Optional.empty();
                 continue;

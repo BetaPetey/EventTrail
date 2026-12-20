@@ -219,6 +219,11 @@ public final class WholeMenuPhysicalTargetResolver {
             Optional<OwnedMenu> described;
             if (isCreatePackagePortMenu(menu)) {
                 described = describePackagePort(menu, playerInventory, owner, level, position);
+            } else if (DraconicOwnedMachines.isListedMenu(menu)) {
+                if (owner.getBlockState().getBlock() != level.getBlockState(position).getBlock()) {
+                    return Optional.empty();
+                }
+                described = DraconicOwnedMachines.describe(menu, playerInventory, owner);
             } else {
                 boolean cookingPot = isCookingPotMenu(menu);
                 if (cookingPot && !isOwnedCookingPot(menu, playerInventory, owner)) return Optional.empty();

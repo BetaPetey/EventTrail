@@ -37,6 +37,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
+import io.github.betapetey.eventtrail.inventory.core.DraconicOwnedMachines;
 import io.github.betapetey.eventtrail.inventory.core.WholeMenuPhysicalTargetResolver;
 import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
@@ -4872,6 +4873,8 @@ public final class UniversalContainerTracker {
 
         private boolean guardsPhysicalMenuCommandCredit() {
             return isCreatePackagePort() || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
+                    || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                            && DraconicOwnedMachines.isListedMenu(menu))
                     || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
         }
 
