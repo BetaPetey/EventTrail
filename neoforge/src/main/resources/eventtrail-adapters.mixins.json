@@ -196,6 +196,7 @@
     "twilightforest.TwilightUncraftingResultSpillMixin",
     "draconicevolution.DraconicEnderCollectionMixin",
     "draconicevolution.DraconicEnderCollectionReceiptMixin",
+    "draconicevolution.DraconicReceptacleMixin",
     "farmandcharm.FarmAndCharmCartAccessor",
     "farmandcharm.FarmAndCharmPendingSowAccessor",
     "farmandcharm.FarmAndCharmPlowCartPullMixin",

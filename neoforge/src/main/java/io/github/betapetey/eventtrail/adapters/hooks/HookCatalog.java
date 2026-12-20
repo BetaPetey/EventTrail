@@ -459,6 +459,7 @@ public final class HookCatalog {
         one(rows, DRACONIC_ENDER_COLLECTION,
                 "draconicevolution.DraconicEnderCollectionMixin",
                 "draconicevolution.DraconicEnderCollectionReceiptMixin");
+        one(rows, AdapterKey.DRACONIC_RECEPTACLE, "draconicevolution.DraconicReceptacleMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
             if (byClass.put(row.hookClass(), row) != null) {
