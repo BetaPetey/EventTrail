@@ -5,10 +5,13 @@ import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditAction;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.audit.AuditRecord;
+import io.github.betapetey.eventtrail.audit.SchemaV1RowCodec;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.BlockAuditPreimage;
+import io.github.betapetey.eventtrail.events.evidence.ExplosionAuditSession;
+import io.github.betapetey.eventtrail.events.evidence.ExplosionSplitLimits;
 import io.github.betapetey.eventtrail.events.evidence.ScopeBlockEvidenceNormalizer;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
@@ -148,7 +151,9 @@ public final class PlayerActionScopes {
     /** Review-01 MINOR-2: failures have their own gate, so a warning never hides a failure. */
     private static final RateLimitedDiagnosticGate FAILURES = new RateLimitedDiagnosticGate(60_000);
 
-    /** At most this many rows per scope; the rest is counted and warned (plan review, ActionRecordBatch cap). */
+    private static final ResourceLocation INFINITY_DRILL =
+            ResourceLocation.fromNamespaceAndPath("industrialforegoing", "infinity_drill");
+    /** Ordinary scope cap and the maximum number of rows in one Infinity Drill offer. */
     static final int MAX_ROWS = ActionRecordBatch.MAX_ROWS_PER_ACTION - 1;
     /** Bound on the stacks read from one block's storage at its first touch. */
     static final int MAX_HELD_STACKS = 256;
@@ -205,6 +210,7 @@ public final class PlayerActionScopes {
         long frameActionCommandCount;
         boolean frameActionInCommand;
         boolean frameDestroyPacket;
+        boolean infinityDrillBreak;
         /** GF-VANILLA-ENTITY: the entity-store watch of the clicked entity, or null. */
         EntityStoreActions.Watch entityStore;
         /** GF-PICKUP-DIRECT: the click's kept takes, in order. */
@@ -924,6 +930,9 @@ public final class PlayerActionScopes {
                     outer.frame.breakSessionRan();
                     // R2-3: a real player's break of that position (not a FakePlayer's) marks it as the target.
                     if (player != null && position != null && !NeoForgePlayerProvenance.isSynthetic(player)) {
+                        if (outer.frameDestroyPacket && !outer.infinityDrillBreak) {
+                            outer.infinityDrillBreak = holdsInfinityDrill(player);
+                        }
                         return new Destroying(outer.frame,
                                 new PlayerActionScopeFrame.Key(player.serverLevel(), position));
                     }
@@ -1503,9 +1512,15 @@ public final class PlayerActionScopes {
                 detail, inventoryBefore);
         open.frameActionCommandCount = frameCommandCount;
         open.frameActionInCommand = frameInCommand;
+        open.infinityDrillBreak = kind == PlayerActionScopeRules.Kind.DESTROY && clicked != null
+                && holdsInfinityDrill(player);
         ACTIVE.set(open);
         OPEN.incrementAndGet();
         return open;
+    }
+
+    private static boolean holdsInfinityDrill(ServerPlayer player) {
+        return INFINITY_DRILL.equals(BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()));
     }
 
     private static String detail(ServerPlayer player, Level level, BlockPos clicked, InteractionHand hand,
@@ -2646,6 +2661,10 @@ public final class PlayerActionScopes {
                 ? PlayerActionScopeGains.reservePackedReceipt(gains, packed.sample()) : gains;
         groups.addAll(withdrawals(open, vanished, looseGains, packedStacks, packed, now));
         groups.addAll(directPickups(open, plan, vanished, looseGains, now));
+        if (open.infinityDrillBreak && open.ticket == null) {
+            publishDrillBreak(groups);
+            return clickedRow;
+        }
         // GF-SCOPE-TICKET: a ticket's scopes share its stamp's row limit with its later places.
         int max = rowLimit(MAX_ROWS, open.ticket == null ? -1 : open.ticket.rowsLeft());
         Capped<AuditRecord> capped = capWhole(groups, max);
@@ -2660,6 +2679,65 @@ public final class PlayerActionScopes {
         }
         EventTrailManager.getInstance().tryLogAll(capped.kept());
         return clickedRow;
+    }
+
+    /**
+     * The scope already bounded its touches and proved the rows. Offer whole groups in order using the same
+     * retained-byte budget as an explosion part. The regular writer counts every refused row; the scope holds
+     * no retry backlog and presents the rest even if an earlier offer was refused or threw (the rows of a group that
+     * could not be sized, or of an offer that threw, are counted with the oversized ones).
+     */
+    private static void publishDrillBreak(List<List<AuditRecord>> groups) {
+        EventTrailManager manager = EventTrailManager.getInstance();
+        long maxBytes = ExplosionAuditSession.MAX_LISTED_RETAINED_BYTES;
+        List<AuditRecord> batch = new ArrayList<>();
+        long batchBytes = 0;
+        int oversizedRows = 0;
+        for (List<AuditRecord> group : groups) {
+            if (group.isEmpty()) continue;
+            long groupBytes = 0;
+            boolean oversized = group.size() > MAX_ROWS;
+            try {
+                for (AuditRecord row : group) {
+                    long rowBytes = SchemaV1RowCodec.retainedBytes(SchemaV1RowCodec.encode(row));
+                    oversized |= rowBytes > ExplosionSplitLimits.MAX_ROW_RETAINED_BYTES;
+                    groupBytes += rowBytes;
+                }
+            } catch (Throwable failure) {
+                // Advisor MINOR-1: a group that cannot be sized is counted as dropped and the next group goes on.
+                report("publishDrillBreak", failure);
+                oversizedRows += group.size();
+                continue;
+            }
+            if (oversized || groupBytes > maxBytes) {
+                oversizedRows += group.size();
+                continue;
+            }
+            if (batch.size() + group.size() > MAX_ROWS || batchBytes + groupBytes > maxBytes) {
+                oversizedRows += offerDrillRows(manager, batch);
+                batch.clear();
+                batchBytes = 0;
+            }
+            batch.addAll(group);
+            batchBytes += groupBytes;
+        }
+        if (!batch.isEmpty()) oversizedRows += offerDrillRows(manager, batch);
+        if (oversizedRows > 0) {
+            ROWS_OVER_CAP.add(oversizedRows);
+            warn("{} Infinity Drill scope rows were not offered (too large for a whole-group offer, or a failure"
+                    + " while publishing them)", oversizedRows);
+        }
+    }
+
+    /** One whole-group offer; a throw is reported and the offer's rows returned to be counted, never retried. */
+    private static int offerDrillRows(EventTrailManager manager, List<AuditRecord> rows) {
+        try {
+            manager.tryLogAll(List.copyOf(rows));
+            return 0;
+        } catch (Throwable failure) {
+            report("publishDrillBreak", failure);
+            return rows.size();
+        }
     }
 
     /** GF-SCOPE-TICKET: a scope's row cap, lowered to its ticket's rows left (negative: no ticket). */
