@@ -593,6 +593,14 @@
             <sha256 value="0032a7683ada9f492f0f2362471de2fa351bcd11e73d076ba10135b4a61dd6c8" origin="CurseMaven pom fetched through the host-guard proxy (cursemaven.com only; any re-fetch byte-equal) and read: no dependency, parent or repository; sha256 recorded (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
+      <component group="curse.maven" name="crystalix-1187033" version="9251153">
+         <artifact name="crystalix-1187033-9251153.jar">
+            <sha256 value="da1043170b74347017bf338322990c2010d3db65721f0f38119e5e412242819b" origin="EventTrail pin (internal-testing real-jar tests, Crystalix 3.0.3); equals the hash-checked shared-jars copy (MANIFEST.tsv :611, publisher hash match)"/>
+         </artifact>
+         <artifact name="crystalix-1187033-9251153.pom">
+            <sha256 value="0da6fb6db38a95010b94fef5688cda9ad0eb2ec71fa157b513f83d6c3c0e8c86" origin="CurseMaven pom fetched through the host-guard proxy (cursemaven.com only; any re-fetch byte-equal) and read: no dependency, parent or repository; sha256 recorded (Owner STANDING 8:02 PM 11-29)"/>
+         </artifact>
+      </component>
       <component group="curse.maven" name="cucumber-272335" version="8035802">
          <artifact name="cucumber-272335-8035802.jar">
             <sha256 value="371f9551c676b76a39d5580be28f5cfeff364e131ad138fbf7108aeb2712f43f" origin="EventTrail pin (internal-testing fixed test runtime jar, Cucumber 8.0.16, required dependency of Mystical Agriculture); equals the hash-checked jar-round-02 copy (CurseForge sha1 match)"/>
@@ -604,6 +612,14 @@
       <component group="curse.maven" name="custom-machinery-457017" version="9117760">
          <artifact name="custom-machinery-457017-9117760.jar">
             <sha256 value="243e4a06d94d6409cf0d22a92d754b3d30c1c85617081b27ca58ece0490934a8" origin="EventTrail pin (internal-testing real-jar test CUSTOM_MACHINERY); equals the hash-checked jar-round-01 copy; the pom hash is added by the online fill"/>
+         </artifact>
+      </component>
+      <component group="curse.maven" name="cyclic-239286" version="8611876">
+         <artifact name="cyclic-239286-8611876.jar">
+            <sha256 value="96c3d595c51ab6ad9d159cebbf5bc646f868afa2b66b101021320112d7a0d5e9" origin="EventTrail pin (internal-testing real-jar tests, Cyclic 1.14.2); equals the hash-checked shared-jars copy (MANIFEST.tsv :617, publisher hash match)"/>
+         </artifact>
+         <artifact name="cyclic-239286-8611876.pom">
+            <sha256 value="4f2f13010693b4722e1fcdb88f1c284d808f940b5a0b5e0e878a245f77ed7f69" origin="CurseMaven pom fetched through the host-guard proxy (cursemaven.com only; any re-fetch byte-equal) and read: no dependency, parent or repository; sha256 recorded (Owner STANDING 8:02 PM 11-29)"/>
          </artifact>
       </component>
       <component group="curse.maven" name="cyclops-core-232758" version="8787040">
