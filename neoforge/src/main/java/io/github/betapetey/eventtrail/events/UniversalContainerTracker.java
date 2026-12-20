@@ -1975,6 +1975,8 @@ public final class UniversalContainerTracker {
                     probeDepositRolesBeforeClick(player, session, clickedSlotIndex, clickType, clickedRole);
             WorldGridCraft.Probe worldGridCraft =
                     probeWorldGridCraft(player, session, clickedSlotIndex, clickType, clickedRole);
+            var stackTransition = session.adapter.captureStackTransition(
+                    new MenuAdapterContext(menu, player, false), clickedSlotIndex, clickType);
             if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
                 session.clearActionState();
                 SESSIONS.remove(player.getUUID(), session);
@@ -1998,6 +2000,7 @@ public final class UniversalContainerTracker {
                     session.cursorRoleEscrow,
                     actionTarget,
                     actionGuard,
+                    stackTransition,
                     beforeAcceptingDepositRoles,
                     worldGridCraft);
         } catch (RuntimeException | LinkageError failure) {
@@ -2368,7 +2371,25 @@ public final class UniversalContainerTracker {
                 PhysicalInventoryActionCorrelator.Result result =
                         PhysicalInventoryActionCorrelator.correlate(
                                 keyed.before(), keyed.after(), session.cursorEscrow);
-                // GF-NESTED: the second pass, only after the component-exact pass rejected a click that an item-click
+                MenuTransactionAdapter.StackTransition acceptedTransition = null;
+                if (!result.accepted() && result.failureReason()
+                        == PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION
+                        && overrideProof.isEmpty() && token.stackTransition.isPresent()) {
+                    var transition = token.stackTransition.orElseThrow().get();
+                    if (transition.isPresent()) {
+                        var proof = transition.orElseThrow();
+                        var corrected = beforeStackTransition(keyed.before(), proof, session.cursorEscrow);
+                        if (corrected.isPresent()) {
+                            var retry = PhysicalInventoryActionCorrelator.correlateExact(
+                                    corrected.orElseThrow(), keyed.after(), session.cursorEscrow);
+                            if (retry.accepted()) {
+                                result = retry;
+                                acceptedTransition = proof;
+                            }
+                        }
+                    }
+                }
+                // GF-NESTED: only after ordinary correlation rejected a click that an item-click
                 // override handled. Every row the first pass writes stays as it is.
                 PhysicalInventoryRoleResolver.Result nestedRoles = null;
                 if (!result.accepted() && overrideProof.isPresent()) {
@@ -2448,7 +2469,7 @@ public final class UniversalContainerTracker {
                     boolean escrowPublished = false;
                     if (escrowWithdrawal.isPresent()) {
                         if (!cookingPotCommand
-                                && isTransferCompatibleWithAction(player, token, escrowWithdrawal.orElseThrow())
+                                && isTransferCompatibleWithAction(player, token, escrowWithdrawal.orElseThrow(), null)
                                 && !adapterFailedSince(adapterFailures)) {
                             publishTransfers(player, List.of(physicalTransferEvidence(player, session,
                                     token.actionSequence, escrowWithdrawal.orElseThrow(),
@@ -2473,7 +2494,9 @@ public final class UniversalContainerTracker {
                         ? nestedRoles
                         : PhysicalInventoryRoleResolver.resolve(
                                 result,
-                                roleSnapshot(token.before.device()),
+                                roleSnapshot(token.before.device(), acceptedTransition
+                                        != null && acceptedTransition.source() == MenuTransactionAdapter.PreviousCustody.DEVICE
+                                        ? acceptedTransition : null),
                                 roleSnapshot(after.device()),
                                 session.cursorRoleEscrow);
                 if (!roleResult.accepted()) {
@@ -2487,8 +2510,9 @@ public final class UniversalContainerTracker {
                     return;
                 }
 
+                var provenTransition = acceptedTransition;
                 boolean incompatibleTransfer = roleResult.transfers().stream().anyMatch(transfer ->
-                        !isTransferCompatibleWithAction(player, token, transfer));
+                        !isTransferCompatibleWithAction(player, token, transfer, provenTransition));
                 boolean commandTaintedTake = (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
                         && token.commandTaintedStorageTransfer();
                 boolean commandTaintedGeneratorTake =
@@ -2969,8 +2993,40 @@ public final class UniversalContainerTracker {
         }
     }
 
+    private static Optional<PhysicalInventoryActionCorrelator.Snapshot> beforeStackTransition(
+            PhysicalInventoryActionCorrelator.Snapshot before,
+            MenuTransactionAdapter.StackTransition transition,
+            Optional<PhysicalInventoryActionCorrelator.CursorEscrow> escrow) {
+        var previous = transition.previous();
+        var received = transition.received();
+        if (previous.equals(received) || !previous.registryId().equals(received.registryId())) {
+            return Optional.empty();
+        }
+        var source = switch (transition.source()) {
+            case DEVICE -> before.device();
+            case PLAYER -> before.player();
+            case CURSOR -> before.cursor();
+        };
+        long count = source.getOrDefault(previous, 0L);
+        if (count <= 0L || (transition.source() == MenuTransactionAdapter.PreviousCustody.CURSOR
+                && escrow.isPresent())) return Optional.empty();
+        var updated = new HashMap<>(source);
+        if (count == 1L) updated.remove(previous);
+        else updated.put(previous, count - 1L);
+        updated.merge(received, 1L, Math::addExact);
+        return Optional.of(new PhysicalInventoryActionCorrelator.Snapshot(
+                transition.source() == MenuTransactionAdapter.PreviousCustody.DEVICE ? updated : before.device(),
+                transition.source() == MenuTransactionAdapter.PreviousCustody.PLAYER ? updated : before.player(),
+                transition.source() == MenuTransactionAdapter.PreviousCustody.CURSOR ? updated : before.cursor()));
+    }
+
     private static PhysicalInventoryRoleResolver.RoleSnapshot roleSnapshot(
             BoundedMenuInventoryView.Capture capture) {
+        return roleSnapshot(capture, null);
+    }
+
+    private static PhysicalInventoryRoleResolver.RoleSnapshot roleSnapshot(
+            BoundedMenuInventoryView.Capture capture, MenuTransactionAdapter.StackTransition transition) {
         Map<InventorySlotRole, Map<InventoryItemIdentity, Long>> totals =
                 new java.util.EnumMap<>(InventorySlotRole.class);
         for (BoundedMenuInventoryView.CapturedSlot slot : capture.slots()) {
@@ -2978,6 +3034,11 @@ public final class UniversalContainerTracker {
             Map<InventoryItemIdentity, Long> roleTotals = totals.computeIfAbsent(
                     slot.role(), ignored -> new HashMap<>());
             roleTotals.merge(slot.item().orElseThrow(), (long) slot.count(), Math::addExact);
+        }
+        if (transition != null) {
+            var storage = totals.get(InventorySlotRole.STORAGE);
+            storage.compute(transition.previous(), (item, count) -> count == 1L ? null : count - 1L);
+            storage.merge(transition.received(), 1L, Math::addExact);
         }
         return new PhysicalInventoryRoleResolver.RoleSnapshot(totals);
     }
@@ -3111,7 +3172,7 @@ public final class UniversalContainerTracker {
         if (!craft.craft()) return OptionalLong.empty();
         var transfer = new PhysicalInventoryRoleResolver.RoleTransfer(
                 TransactionDirection.WITHDRAWAL, probe.result(), craft.crafted(), InventorySlotRole.STORAGE);
-        return isTransferCompatibleWithAction(player, token, transfer) && !adapterFailedSince(adapterFailures)
+        return isTransferCompatibleWithAction(player, token, transfer, null) && !adapterFailedSince(adapterFailures)
                 ? OptionalLong.of(craft.crafted()) : OptionalLong.empty();
     }
 
@@ -3149,7 +3210,8 @@ public final class UniversalContainerTracker {
     private static boolean isTransferCompatibleWithAction(
             ServerPlayer player,
             ActionToken token,
-            PhysicalInventoryRoleResolver.RoleTransfer transfer) {
+            PhysicalInventoryRoleResolver.RoleTransfer transfer,
+            MenuTransactionAdapter.StackTransition transition) {
         if (commandRanDuringOwnedFuelDeposit(token, transfer)) return false;
         ItemStack probe = transfer.item().stackWithCount(1);
         MenuAdapterContext context = new MenuAdapterContext(
@@ -3179,8 +3241,10 @@ public final class UniversalContainerTracker {
         // device no longer hides a true deposit. Only probe answers count, never the click type; the policy's two
         // earlier rules (no deposit into an output or byproduct role, and the direct-click rule) still run first.
         if (transfer.direction() == TransactionDirection.DEPOSIT) {
-            acceptingDepositRoles.addAll(
-                    token.beforeAcceptingDepositRoles.getOrDefault(transfer.item(), Set.of()));
+            var beforeItem = transition != null
+                    && transition.source() != MenuTransactionAdapter.PreviousCustody.DEVICE
+                    && transfer.item().equals(transition.received()) ? transition.previous() : transfer.item();
+            acceptingDepositRoles.addAll(token.beforeAcceptingDepositRoles.getOrDefault(beforeItem, Set.of()));
         }
         return !token.commandTaintedStorageTransfer() && !token.generatorCommandTainted()
                 && PhysicalInventoryActionRolePolicy.allows(
@@ -4681,6 +4745,7 @@ public final class UniversalContainerTracker {
         private final ContainerTarget authoritativeTarget;
         private final ContainerTarget physicalTarget;
         private final Optional<BooleanSupplier> actionGuard;
+        private final Optional<Supplier<Optional<MenuTransactionAdapter.StackTransition>>> stackTransition;
         /** GF-QUICKMOVE: per exact item, the device roles with a slot that accepted it before the click. */
         private final Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles;
         /** Null unless the click is a take from a declared world-grid output. */
@@ -4713,6 +4778,7 @@ public final class UniversalContainerTracker {
                 Optional<PhysicalInventoryRoleResolver.RoleEscrow> priorRoleEscrow,
                 ContainerTarget physicalTarget,
                 Optional<BooleanSupplier> actionGuard,
+                Optional<Supplier<Optional<MenuTransactionAdapter.StackTransition>>> stackTransition,
                 Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles,
                 WorldGridCraft.Probe worldGridCraft) {
             this.playerId = player.getUUID();
@@ -4728,6 +4794,7 @@ public final class UniversalContainerTracker {
             this.authoritativeTarget = null;
             this.physicalTarget = Objects.requireNonNull(physicalTarget, "physicalTarget");
             this.actionGuard = Objects.requireNonNull(actionGuard, "actionGuard");
+            this.stackTransition = Objects.requireNonNull(stackTransition, "stackTransition");
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
             this.worldGridCraft = worldGridCraft;
@@ -4760,6 +4827,7 @@ public final class UniversalContainerTracker {
                     authoritativeTarget, "authoritativeTarget");
             this.physicalTarget = null;
             this.actionGuard = Optional.empty();
+            this.stackTransition = Optional.empty();
             this.beforeAcceptingDepositRoles = Map.of();
             this.worldGridCraft = null;
             this.commandSensitiveStorage = false;

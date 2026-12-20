@@ -2,6 +2,9 @@ package io.github.betapetey.eventtrail.inventory.adapters.mekanism;
 
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.MenuInventoryLimits;
 import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
@@ -12,6 +15,10 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
 import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import mekanism.api.inventory.IInventorySlot;
+import mekanism.common.attachments.qio.DriveContents;
+import mekanism.common.attachments.qio.DriveMetadata;
+import mekanism.common.content.qio.IQIODriveItem;
+import mekanism.common.content.qio.QIOGlobalItemLookup;
 import mekanism.common.inventory.container.MekanismContainer;
 import mekanism.common.inventory.container.slot.ContainerSlotType;
 import mekanism.common.inventory.container.slot.InventoryContainerSlot;
@@ -28,25 +35,36 @@ import mekanism.common.inventory.slot.FuelInventorySlot;
 import mekanism.common.inventory.slot.InputInventorySlot;
 import mekanism.common.inventory.slot.InternalInventorySlot;
 import mekanism.common.inventory.slot.OutputInventorySlot;
+import mekanism.common.inventory.slot.QIODriveSlot;
 import mekanism.common.inventory.slot.SecurityInventorySlot;
 import mekanism.common.inventory.slot.UpgradeInventorySlot;
 import mekanism.common.inventory.slot.chemical.ChemicalInventorySlot;
+import mekanism.common.lib.inventory.HashedItem;
+import mekanism.common.registries.MekanismDataComponents;
 import mekanism.common.tile.machine.TileEntityDigitalMiner;
 import mekanism.common.tile.machine.TileEntityEnrichmentChamber;
 import mekanism.common.tile.machine.TileEntityEnergizedSmelter;
 import mekanism.common.tile.machine.TileEntityCrusher;
+import mekanism.common.tile.qio.TileEntityQIODriveArray;
+import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.world.Container;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
 
 import java.util.Optional;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.HashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * Exact backing/role producer for Mekanism 10.7.19 factories, Digital Miner,
- * and the bounded enrichment/smelting/crushing electric-machine family.
+ * the QIO Drive Array, and the bounded enrichment/smelting/crushing electric-machine family.
  * It also covers builder main menus for the Personal Chest, Personal Barrel, Dynamic Tank,
  * Dynamic Valve, Induction Casing, Induction Port and Thermal Evaporation Controller, with
  * STORAGE for the two personal stores' plain NORMAL cells. The six standalone Mekanism Generators
@@ -82,6 +100,8 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     private static final String BUILDER_MAIN_MENU = BUILDER_MENU_ENCLOSING_CLASS + "$1";
     private static final String PERSONAL_CHEST_TILE = "mekanism.common.tile.TileEntityPersonalChest";
     private static final String PERSONAL_BARREL_TILE = "mekanism.common.tile.TileEntityPersonalBarrel";
+    private static final String QIO_DRIVE_ARRAY_TILE = "mekanism.common.tile.qio.TileEntityQIODriveArray";
+    private static final int DRIVE_CELLS = 12;
 
     @Override
     public String adapterId() {
@@ -122,6 +142,11 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 || resolvePhysicalBlockTarget(context).isEmpty()
                 || !(context.menu() instanceof MekanismTileContainer<?> menu)) return Optional.empty();
         var tile = menu.getTileEntity();
+        if (isDriveArrayMenu(context)) {
+            var description = describeSlots(menu, context.player().getInventory(), tile,
+                    ((TileEntityQIODriveArray) tile).getDriveSlots(), false);
+            return description.isPresent() ? description : shapeFailed();
+        }
         List<IInventorySlot> owned = new ArrayList<>();
         if (tile.supportsUpgrades()) {
             if (tile.getComponent() == null) return shapeFailed();
@@ -145,24 +170,33 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
      *
      * <p>What this checks is identity, not class (Advisor M-4): every non-player slot
      * must be an {@code InventoryContainerSlot} whose backing cell is one of the
-     * tile's own cells, by identity, and no owned cell may repeat in the tile's list
-     * (two menu slots backed by the same owned cell are not rejected). The slot and
-     * backing classes are not checked; the role comes from the backing class hierarchy, and
-     * from {@code ContainerSlotType} for an unknown class. Item and count come from
-     * the real cells and the target from the tile, so on a same-shape changed build
-     * the role is the only value that can be miswritten.</p>
+     * tile's own cells, by identity, and no owned cell may repeat in the tile's list.
+     * The Drive Array also requires the exact native slot classes and one wrapper for
+     * each indexed cell. For the other menus, the role comes from the backing class
+     * hierarchy and from {@code ContainerSlotType} for an unknown class. Item and
+     * count come from the real cells and the target from the tile.</p>
      */
     static Optional<MenuPhysicalBacking.Description> describeSlots(AbstractContainerMenu menu,
-            Container playerInventory, Object owner, List<IInventorySlot> owned, boolean digitalMiner) {
-        if (owned == null || owned.isEmpty() || owned.size() > MenuInventoryLimits.MAX_BACKING_OBJECTS
+            Container playerInventory, Object owner, List<? extends IInventorySlot> owned, boolean digitalMiner) {
+        if (owner == null || owned == null || owned.isEmpty() || owned.size() > MenuInventoryLimits.MAX_BACKING_OBJECTS
                 || menu.slots.size() > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) return Optional.empty();
+        boolean driveArray = hasName(owner.getClass(), QIO_DRIVE_ARRAY_TILE);
+        if (driveArray && (owned.size() != DRIVE_CELLS || !isDriveArrayFamily(menu.getClass(), owner.getClass()))) {
+            return Optional.empty();
+        }
         List<MenuPhysicalBacking.Backing> backings = new ArrayList<>();
         IdentityHashMap<IInventorySlot, Boolean> ownedIdentities = new IdentityHashMap<>();
-        for (IInventorySlot cell : owned) {
+        for (int index = 0; index < owned.size(); index++) {
+            IInventorySlot cell = owned.get(index);
+            if (driveArray && (!(cell instanceof QIODriveSlot drive) || cell.getClass() != QIODriveSlot.class
+                    || drive.getKey().holder() != owner || drive.getKey().driveSlot() != index)) {
+                return Optional.empty();
+            }
             if (cell == null || ownedIdentities.put(cell, true) != null) return Optional.empty();
             backings.add(new MenuPhysicalBacking.Backing(cell, 1, ignored -> cell.getStack()));
         }
         boolean personalStorage = isPersonalStorageTile(owner);
+        var wrappedDrives = new IdentityHashMap<IInventorySlot, Boolean>();
         List<MenuPhysicalBacking.DeclaredSlot> slots = new ArrayList<>();
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
@@ -172,13 +206,18 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
             } else if (slot instanceof InventoryContainerSlot inventorySlot) {
                 IInventorySlot cell = inventorySlot.getInventorySlot();
                 if (!ownedIdentities.containsKey(cell)) return Optional.empty();
-                InventorySlotRole role = classifyInventorySlot(digitalMiner, personalStorage, inventorySlot);
+                if (driveArray && (!isDriveWrapper(inventorySlot) || wrappedDrives.put(cell, true) != null)) {
+                    return Optional.empty();
+                }
+                InventorySlotRole role = driveArray ? InventorySlotRole.STORAGE
+                        : classifyInventorySlot(digitalMiner, personalStorage, inventorySlot);
                 slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, role,
                         Optional.of(new MenuSlotAccess(cell, 0, cell::getStack))));
             } else {
                 return Optional.empty();
             }
         }
+        if (driveArray && wrappedDrives.size() != DRIVE_CELLS) return Optional.empty();
         return Optional.of(new MenuPhysicalBacking.Description(owner, backings, slots, true));
     }
 
@@ -206,6 +245,12 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
         }
         if (!(slot instanceof InventoryContainerSlot mekanismSlot)) {
             return InventorySlotRole.UNKNOWN;
+        }
+        if (isDriveArrayMenu(context)) {
+            var tile = (TileEntityQIODriveArray) ((MekanismTileContainer<?>) context.menu()).getTileEntity();
+            return isDriveWrapper(mekanismSlot)
+                    && tile.getDriveSlots().stream().anyMatch(cell -> cell == mekanismSlot.getInventorySlot())
+                    ? InventorySlotRole.STORAGE : InventorySlotRole.UNKNOWN;
         }
         return classifyInventorySlot(context, mekanismSlot);
     }
@@ -309,6 +354,7 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 && (tileType == TileEntityEnrichmentChamber.class
                 || tileType == TileEntityEnergizedSmelter.class
                 || tileType == TileEntityCrusher.class)) return true;
+        if (isDriveArrayFamily(menuType, tileType)) return true;
         if (menuType.getSuperclass() == MekanismTileContainer.class
                 && hasName(menuType.getEnclosingClass(), BUILDER_MENU_ENCLOSING_CLASS)
                 && isBuilderMenuTile(tileType)) return true;
@@ -328,6 +374,156 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
         return isSupportedMenuFamily(menuType, tileType)
                 ? AdapterMatch.SUPPORTED
                 : AdapterMatch.AMBIGUOUS;
+    }
+
+    private static boolean isDriveArrayFamily(Class<?> menuType, Class<?> tileType) {
+        return hasName(tileType, QIO_DRIVE_ARRAY_TILE)
+                && menuType.getSuperclass() == MekanismTileContainer.class
+                && hasName(menuType, BUILDER_MENU_ENCLOSING_CLASS + "$1")
+                && hasName(menuType.getEnclosingClass(), BUILDER_MENU_ENCLOSING_CLASS);
+    }
+
+    private static boolean isDriveArrayMenu(MenuAdapterContext context) {
+        return context != null && context.menu() instanceof MekanismTileContainer<?> menu
+                && menu.getTileEntity() != null
+                && isDriveArrayFamily(menu.getClass(), menu.getTileEntity().getClass());
+    }
+
+    private static boolean isDriveWrapper(InventoryContainerSlot slot) {
+        return slot.getClass() == InventoryContainerSlot.class && slot.getSlotType() == ContainerSlotType.NORMAL;
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureActionGuard(MenuAdapterContext context) {
+        if (!isDriveArrayMenu(context)) return Optional.empty();
+        long commandMark = CommandEntryCount.count();
+        boolean startedOutsideCommand = !CommandPresence.inCommand();
+        return Optional.of(() -> startedOutsideCommand && !CommandPresence.inCommand()
+                && CommandEntryCount.count() == commandMark);
+    }
+
+    @Override
+    public Optional<Supplier<Optional<StackTransition>>> captureStackTransition(
+            MenuAdapterContext context, int clickedIndex, ClickType clickType) {
+        if (!isDriveArrayMenu(context) || context.player() == null || context.player().containerMenu != context.menu()
+                || (clickType != ClickType.PICKUP && clickType != ClickType.QUICK_MOVE)
+                || clickedIndex < 0 || clickedIndex >= context.menu().slots.size()) return Optional.empty();
+        var menu = (MekanismTileContainer<?>) context.menu();
+        var tile = (TileEntityQIODriveArray) menu.getTileEntity();
+        var clicked = menu.getSlot(clickedIndex);
+        Inventory inventory = context.player().getInventory();
+        var cells = List.copyOf(tile.getDriveSlots());
+        if (cells.size() != DRIVE_CELLS) return Optional.empty();
+        int clickedDrive = clicked instanceof InventoryContainerSlot wrapped && isDriveWrapper(wrapped)
+                && wrapped.getInventorySlot() instanceof QIODriveSlot drive ? drive.getKey().driveSlot() : -1;
+        if (clickedDrive >= 0 && (clickedDrive >= cells.size()
+                || cells.get(clickedDrive) != ((InventoryContainerSlot) clicked).getInventorySlot())) {
+            return Optional.empty();
+        }
+        boolean pickup = clickType == ClickType.PICKUP;
+        int clickedPlayerSlot = !pickup && clicked.container == inventory ? clicked.getContainerSlot() : -1;
+        if (clickedDrive < 0 && (clickedPlayerSlot < 0 || clickedPlayerSlot >= inventory.getContainerSize())) {
+            return Optional.empty();
+        }
+
+        ItemStack liveDrive = clickedDrive < 0 ? ItemStack.EMPTY : cells.get(clickedDrive).getStack();
+        var playerBefore = new ArrayList<ItemStack>(inventory.getContainerSize());
+        for (int index = 0; index < inventory.getContainerSize(); index++) {
+            playerBefore.add(inventory.getItem(index).copy());
+        }
+        var liveDrives = cells.stream().map(QIODriveSlot::getStack).toList();
+        var previous = new DriveClick(liveDrives.stream().map(ItemStack::copy).toList(), liveDrives,
+                playerBefore, menu.getCarried().copy());
+        // BasicInventorySlot copies the saved stack and then shrinks the original to zero.
+        // Keep its live component map before ItemStack starts treating that stack as empty.
+        DataComponentMap originalComponents = liveDrive.getComponents();
+        return Optional.of(() -> {
+            if (context.player().containerMenu != menu || menu.getSlot(clickedIndex) != clicked
+                    || tile.getDriveSlots().size() != cells.size()) return Optional.empty();
+            for (int index = 0; index < cells.size(); index++) {
+                if (cells.get(index) != tile.getDriveSlots().get(index)) return Optional.empty();
+            }
+            return previous.transition(cells, inventory, menu.getCarried(),
+                    clickedDrive, clickedPlayerSlot, pickup, originalComponents);
+        });
+    }
+
+    private record DriveClick(List<ItemStack> drives, List<ItemStack> liveDrives,
+                              List<ItemStack> player, ItemStack cursor) {
+        Optional<StackTransition> transition(List<QIODriveSlot> cells, Inventory inventory, ItemStack carried,
+                int clickedDrive, int clickedPlayerSlot, boolean pickup, DataComponentMap originalComponents) {
+            int changedDrive = -1;
+            for (int index = 0; index < cells.size(); index++) {
+                ItemStack old = drives.get(index);
+                ItemStack current = cells.get(index).getStack();
+                if (ItemStack.matches(old, current) && (old.isEmpty() || liveDrives.get(index) == current)) continue;
+                if (changedDrive >= 0) return Optional.empty();
+                changedDrive = index;
+            }
+            if (changedDrive < 0 || (clickedDrive >= 0 && changedDrive != clickedDrive)) return Optional.empty();
+            int changedPlayerSlot = -1;
+            if (player.size() != inventory.getContainerSize()) return Optional.empty();
+            for (int index = 0; index < player.size(); index++) {
+                if (ItemStack.matches(player.get(index), inventory.getItem(index))) continue;
+                if (pickup || changedPlayerSlot >= 0) return Optional.empty();
+                changedPlayerSlot = index;
+            }
+            if (!pickup && (changedPlayerSlot < 0 || !ItemStack.matches(cursor, carried))) return Optional.empty();
+
+            ItemStack oldDrive = drives.get(changedDrive);
+            ItemStack newDrive = cells.get(changedDrive).getStack();
+            if (clickedDrive >= 0 && isSingleDrive(oldDrive) && newDrive.isEmpty()) {
+                ItemStack received = pickup ? carried : inventory.getItem(changedPlayerSlot);
+                boolean receiverWasEmpty = pickup ? cursor.isEmpty() : player.get(changedPlayerSlot).isEmpty();
+                // A save mutates the original backing stack before the manual extraction copies it.
+                // The recipient must match that very stack after the save, including all component values.
+                if (receiverWasEmpty && isSingleDrive(received) && originalComponents.equals(received.getComponents())
+                        && sameDriveOutsideSave(oldDrive, received, true)) {
+                    return proven(PreviousCustody.DEVICE, oldDrive, received);
+                }
+            } else if (oldDrive.isEmpty() && isSingleDrive(newDrive)) {
+                ItemStack source = pickup ? cursor : player.get(changedPlayerSlot);
+                boolean sourceEmptied = pickup ? carried.isEmpty()
+                        : changedPlayerSlot == clickedPlayerSlot && inventory.getItem(changedPlayerSlot).isEmpty();
+                // Mounting reconstructs metadata from the unchanged saved contents of the receiving drive.
+                if (sourceEmptied && isSingleDrive(source) && sameDriveOutsideSave(source, newDrive, false)
+                        && hasRecomputedMetadata(newDrive)) {
+                    return proven(pickup ? PreviousCustody.CURSOR : PreviousCustody.PLAYER, source, newDrive);
+                }
+            }
+            return Optional.empty();
+        }
+    }
+
+    private static boolean isSingleDrive(ItemStack stack) {
+        return stack.getCount() == 1 && stack.getItem() instanceof IQIODriveItem;
+    }
+
+    private static boolean sameDriveOutsideSave(ItemStack previous, ItemStack received, boolean withdrawal) {
+        ItemStack expected = previous.copy();
+        expected.set(MekanismDataComponents.DRIVE_METADATA, received.get(MekanismDataComponents.DRIVE_METADATA));
+        if (withdrawal) {
+            expected.set(MekanismDataComponents.DRIVE_CONTENTS, received.get(MekanismDataComponents.DRIVE_CONTENTS));
+        }
+        return ItemStack.matches(expected, received);
+    }
+
+    private static boolean hasRecomputedMetadata(ItemStack received) {
+        var contents = received.getOrDefault(MekanismDataComponents.DRIVE_CONTENTS, DriveContents.EMPTY);
+        var resolved = new HashMap<HashedItem, Long>();
+        for (var entry : contents.namedItemMap().object2LongEntrySet()) {
+            var item = QIOGlobalItemLookup.INSTANCE.getTypeByUUID(entry.getKey());
+            if (item != null) resolved.put(item, entry.getLongValue());
+        }
+        long count = 0L;
+        for (long quantity : resolved.values()) count = Math.addExact(count, quantity);
+        return new DriveMetadata(count, resolved.size()).equals(received.get(MekanismDataComponents.DRIVE_METADATA));
+    }
+
+    private static Optional<StackTransition> proven(PreviousCustody source, ItemStack previous, ItemStack received) {
+        if (ItemStack.matches(previous, received)) return Optional.empty();
+        return Optional.of(new StackTransition(source, InventoryItemIdentity.of(previous),
+                InventoryItemIdentity.of(received)));
     }
 
     private static boolean isDigitalMinerMenu(MenuAdapterContext context) {

@@ -9,6 +9,7 @@ import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
+import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import org.apache.logging.log4j.LogManager;
@@ -409,6 +410,15 @@ public final class GuardedMenuAdapter implements MenuTransactionAdapter {
     public Optional<BooleanSupplier> captureActionGuard(MenuAdapterContext context) {
         return guarded("menu captureActionGuard", delegate -> delegate.captureActionGuard(context),
                 Optional.<BooleanSupplier>empty()).map(guard -> guardedGuard("menu action guard", guard));
+    }
+
+    @Override
+    public Optional<Supplier<Optional<StackTransition>>> captureStackTransition(
+            MenuAdapterContext context, int clickedSlot, ClickType clickType) {
+        return guarded("menu captureStackTransition",
+                delegate -> delegate.captureStackTransition(context, clickedSlot, clickType),
+                Optional.<Supplier<Optional<StackTransition>>>empty())
+                .map(witness -> () -> guarded("menu stack transition", delegate -> witness.get(), Optional.empty()));
     }
 
     @Override

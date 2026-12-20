@@ -1,12 +1,15 @@
 package io.github.betapetey.eventtrail.inventory.spi;
 
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
+import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** A deterministic owner/provider for one family of inventory menus. */
 public interface MenuTransactionAdapter {
@@ -59,6 +62,20 @@ public interface MenuTransactionAdapter {
     default Optional<BooleanSupplier> captureActionGuard(MenuAdapterContext context) {
         return Optional.empty();
     }
+
+    /**
+     * Captures native evidence of a single item changing components as it moves into or out of STORAGE.
+     * The witness is called after custody capture only when ordinary correlation failed.
+     */
+    default Optional<Supplier<Optional<StackTransition>>> captureStackTransition(
+            MenuAdapterContext context, int clickedSlot, ClickType clickType) {
+        return Optional.empty();
+    }
+
+    enum PreviousCustody { DEVICE, PLAYER, CURSOR }
+
+    /** The two exact identities of one item, before native custody changed and at receipt. */
+    record StackTransition(PreviousCustody source, InventoryItemIdentity previous, InventoryItemIdentity received) {}
 
     /** Exact entity/member producer; never a generic entity-container admission. */
     default boolean usesMovingBackingTarget() { return false; }
