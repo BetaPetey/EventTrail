@@ -189,7 +189,8 @@ public enum AdapterKey {
     FARMERS_DELIGHT(Kind.BRIDGE, "farmersdelight", "Farmer's Delight"),
     /** Draconic Evolution mining drops delivered to the acting player's personal Ender Chest. */
     DRACONIC_ENDER_COLLECTION(Kind.BRIDGE, "draconicevolution", "Draconic Evolution Ender Collection"),
-    DRACONIC_RECEPTACLE(Kind.BRIDGE, "draconicevolution", "Draconic Evolution Dislocator Receptacle");
+    DRACONIC_RECEPTACLE(Kind.BRIDGE, "draconicevolution", "Draconic Evolution Dislocator Receptacle"),
+    MCJTYLIB_MODULE_INSTALL(Kind.BRIDGE, "mcjtylib", "RFTools module installation");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

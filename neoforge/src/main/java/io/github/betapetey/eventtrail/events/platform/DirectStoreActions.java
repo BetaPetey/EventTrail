@@ -394,6 +394,7 @@ public final class DirectStoreActions {
         final String blockName;
         final String blockTranslationKey;
         final boolean useOn;
+        McjtylibModuleInstallActions.Witness moduleInstall;
         final Spills spills = new Spills();
         FrameStore frameStore;
         final long commandAtBegin;
@@ -1128,11 +1129,24 @@ public final class DirectStoreActions {
                     }
                 }
                 boolean stoveHolder = useOn && answer == null && DirectStoreSources.isStoveHolder(blockEntity);
+                BlockState state = level.getBlockState(position);
+                var moduleRoute = useOn && answer == null && position.equals(clicked)
+                        ? McjtylibModuleInstallActions.route(state.getBlock(), blockEntity) : null;
+                McjtylibModuleInstallActions.Witness moduleInstall = null;
+                if (moduleRoute != null && hand == InteractionHand.MAIN_HAND && !player.isShiftKeyDown()
+                        && !player.getMainHandItem().isEmpty()) {
+                    moduleInstall = McjtylibModuleInstallActions.capture(
+                            moduleRoute, player, level, position, state.getBlock(), blockEntity, inventory);
+                    if (moduleInstall == null) {
+                        DirectStoreClaims.endWatch(claims);
+                        return null;
+                    }
+                }
                 DirectStoreSources.Layout layout = null;
                 List<DirectStoreSources.Reading> before = null;
                 if (answer == null) {
                     // A bare cloth has no holder yet: Create makes it during the use, and the hook reads it there.
-                    if (!bareCloth && rotor == null && !stoveHolder) {
+                    if (!bareCloth && rotor == null && !stoveHolder && moduleInstall == null) {
                         layout = DirectStoreSources.cachedLayout(blockEntity.getClass(), BlockEntity.class);
                         if (layout.refused()) {
                             DirectStoreClaims.endWatch(claims);
@@ -1141,8 +1155,8 @@ public final class DirectStoreActions {
                         before = DirectStoreSources.read(blockEntity, layout);
                     }
                 }
-                Map<InventoryItemIdentity, Long> playerBefore = playerTotals(inventory);
-                BlockState state = level.getBlockState(position);
+                Map<InventoryItemIdentity, Long> playerBefore =
+                        moduleInstall == null ? playerTotals(inventory) : Map.of();
                 ContainerTarget nativeTarget = ContainerTarget.block(level.dimension().location().toString(),
                         position, state.getBlock().getName().getString(), BackingContextKind.WORLD_BLOCK,
                         level.dimension().location() + "|" + position.getX() + "," + position.getY() + ","
@@ -1166,6 +1180,7 @@ public final class DirectStoreActions {
                 watch.rotor = rotor;
                 watch.chickenNestCommandAtBegin = commandActiveAtBegin && useOn && answer == null
                         && DirectStoreSources.chickenNestHolder(blockEntity);
+                watch.moduleInstall = moduleInstall;
                 if (stoveHolder) {
                     watch.stove = new StovePlacement(hand, DirectStoreSources.stoveStore(watch.block, blockEntity));
                 }
@@ -1400,8 +1415,8 @@ public final class DirectStoreActions {
                 evidence = new ScopeEvidence(evidence.foreign(), false, evidence.itemRows(),
                         evidence.blockRows(), evidence.bridgeOwned(), evidence.otherBlockChange());
             }
-            ScopeEvidence accepted = acceptSpill(watch.useOn, watch.answer == null, watch.level, watch.position,
-                    evidence, watch.spills);
+            ScopeEvidence accepted = acceptSpill(watch.useOn, watch.answer == null && watch.moduleInstall == null,
+                    watch.level, watch.position, evidence, watch.spills);
             watch.spillAccepted = accepted != evidence;
             evidence = accepted;
             refusal = scopeGuards(claimed, evidence);
@@ -1547,7 +1562,16 @@ public final class DirectStoreActions {
                 || DirectStoreSources.chickenNestHolder(watch.blockEntity));
         List<PhysicalInventoryActionCorrelator.Transfer> transfers;
         List<DestroyedPart> destroyed;
-        if (watch.rotor != null) {
+        if (watch.moduleInstall != null) {
+            try {
+                var transfer = watch.moduleInstall.transfer();
+                if (transfer == null) return Refusal.UNPROVEN_STORE;
+                transfers = List.of(transfer);
+                destroyed = List.of();
+            } catch (IllegalAccessException unreadable) {
+                return Refusal.UNREADABLE;
+            }
+        } else if (watch.rotor != null) {
             if (watch.spillAccepted) return Refusal.ITEM_DROPPED;
             transfers = List.of(watch.rotor.transfer());
             destroyed = List.of();
@@ -1688,6 +1712,10 @@ public final class DirectStoreActions {
             return Refusal.BLOCK_CHANGED;
         }
         if (altarCommandTainted(watch)) return refuseAltarCommand();
+        if (watch.moduleInstall != null && watch.moduleInstall.commandTainted(watch.commandAtBegin)) {
+            UniversalContainerTracker.reportUnattributableAction(null, "RFTools module install during command");
+            return Refusal.BLOCK_CHANGED;
+        }
         if (watch.frameStore != null && frameCommandTainted(watch)) {
             UniversalContainerTracker.reportUnattributableAction(null,
                     watch.useOn ? "FastItemFrames put during command" : "FastItemFrames take during command");

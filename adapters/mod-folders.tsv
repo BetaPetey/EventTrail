@@ -26,6 +26,7 @@ io.github.betapetey.eventtrail.events.parts.EnderIoPartSlots	enderio	enderio	sup
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartReader	integrated	integrateddynamics	part-reader
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartSlots	integrated	integrateddynamics	support
+io.github.betapetey.eventtrail.events.platform.McjtylibModuleInstallActions	mcjtylib	mcjtylib	support
 io.github.betapetey.eventtrail.events.platform.SupplementariesPickupAuditBridge	supplementaries	supplementaries	support
 io.github.betapetey.eventtrail.events.reliquifiedtwilightforest.ReliquifiedSlotClickProof	reliquifiedtwilightforest	reliquified_twilight_forest	support
 io.github.betapetey.eventtrail.events.snowrealmagic.SnowRealMagicCoveredBreak	snowrealmagic	snowrealmagic	support
@@ -311,6 +312,7 @@ io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalCurrentPacketM
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalMenuMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalPacketMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.mantle.MantleLecternBookMixin	mantle	mantle	mixin
+io.github.betapetey.eventtrail.mixin.mcjtylib.McjtylibModuleInstallMixin	mcjtylib	mcjtylib	mixin
 io.github.betapetey.eventtrail.mixin.mekanism.MekanismMeltdownMixin	mekanism	mekanism	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierBlockMixin	mynethersdelight	mynethersdelight	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierEntityMixin	mynethersdelight	mynethersdelight	mixin

@@ -394,6 +394,24 @@ public final class PlayerActionScopes {
                                   BlockHitResult hit);
     }
 
+    /** Observes the one native install invoked after BaseBlock accepts the held module for the clicked device. */
+    public static boolean observeModuleInstall(Player actor, ItemStack stack, InteractionHand hand, BlockPos position,
+            int first, int last, BooleanSupplier original) throws IllegalAccessException {
+        Open open = active();
+        DirectStoreActions.Watch watch = open == null ? null : open.directStore;
+        if (watch == null || watch.moduleInstall == null || actor != watch.player || !watch.clicked.equals(position)) {
+            return original.getAsBoolean();
+        }
+        ServerPlayer admitted = useOnPlayerAt(watch.level, position);
+        if (admitted == null && McjtylibModuleInstallActions.commandActive()) {
+            // Observe this transition only to report a gap for command custody in an otherwise matching click.
+            admitted = useOnPlayerAt(open.frame, watch.player, watch.level, position,
+                    () -> ExplosionRemovalAudit.removingBlocksNow(watch.level), () -> actor.level() == watch.level);
+        }
+        return actor == admitted ? watch.moduleInstall.observe(stack, hand, first, last, original)
+                : original.getAsBoolean();
+    }
+
     /** Observes rotor and altar custody around the server game mode's exact call in the packet's own use scope. */
     public static ItemInteractionResult observeRotorBlockUse(BlockState state, ItemStack stack, Level level,
             Player actor, InteractionHand hand, BlockHitResult hit, BlockItemUse original) {

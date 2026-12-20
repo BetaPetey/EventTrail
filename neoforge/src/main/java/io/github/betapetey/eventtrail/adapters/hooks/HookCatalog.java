@@ -460,6 +460,7 @@ public final class HookCatalog {
                 "draconicevolution.DraconicEnderCollectionMixin",
                 "draconicevolution.DraconicEnderCollectionReceiptMixin");
         one(rows, AdapterKey.DRACONIC_RECEPTACLE, "draconicevolution.DraconicReceptacleMixin");
+        one(rows, AdapterKey.MCJTYLIB_MODULE_INSTALL, "mcjtylib.McjtylibModuleInstallMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
             if (byClass.put(row.hookClass(), row) != null) {
