@@ -18,6 +18,7 @@ import io.github.betapetey.eventtrail.inventory.adapters.StandardPhysicalMenuAda
 import io.github.betapetey.eventtrail.inventory.core.EntityBackingGuard;
 import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
 import io.github.betapetey.eventtrail.inventory.adapters.VanillaEnderChestMenuAdapter;
+import io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystoneModifierMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.action.AuthoritativeTransactionCollector;
 import io.github.betapetey.eventtrail.inventory.action.HeldBackingStacks;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
@@ -1729,7 +1730,7 @@ public final class UniversalContainerTracker {
         if (!io.admitCapture()) return ForcedCloseTake.CAPTURE_REFUSED;
 
         long adapterFailures = GuardedMenuAdapter.failuresOnThisThread();
-        Optional<ContainerTarget> target = io.target(() -> currentPhysicalTarget(player, session));
+        Optional<ContainerTarget> target = io.target(() -> currentForcedCloseTarget(player, session));
         if (target == null || target.isEmpty()) return ForcedCloseTake.TARGET_LOST;
         if (adapterFailedSince(adapterFailures)) return ForcedCloseTake.ADAPTER_FAILED;
 
@@ -1885,6 +1886,8 @@ public final class UniversalContainerTracker {
             return null;
         }
         if (session == null || session.menu != menu) return null;
+        // Keep the last committed take for death cleanup. A dead actor cannot claim a new modifier action.
+        if (adapterKey(session.adapter) == AdapterKey.WAYSTONES_MODIFIERS && !player.isAlive()) return null;
         if (session.actionInProgress) {
             // R2-menu (lead r3, Q2 site 1): a click seen while this session's action is open runs inside that
             // action (the flag is set only just before a token is returned and every end of that token clears it),
@@ -4236,6 +4239,21 @@ public final class UniversalContainerTracker {
                     expected.ownershipMembers().stream().anyMatch(original -> original == member));
     }
 
+    private static Optional<ContainerTarget> currentForcedCloseTarget(ServerPlayer player, Session session) {
+        if (adapterKey(session.adapter) != AdapterKey.WAYSTONES_MODIFIERS || player.isAlive()) {
+            return currentPhysicalTarget(player, session);
+        }
+        try {
+            return WaystoneModifierMenuAdapter.retainedTakeTargetOnDeath(
+                            new MenuAdapterContext(session.menu, player, false))
+                    .filter(target -> sameBackingTarget(session.target, target, session.adapter)
+                            && independentAccess(player, session.adapter, target));
+        } catch (RuntimeException | LinkageError failure) {
+            adapterFailed(session.adapter, SITE_BACKING_REFRESH, failure);
+            return Optional.empty();
+        }
+    }
+
     private static Optional<ContainerTarget> currentPhysicalTarget(ServerPlayer player, Session session) {
         if (player == null || player.containerMenu != session.menu) return Optional.empty();
         if (session.physicalLocation != null) {
@@ -4712,7 +4730,7 @@ public final class UniversalContainerTracker {
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
             this.worldGridCraft = worldGridCraft;
-            // Create package port and Reliquary belt (guardsPhysicalMenuCommandCredit) plus SecurityCraft held items.
+            // Physical stores with command custody gates, plus SecurityCraft held items.
             this.commandSensitiveStorage = session.guardsPhysicalMenuCommandCredit() || session.isSecurityCraftHeldItem();
             this.storageCommandAtCapture = commandSensitiveStorage && CommandPresence.inCommand();
             this.commandAtCapture = CommandPresence.inCommand();
@@ -4853,7 +4871,8 @@ public final class UniversalContainerTracker {
         }
 
         private boolean guardsPhysicalMenuCommandCredit() {
-            return isCreatePackagePort() || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
+            return isCreatePackagePort() || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
+                    || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
         }
 
         private boolean isCreatePackagePort() {

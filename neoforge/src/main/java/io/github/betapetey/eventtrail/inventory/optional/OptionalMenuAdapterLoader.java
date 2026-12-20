@@ -334,7 +334,15 @@ public final class OptionalMenuAdapterLoader {
                             "moze_intel.projecte.network.commands.ShowBagCMD$1$1"),
                     false,
                     "projecte-",
-                    "io.github.betapetey.eventtrail.inventory.adapters.projecte.ProjectEMenuAdapter"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.projecte.ProjectEMenuAdapter"),
+            // The table follows the menu keys' declared order (each key file names the key before it): the newest
+            // menu key, WAYSTONES_MODIFIERS, is last.
+            new AdapterSpec(
+                    AdapterKey.WAYSTONES_MODIFIERS,
+                    "waystones", "Waystones modifiers", "21.1.46", Map.of("balm", "21.0.66"),
+                    "Exact Waystones native Manage Modifiers menu backed by the placed Waystone",
+                    Set.of("net.blay09.mods.waystones.menu.WaystoneModifierMenu"), false,
+                    "waystones-", "io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystoneModifierMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();

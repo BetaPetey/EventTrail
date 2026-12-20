@@ -144,6 +144,7 @@
     "createoreexcavation.CreateOreExcavationExcavatorMixin",
     "createoreexcavation.CreateOreExcavationPlayerPacketMixin",
     "mcjtylib.McjtylibModuleInstallMixin",
+    "waystones.WaystoneModifierPacketMixin",
     "waystones.WaystonesWarpPlateMixin",
     "ecologics.EcologicsPlayerPacketMixin",
     "ecologics.EcologicsPotBlockMixin",

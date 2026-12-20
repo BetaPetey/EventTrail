@@ -159,6 +159,7 @@ io.github.betapetey.eventtrail.inventory.adapters.supplementaries.Supplementarie
 io.github.betapetey.eventtrail.inventory.adapters.tombstone.TombstoneGraveSpec	tombstone	tombstone	support
 io.github.betapetey.eventtrail.inventory.adapters.transferlabels.TransferLabelsRemovals	transferlabels	transfer_labels	support
 io.github.betapetey.eventtrail.inventory.adapters.translocators.TranslocatorsGridActions	translocators	translocators	support
+io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystoneModifierMenuAdapter	waystones	waystones	adapter
 io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystonesWarpPlateActions	waystones	waystones	support
 io.github.betapetey.eventtrail.inventory.adapters.yigd.YigdGraveSpec	yigd	yigd	support
 io.github.betapetey.eventtrail.mixin.Ae2MEStorageMenuMixin	ae2	ae2	mixin
@@ -359,4 +360,5 @@ io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsPlayerPacketMi
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsStorageMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.translocators.TranslocatorsCraftingGridMixin	translocators	translocators	mixin
 io.github.betapetey.eventtrail.mixin.twilightforest.TwilightUncraftingResultSpillMixin	twilightforest	twilightforest	mixin
+io.github.betapetey.eventtrail.mixin.waystones.WaystoneModifierPacketMixin	waystones	waystones	mixin
 io.github.betapetey.eventtrail.mixin.waystones.WaystonesWarpPlateMixin	waystones	waystones	mixin
