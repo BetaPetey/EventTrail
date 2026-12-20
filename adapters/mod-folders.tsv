@@ -221,6 +221,7 @@ io.github.betapetey.eventtrail.mixin.SableSubLevelAuditMixin	sable	sable	mixin
 io.github.betapetey.eventtrail.mixin.SableSubLevelContainerAuditMixin	sable	sable	mixin
 io.github.betapetey.eventtrail.mixin.SophisticatedBackpackBulkPayloadMixin	sophisticated	sophisticatedbackpacks,sophisticatedstoragecreateintegration,sophisticatedstorageinmotion	mixin
 io.github.betapetey.eventtrail.mixin.SophisticatedBackpackFullSlotPayloadMixin	sophisticated	sophisticatedbackpacks,sophisticatedstoragecreateintegration,sophisticatedstorageinmotion	mixin
+io.github.betapetey.eventtrail.mixin.actuallyadditions.ActuallyAdditionsSackPickupMixin	actuallyadditions	actuallyadditions	mixin
 io.github.betapetey.eventtrail.mixin.ae2inplace.AdvAePatternPasteMixin	ae2	advanced_ae	mixin
 io.github.betapetey.eventtrail.mixin.ae2inplace.AdvAeQuantumCrafterPasteMixin	ae2	advanced_ae	mixin
 io.github.betapetey.eventtrail.mixin.ae2inplace.Ae2CraftingUnitUpgradeMixin	ae2	ae2	mixin

@@ -146,6 +146,7 @@
     "mcjtylib.McjtylibModuleInstallMixin",
     "waystones.WaystoneModifierPacketMixin",
     "waystones.WaystonesWarpPlateMixin",
+    "actuallyadditions.ActuallyAdditionsSackPickupMixin",
     "ecologics.EcologicsPlayerPacketMixin",
     "ecologics.EcologicsPotBlockMixin",
     "sgjourney.SgJourneyCoverBlockMixin",

@@ -1,6 +1,8 @@
 package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.EventTrailConfig;
+import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
+import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
@@ -8,19 +10,30 @@ import io.github.betapetey.eventtrail.events.evidence.ItemPickupEvidenceNormaliz
 import io.github.betapetey.eventtrail.events.evidence.ItemPickupEvidenceVerifier;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.event.entity.player.ItemEntityPickupEvent;
+import net.neoforged.neoforge.items.IItemHandler;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * NeoForge 1.21.1 boundary around the one player-inventory insertion in
@@ -32,6 +45,7 @@ public final class NeoForgeItemPickupAuditBridge {
     private static final RateLimitedDiagnosticGate FAILURE_DIAGNOSTICS =
             new RateLimitedDiagnosticGate(60_000L);
     private static final Boundary INACTIVE = new Boundary(null);
+    private static final ThreadLocal<PrePickup> PICKUP_PRE = new ThreadLocal<>();
     /**
      * FU-417: item entities a command tossed through a player's own drop (vanilla /give's overflow). Weak, so a mark
      * never keeps an item alive; each value refers back to its exact key, because Entity.equals compares entity
@@ -193,6 +207,396 @@ public final class NeoForgeItemPickupAuditBridge {
             logFailure("verify item-pickup possession", failure);
         }
     }
+
+    /**
+     * The returned event is the exact instance NeoForge posted for this playerTouch.
+     * Defer receipts until dispatch ends so an artificial event or a later listener
+     * restoring the ground stack cannot lend evidence to this pickup.
+     */
+    public static ItemEntityPickupEvent.Pre observePickupPre(
+            ItemEntity entity, Player player, BooleanSupplier duringCommand,
+            Supplier<ItemEntityPickupEvent.Pre> dispatch) {
+        PrePickup previous = PICKUP_PRE.get();
+        PrePickup attempt = capturePre(entity, player, duringCommand);
+        if (attempt == null && previous == null) return dispatch.get();
+
+        PICKUP_PRE.set(attempt);
+        ItemEntityPickupEvent.Pre event;
+        try {
+            event = dispatch.get();
+        } finally {
+            if (previous == null) PICKUP_PRE.remove();
+            else PICKUP_PRE.set(previous);
+        }
+        if (attempt != null) attempt.publish(event);
+        return event;
+    }
+
+    private static PrePickup capturePre(ItemEntity entity, Player player, BooleanSupplier duringCommand) {
+        try {
+            // Only the Actually Additions Sack opens an attempt; with its key off nothing reads one, so skip the capture.
+            if (!AdapterFailSafe.active(AdapterKey.ACTUALLYADDITIONS)) return null;
+            if (!(player instanceof ServerPlayer serverPlayer)
+                    || !(entity.level() instanceof ServerLevel level)
+                    || !entity.isAlive() || entity.hasPickUpDelay() || serverPlayer.isRemoved()
+                    || duringCommand.getAsBoolean()
+                    || isCommandDelivery(commandTossed(entity), entity.getTarget(), player.getUUID())
+                    || !livePickup(entity, serverPlayer, level)) {
+                return null;
+            }
+
+            ItemStack source = entity.getItem();
+            if (source.isEmpty()) return null;
+            return new PrePickup(entity, serverPlayer, level, source, duringCommand);
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("capture Sack pickup input", failure);
+            return null;
+        }
+    }
+
+    private static boolean livePickup(ItemEntity entity, ServerPlayer player, ServerLevel level) {
+        return entity.level() == level && player.level() == level && level.getServer().isSameThread()
+                && entity.isAddedToLevel() && !entity.isRemoved()
+                && level.getEntity(entity.getUUID()) == entity;
+    }
+
+    /** Only the optional callback opens the store and disposal witnesses. */
+    public static void observeSackCallback(ItemEntityPickupEvent.Pre event, Runnable original) {
+        PrePickup attempt = PICKUP_PRE.get();
+        if (attempt == null) {
+            original.run();
+            return;
+        }
+
+        SackPickup previous = attempt.callback;
+        SackPickup callback = attempt.open(event);
+        attempt.callback = callback;
+        try {
+            original.run();
+            if (callback != null) callback.returned = true;
+        } finally {
+            attempt.callback = previous;
+        }
+    }
+
+    public static void observeSack(ItemEntityPickupEvent.Pre event, Consumer<SackPickup> observation) {
+        PrePickup attempt = PICKUP_PRE.get();
+        SackPickup callback = attempt == null ? null : attempt.callback;
+        if (callback == null || callback.event != event || callback.invalid) return;
+        try {
+            if (attempt.duringCommand.getAsBoolean()) callback.invalid = true;
+            else observation.accept(callback);
+        } catch (RuntimeException | LinkageError failure) {
+            callback.invalid = true;
+            logFailure("observe Sack pickup proof", failure);
+        }
+    }
+
+    private static final class PrePickup {
+        private final ItemEntity entity;
+        private final ServerPlayer player;
+        private final ServerLevel level;
+        private final ItemStack source;
+        private final ItemStack original;
+        private final BooleanSupplier duringCommand;
+        private final long timestamp = System.currentTimeMillis();
+        private final BlockPos position;
+        private final Map<ItemEntityPickupEvent.Pre, SackPickup> callbacks = new IdentityHashMap<>();
+        private SackPickup callback;
+
+        private PrePickup(ItemEntity entity, ServerPlayer player, ServerLevel level, ItemStack source,
+                BooleanSupplier duringCommand) {
+            this.entity = entity;
+            this.player = player;
+            this.level = level;
+            this.source = source;
+            this.duringCommand = duringCommand;
+            original = source.copy();
+            position = entity.blockPosition().immutable();
+        }
+
+        private SackPickup open(ItemEntityPickupEvent.Pre event) {
+            try {
+                if (event.getPlayer() != player || event.getItemEntity() != entity
+                        || callbacks.containsKey(event) || duringCommand.getAsBoolean()
+                        || !livePickup(entity, player, level) || !entity.isAlive()
+                        || entity.hasPickUpDelay() || entity.getItem() != source
+                        || !ItemStack.matches(original, source)) {
+                    return null;
+                }
+                ActorProvenance actor = resolveAuditActor(player);
+                if (actor == null || actor.actorKind() == ActorProvenance.ActorKind.SYNTHETIC_PLAYER) return null;
+                SackPickup opened = new SackPickup(this, event, actor);
+                callbacks.put(event, opened);
+                return opened;
+            } catch (RuntimeException | LinkageError failure) {
+                logFailure("admit Sack pickup callback", failure);
+                return null;
+            }
+        }
+
+        private void publish(ItemEntityPickupEvent.Pre event) {
+            SackPickup proof = callbacks.get(event);
+            if (proof == null || !proof.observedMutation) return;
+            try {
+                if (!proof.returned || !proof.committed || proof.invalid
+                        || entity.getItem() != source || !unchangedOrLaterDecrease(proof.remainder, source)
+                        || !livePickup(entity, player, level)) {
+                    rejectSack("the committed ground remainder changed or was unproved");
+                    return;
+                }
+                if (player.isRemoved() || !NeoForgePlayerProvenance.isAdmittedPlayer(player)
+                        || duringCommand.getAsBoolean()
+                        || isCommandDelivery(commandTossed(entity), entity.getTarget(), player.getUUID())
+                        || !EventTrailConfig.TRACK_ITEM_PICKUPS.get()
+                        || !EventTrailManager.getInstance().admitCapture()) {
+                    return;
+                }
+
+                proof.publishReceipts();
+            } catch (RuntimeException | LinkageError failure) {
+                logFailure("verify Sack pickup proof", failure);
+            }
+        }
+    }
+
+    /** Witnesses from the exact Actually Additions callback, in the order its writes occur. */
+    public static final class SackPickup {
+        private final PrePickup attempt;
+        private final ItemEntityPickupEvent.Pre event;
+        private final ActorProvenance actor;
+        private final List<SackReceipt> receipts = new ArrayList<>();
+        private final Map<IItemHandler, SackReceipt> stores = new IdentityHashMap<>();
+        private ItemStack remainder;
+        private SackReceipt sack;
+        private int nextCell;
+        private ItemStack storeInput = ItemStack.EMPTY;
+        private ItemStack voidInput = ItemStack.EMPTY;
+        private CellRead cell;
+        private CellWrite pendingWrite;
+        private ItemStack beforeChange;
+        private boolean observedMutation;
+        private boolean committed;
+        private boolean returned;
+        private boolean invalid;
+
+        private SackPickup(PrePickup attempt, ItemEntityPickupEvent.Pre event, ActorProvenance actor) {
+            this.attempt = attempt;
+            this.event = event;
+            this.actor = actor;
+            remainder = attempt.original;
+        }
+
+        public void selectSack(ItemStack stack, BooleanSupplier autoInsert, boolean enabled) {
+            clearCell();
+            nextCell = 0;
+            storeInput = ItemStack.EMPTY;
+            voidInput = ItemStack.EMPTY;
+            sack = null;
+            if (!enabled || stack.isEmpty()) return;
+
+            Inventory inventory = attempt.player.getInventory();
+            int found = -1;
+            for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+                if (inventory.getItem(slot) != stack) continue;
+                if (found >= 0 || slot == inventory.selected) return;
+                found = slot;
+            }
+            if (found >= 0) sack = new SackReceipt(found, stack, autoInsert);
+        }
+
+        /** Entered before the mod tests the Void Sack's component-backed filter. */
+        public void inspectVoidFilter(ItemStack stack) {
+            if (sack != null && sack.stack == stack && possessed(sack) && exactSource(attempt.source)) {
+                voidInput = attempt.source.copy();
+            }
+        }
+
+        /** Entered before the normal Sack's filter, with the handler resolved by the mod for this Sack. */
+        public void resolveStore(IItemHandler handler) {
+            if (sack != null && possessed(sack) && exactSource(attempt.source)) {
+                sack.handler = handler;
+                storeInput = attempt.source.copy();
+            }
+        }
+
+        /** The pinned loop reads each actual cell in order, starting at zero, on filter success. */
+        public void readCell(ItemStack stack) {
+            clearCell();
+            int index = nextCell++;
+            if (permitsSource(false) && index < sack.handler.getSlots()
+                    && sack.handler.getStackInSlot(index) == stack) {
+                cell = new CellRead(index, stack, stack.copy());
+            }
+        }
+
+        /** Runs before StackUtil.grow can mutate the occupied cell in place. */
+        public void beforeOccupiedWrite(ItemStack stack, int gain) {
+            observedMutation |= !storeInput.isEmpty();
+            if (cell == null || cell.stack != stack || cell.before.isEmpty() || !permitsSource(false)
+                    || !unchangedCell() || !ItemStack.isSameItemSameComponents(remainder, stack)
+                    || gain <= 0 || gain != Math.min(remainder.getCount(), remainder.getMaxStackSize() - stack.getCount())) {
+                return;
+            }
+            pendingWrite = new CellWrite(cell.index, stack.copyWithCount(stack.getCount() + gain), gain, false);
+        }
+
+        /** Runs on the copy that is passed to setStackInSlot for an empty cell. */
+        public void beforeEmptyWrite(ItemStack source) {
+            observedMutation |= !storeInput.isEmpty();
+            if (cell == null || !cell.before.isEmpty() || !permitsSource(false)
+                    || !exactSource(source) || !unchangedCell()) {
+                return;
+            }
+            pendingWrite = new CellWrite(cell.index, source.copy(), source.getCount(), true);
+        }
+
+        private boolean unchangedCell() {
+            return sack.handler.getStackInSlot(cell.index) == cell.stack
+                    && ItemStack.matches(cell.before, cell.stack);
+        }
+
+        public void beforeSourceChange(ItemStack source, boolean voidSack, boolean zero, int amount) {
+            beforeChange = null;
+            observedMutation |= !(voidSack ? voidInput : storeInput).isEmpty();
+            if (!exactSource(source) || !permitsSource(voidSack)
+                    || (zero ? amount != 0 : amount <= 0 || amount > source.getCount())) {
+                return;
+            }
+            if (!voidSack && (pendingWrite == null || pendingWrite.empty != zero
+                    || pendingWrite.gain != (zero ? source.getCount() : amount)
+                    || !ItemStack.matches(pendingWrite.after, sack.handler.getStackInSlot(pendingWrite.index)))) {
+                return;
+            }
+            beforeChange = source.copy();
+        }
+
+        public void afterSourceChange(ItemStack source, boolean voidSack) {
+            ItemStack before = beforeChange;
+            beforeChange = null;
+            if (before == null || attempt.source != source || attempt.entity.getItem() != source) return;
+
+            ItemStack after = source.copy();
+            CellWrite write = pendingWrite;
+            clearCell();
+            int removed = ItemPickupEvidenceVerifier.sackTransferCount(before, after, voidSack ? 0 : write.gain, voidSack);
+            if (removed <= 0) return;
+
+            if (voidSack) {
+                sack.disposed = true;
+                receipts.add(sack);
+            } else {
+                SackReceipt first = stores.putIfAbsent(sack.handler, sack);
+                if ((first != null && first != sack) || sack.cells.putIfAbsent(write.index, write) != null) {
+                    invalid = true;
+                    return;
+                }
+                if (first == null) receipts.add(sack);
+            }
+            sack.amount += removed;
+            remainder = after;
+        }
+
+        public void commit(ItemEntity entity, ItemStack source) {
+            // The same exact commit seen again changes nothing; only a different entity or source invalidates.
+            if (entity == attempt.entity && exactSource(source)) committed = true;
+            else invalid = true;
+        }
+
+        private void clearCell() {
+            cell = null;
+            pendingWrite = null;
+            beforeChange = null;
+        }
+
+        private boolean possessed(SackReceipt receipt) {
+            Inventory inventory = attempt.player.getInventory();
+            return receipt.slot >= 0 && receipt.slot < inventory.getContainerSize()
+                    && receipt.slot != inventory.selected && inventory.getItem(receipt.slot) == receipt.stack
+                    && ItemStack.matches(receipt.snapshot, receipt.stack) && receipt.autoInsert.getAsBoolean();
+        }
+
+        private boolean exactSource(ItemStack source) {
+            return source == attempt.source && attempt.entity.getItem() == source
+                    && ItemStack.matches(remainder, source);
+        }
+
+        private boolean permitsSource(boolean disposing) {
+            if (committed || sack == null || !possessed(sack) || remainder.isEmpty()
+                    || !exactSource(attempt.source)) {
+                return false;
+            }
+            ItemStack filterInput = disposing ? voidInput : storeInput;
+            return (disposing == (sack.handler == null)) && !filterInput.isEmpty()
+                    && ItemStack.isSameItemSameComponents(filterInput, remainder);
+        }
+
+        private void publishReceipts() {
+            int witnessed = receipts.stream().mapToInt(sackReceipt -> sackReceipt.amount).sum();
+            ItemStack accepted = ItemPickupEvidenceVerifier.acceptedStack(attempt.original, remainder);
+            if (witnessed == 0 || witnessed != accepted.getCount()) {
+                rejectSack("the source loss did not match the observed writes");
+                return;
+            }
+
+            for (SackReceipt receipt : receipts) {
+                if (!possessed(receipt) || !receipt.verifiedCells()) {
+                    rejectSack("the Sack or its witnessed cells changed after the write");
+                    continue;
+                }
+                ItemPickupEvidenceVerifier.verifySackReceipt(attempt.timestamp, attempt.entity.getUUID(), actor,
+                                attempt.level.dimension().location(), attempt.position, accepted, receipt.amount,
+                                receipt.disposed)
+                        .map(evidence -> ItemPickupEvidenceNormalizer.toAuditRecord(
+                                evidence, EventTrailManager.getInstance().canAcceptAuditWrite()))
+                        .ifPresent(entry -> EventTrailManager.getInstance().log(entry));
+            }
+        }
+    }
+
+    /**
+     * The ground stack after dispatch is the proven remainder, or the same item and components with fewer items
+     * because a later, independent listener took some. The Sack's own writes were proved at commit; a later
+     * decrease can lend them nothing, and any increase, swap or component change stays refused.
+     */
+    private static boolean unchangedOrLaterDecrease(ItemStack proven, ItemStack current) {
+        return ItemStack.matches(proven, current)
+                || (!current.isEmpty() && ItemStack.isSameItemSameComponents(proven, current)
+                && current.getCount() < proven.getCount());
+    }
+
+    private static void rejectSack(String reason) {
+        FAILURE_DIAGNOSTICS.acquire().ifPresent(emission ->
+                LOGGER.warn("Could not reconcile Sack pickup proof ({}); suppressed {} similar pickup failure(s)", reason,
+                        emission.suppressedSinceLastEmission()));
+    }
+
+    private static final class SackReceipt {
+        private final int slot;
+        private final ItemStack stack;
+        private final ItemStack snapshot;
+        private final BooleanSupplier autoInsert;
+        private final Map<Integer, CellWrite> cells = new LinkedHashMap<>();
+        private IItemHandler handler;
+        private int amount;
+        private boolean disposed;
+
+        private SackReceipt(int slot, ItemStack stack, BooleanSupplier autoInsert) {
+            this.slot = slot;
+            this.stack = stack;
+            snapshot = stack.copy();
+            this.autoInsert = autoInsert;
+        }
+
+        private boolean verifiedCells() {
+            if (disposed) return handler == null && cells.isEmpty();
+            return handler != null && !cells.isEmpty() && cells.values().stream().allMatch(cell ->
+                    ItemStack.matches(cell.after, handler.getStackInSlot(cell.index)));
+        }
+    }
+
+    private record CellRead(int index, ItemStack stack, ItemStack before) {}
+    private record CellWrite(int index, ItemStack after, int gain, boolean empty) {}
 
     static long exactPossessionCount(Inventory inventory, ItemStack identity) {
         if (inventory == null || identity == null || identity.isEmpty()) return 0L;

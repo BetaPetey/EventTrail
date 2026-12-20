@@ -7,7 +7,7 @@ import net.minecraft.world.item.ItemStack;
 import java.util.Objects;
 import java.util.UUID;
 
-/** Immutable proof that one exact stack entered a player's accountable inventory. */
+/** Immutable proof that the player picked up an exact stack from a ground item entity. */
 public record CommittedItemPickupEvidence(
         long timestamp,
         UUID itemEntityId,
@@ -42,6 +42,8 @@ public record CommittedItemPickupEvidence(
     }
 
     public enum ProofKind {
-        PLAYER_INVENTORY_NET_GAIN
+        PLAYER_INVENTORY_NET_GAIN,
+        SACK_STORAGE_GAIN,
+        SACK_FILTER_DISPOSAL
     }
 }

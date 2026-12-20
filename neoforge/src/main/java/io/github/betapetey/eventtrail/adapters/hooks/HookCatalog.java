@@ -462,6 +462,8 @@ public final class HookCatalog {
                 "draconicevolution.DraconicEnderCollectionReceiptMixin");
         one(rows, AdapterKey.DRACONIC_RECEPTACLE, "draconicevolution.DraconicReceptacleMixin");
         one(rows, AdapterKey.MCJTYLIB_MODULE_INSTALL, "mcjtylib.McjtylibModuleInstallMixin");
+        // Actually Additions: the Traveler's Sack's ground pickup (row actuallyadditions#5).
+        one(rows, AdapterKey.ACTUALLYADDITIONS, "actuallyadditions.ActuallyAdditionsSackPickupMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
             if (byClass.put(row.hookClass(), row) != null) {
