@@ -7,11 +7,14 @@ import io.github.betapetey.eventtrail.mixin.CompoundContainerAccessor;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
@@ -75,6 +78,14 @@ public final class WholeMenuPhysicalTargetResolver {
     private static final int COOKING_POT_BOWL = 7;
     private static final int COOKING_POT_RESULT = 8;
     private static final int COOKING_POT_FIRST_PLAYER_SLOT = 9;
+    private static final String CATACLYSM_MINISTROSITY_ENTITY =
+            "com.github.L_Ender.cataclysm.entity.Pet.Netherite_Ministrosity_Entity";
+    private static final String CATACLYSM_MINISTROSITY_MENU = "com.github.L_Ender.cataclysm.inventory.MinistrostiyMenu";
+    private static final String CATACLYSM_MINISTROSITY_SLOT = "com.github.L_Ender.cataclysm.inventory.MinistrositySlot";
+    private static final ResourceLocation CATACLYSM_MINISTROSITY_ID =
+            ResourceLocation.fromNamespaceAndPath("cataclysm", "netherite_ministrosity");
+    private static final int MINISTROSITY_FIRST_CELL = 2;
+    private static final int MINISTROSITY_VISIBLE_CELLS = 15;
 
     private WholeMenuPhysicalTargetResolver() {}
 
@@ -84,6 +95,10 @@ public final class WholeMenuPhysicalTargetResolver {
 
     public static boolean isCookingPotMenu(AbstractContainerMenu menu) {
         return menu != null && menu.getClass().getName().equals(COOKING_POT_MENU);
+    }
+
+    public static boolean isCataclysmMinistrosityMenu(AbstractContainerMenu menu) {
+        return menu != null && menu.getClass().getName().equals(CATACLYSM_MINISTROSITY_MENU);
     }
 
     public static Optional<ResolvedTarget> resolve(
@@ -322,6 +337,12 @@ public final class WholeMenuPhysicalTargetResolver {
             BlockPos position = entity.blockPosition().immutable();
             if (uuid == null || entity.level() != level || entity.isRemoved() || !entity.isAlive()
                     || !level.hasChunkAt(position) || serverLevel.getEntity(uuid) != entity) return Optional.empty();
+            if (isCataclysmMinistrosityMenu(menu)
+                    || entity.getClass().getName().equals(CATACLYSM_MINISTROSITY_ENTITY)) {
+                return describeCataclysmMinistrosity(menu, playerInventory, entity, failureReporter)
+                        .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
+                                ContainerTarget.entityKey(uuid), BackingContextKind.ENTITY_BOUND, owned));
+            }
             Container store;
             if (entity instanceof ContainerEntity container) {
                 // Reading a vehicle's pending loot can generate its inventory.
@@ -350,6 +371,66 @@ public final class WholeMenuPhysicalTargetResolver {
             failureReporter.accept(failure);
             return Optional.empty();
         }
+    }
+
+    private static Optional<OwnedMenu> describeCataclysmMinistrosity(AbstractContainerMenu menu,
+            Inventory inventory, Entity entity, Consumer<Throwable> failureReporter) throws ReflectiveOperationException {
+        Class<?> menuType = menu.getClass();
+        Class<?> entityType = entity.getClass();
+        if (!isCataclysmMinistrosityMenu(menu) || menuType.getSuperclass() != AbstractContainerMenu.class
+                || !entityType.getName().equals(CATACLYSM_MINISTROSITY_ENTITY)
+                || !CATACLYSM_MINISTROSITY_ID.equals(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()))
+                || !(entity instanceof TamableAnimal pet) || !(inventory.player instanceof ServerPlayer player)
+                || player.getInventory() != inventory || player.containerMenu != menu || player.level() != pet.level()
+                || !pet.isTame() || !player.getUUID().equals(pet.getOwnerUUID())
+                || menu.slots.size() != MINISTROSITY_VISIBLE_CELLS + 36
+                || OwnedBackingProof.readMachineMenuField(menuType, "horse", menu) != pet) {
+            return Optional.empty();
+        }
+        Object store = OwnedBackingProof.readMachineMenuField(entityType, "miniInventory", pet);
+        if (!(store instanceof SimpleContainer inventoryStore) || store.getClass() != SimpleContainer.class
+                || OwnedBackingProof.readMachineMenuField(menuType, "horseContainer", menu) != store
+                || !menu.stillValid(player)) return Optional.empty();
+
+        Slot first = menu.slots.getFirst();
+        if (first == null || !first.getClass().getName().equals(CATACLYSM_MINISTROSITY_SLOT)
+                || first.getClass().getSuperclass() != Slot.class || !nativeSlotAccess(first, false)) return Optional.empty();
+        Class<?> petSlotType = first.getClass();
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot == null || slot.index != i) return Optional.empty();
+            if (i < MINISTROSITY_VISIBLE_CELLS) {
+                if (slot.getClass() != petSlotType || slot.container != store
+                        || slot.getSlotIndex() != i + MINISTROSITY_FIRST_CELL) return Optional.empty();
+            } else {
+                int playerCell = (i - MINISTROSITY_VISIBLE_CELLS + 9) % 36;
+                if (slot.getClass() != Slot.class || slot.container != inventory || slot.getSlotIndex() != playerCell) {
+                    return Optional.empty();
+                }
+            }
+        }
+
+        var proof = OwnedBackingProof.entityProof(pet, inventoryStore, failureReporter).prove(inventoryStore);
+        if (!proof.accepted() || proof.cells().size() != MINISTROSITY_VISIBLE_CELLS + MINISTROSITY_FIRST_CELL) {
+            return Optional.empty();
+        }
+        // The native menu never exposes the first two cells. Keep their contents out of menu custody snapshots.
+        var cells = proof.cells().subList(MINISTROSITY_FIRST_CELL, proof.cells().size());
+        var leaf = cells.getFirst().leaf();
+        var backing = new MenuPhysicalBacking.Backing(leaf.identity(), cells.size(),
+                index -> leaf.read(cells.get(index).index()));
+        var declared = new ArrayList<MenuPhysicalBacking.DeclaredSlot>(menu.slots.size());
+        for (int i = 0; i < cells.size(); i++) {
+            var cell = cells.get(i);
+            declared.add(new MenuPhysicalBacking.DeclaredSlot(i, menu.slots.get(i), InventorySlotRole.STORAGE,
+                    Optional.of(new MenuSlotAccess(leaf.identity(), i, () -> leaf.read(cell.index())))));
+        }
+        for (int i = cells.size(); i < menu.slots.size(); i++) {
+            declared.add(new MenuPhysicalBacking.DeclaredSlot(i, menu.slots.get(i), InventorySlotRole.PLAYER,
+                    Optional.empty()));
+        }
+        return Optional.of(new OwnedMenu(new MenuPhysicalBacking.Description(
+                pet, List.of(backing), declared, true), cells));
     }
 
     private static boolean boundedMenu(AbstractContainerMenu menu, Inventory inventory, int maximumSlots) {

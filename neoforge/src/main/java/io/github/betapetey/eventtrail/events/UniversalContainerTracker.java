@@ -4940,7 +4940,8 @@ public final class UniversalContainerTracker {
         }
 
         private boolean guardsPhysicalMenuCommandCredit() {
-            return isCreatePackagePort() || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
+            return isCreatePackagePort() || isCataclysmMinistrosity()
+                    || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
                     || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
@@ -4949,6 +4950,12 @@ public final class UniversalContainerTracker {
         private boolean isCreatePackagePort() {
             return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                     && WholeMenuPhysicalTargetResolver.isCreatePackagePortMenu(menu);
+        }
+
+        private boolean isCataclysmMinistrosity() {
+            return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                    && target.backingContextKind() == BackingContextKind.ENTITY_BOUND
+                    && WholeMenuPhysicalTargetResolver.isCataclysmMinistrosityMenu(menu);
         }
 
         private boolean isSecurityCraftHeldItem() {
