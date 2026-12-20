@@ -25,6 +25,7 @@ import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
@@ -56,9 +57,11 @@ import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -198,6 +201,7 @@ public final class PlayerActionScopes {
         /** GF-DIRECTSTORE: the direct-store watch of the clicked block entity, or null. */
         DirectStoreActions.Watch directStore;
         DirectStoreActions.Watch frameBreakStore;
+        QuarkPacking quarkPacking;
         long frameActionCommandCount;
         boolean frameActionInCommand;
         boolean frameDestroyPacket;
@@ -458,6 +462,179 @@ public final class PlayerActionScopes {
             }
         }
         return result;
+    }
+
+    private static final class QuarkPacking {
+        final ShulkerBoxBlockEntity operation;
+        final Container source;
+        final List<ItemStack> moved = new ArrayList<>();
+        boolean invalid;
+        boolean removed;
+        QuarkPackingReceipt receipt;
+
+        QuarkPacking(ShulkerBoxBlockEntity operation, Container source) {
+            this.operation = operation;
+            this.source = source;
+        }
+    }
+
+    private record QuarkPackingReceipt(ItemStack received, ItemStack sample) {
+    }
+
+    /** Starts evidence at Quark's native lookup of the clicked chest, before it reads or clears the slots. */
+    public static BlockEntity observeQuarkPackingSource(Level level, BlockPos position, Player actor,
+            ShulkerBoxBlockEntity operation, Supplier<BlockEntity> lookup) {
+        BlockEntity source = lookup.get();
+        try {
+            Open open = quarkPackingActor(level, position, actor);
+            if (open != null && source instanceof Container container
+                    && container.getContainerSize() == operation.getContainerSize()
+                    && position.equals(source.getBlockPos())
+                    && source.getBlockState() == level.getBlockState(position)
+                    && actor.isShiftKeyDown() && actor.getMainHandItem().is(Items.SHULKER_SHELL)
+                    && actor.getOffhandItem().is(Items.SHULKER_SHELL)) {
+                if (open.quarkPacking == null) open.quarkPacking = new QuarkPacking(operation, container);
+                else open.quarkPacking.invalid = true;
+            }
+        } catch (Throwable failure) {
+            report("Quark packing source", failure);
+        }
+        return source;
+    }
+
+    /** The original clear follows Quark's successful admission and add of that same slot to its output list. */
+    public static void observeQuarkPackingClear(Container source, int slot, ItemStack replacement,
+            ShulkerBoxBlockEntity operation, List<ItemStack> gathered, Runnable clear) {
+        QuarkPacking packing = quarkPacking(active(), operation);
+        if (packing != null) {
+            try {
+                if (source == packing.source && replacement.isEmpty() && slot == packing.moved.size()
+                        && slot < source.getContainerSize() && gathered.size() == slot + 1
+                        && ItemStack.matches(source.getItem(slot), gathered.get(slot))
+                        && operation.canPlaceItemThroughFace(slot, gathered.get(slot), null)) {
+                    packing.moved.add(gathered.get(slot).copy());
+                } else {
+                    packing.invalid = true;
+                }
+            } catch (Throwable failure) {
+                packing.invalid = true;
+                report("Quark packing clear", failure);
+            }
+        }
+        clear.run();
+    }
+
+    /** Bind the source evidence to the fresh scope touch made by the native, no-drops chest removal. */
+    public static boolean observeQuarkPackingRemoval(Level level, BlockPos position, boolean drops, Entity actor,
+            ShulkerBoxBlockEntity operation, List<ItemStack> gathered, BooleanSupplier destroy) {
+        Open open = quarkPackingActor(level, position, actor);
+        QuarkPacking packing = quarkPacking(open, operation);
+        if (packing == null) return destroy.getAsBoolean();
+        PlayerActionScopeFrame.Key key = new PlayerActionScopeFrame.Key(level, position);
+        boolean observe = false;
+        try {
+            observe = !drops && !open.frame.touched(key) && level.getBlockEntity(position) == packing.source
+                    && packing.moved.size() == gathered.size();
+            for (int slot = 0; observe && slot < gathered.size(); slot++) {
+                observe = packing.source.getItem(slot).isEmpty()
+                        && ItemStack.matches(packing.moved.get(slot), gathered.get(slot));
+            }
+        } catch (Throwable failure) {
+            report("Quark packing removal", failure);
+            observe = false;
+        }
+        boolean removed = destroy.getAsBoolean();
+        if (observe && removed && open.frame.touched(key)) packing.removed = true;
+        return removed;
+    }
+
+    /** NeoForge inserts this whole stack by reference into its preferred free slot or the first free main slot. */
+    public static void observeQuarkPackingOffer(Player actor, ItemStack offered, int preferredSlot,
+            ShulkerBoxBlockEntity operation, Runnable give) {
+        BlockPos position = operation.getBlockPos();
+        Level level = actor.level();
+        Open open = quarkPackingActor(level, position, actor);
+        QuarkPacking packing = quarkPacking(open, operation);
+        ItemStack expected = null;
+        int slot = -1;
+        if (packing != null && packing.removed && packing.receipt == null) {
+            try {
+                if (offered.is(Items.SHULKER_BOX) && offered.getCount() == 1 && offered.getMaxStackSize() == 1
+                        && ItemContainerContents.fromItems(packing.moved).equals(offered.get(DataComponents.CONTAINER))
+                        && !hasPackingStack(actor, offered)) {
+                    var inventory = actor.getInventory();
+                    slot = preferredSlot >= 0 && preferredSlot < inventory.items.size()
+                            && inventory.getItem(preferredSlot).isEmpty() ? preferredSlot : inventory.getFreeSlot();
+                    if (slot >= 0) expected = offered.copy();
+                }
+            } catch (Throwable failure) {
+                report("Quark packing offer", failure);
+            }
+        }
+        give.run();
+        if (expected == null) return;
+        try {
+            if (!packing.invalid && open == quarkPackingActor(level, position, actor)
+                    && ItemStack.matches(expected, offered) && actor.getInventory().getItem(slot) == offered) {
+                packing.receipt = new QuarkPackingReceipt(offered, expected);
+            }
+        } catch (Throwable failure) {
+            report("Quark packing receipt", failure);
+        }
+    }
+
+    private static boolean hasPackingStack(Player player, ItemStack offered) {
+        var inventory = player.getInventory();
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            if (inventory.getItem(slot) == offered) return true;
+        }
+        return false;
+    }
+
+    private static PlayerActionScopeGains.Grant quarkPackingGrant(Open open, PlayerActionScopeFrame.Touch touch) {
+        QuarkPacking packing = open.quarkPacking;
+        return packing != null && !packing.invalid && packing.receipt != null
+                ? new PlayerActionScopeGains.Grant(touch, packing.receipt.sample(), 1) : null;
+    }
+
+    /**
+     * The stacks Quark packed, one take per stack at the chest, in slot order. Quark's offer was already proven to hold
+     * exactly these stacks as the received box's contents ({@link #observeQuarkPackingOffer}), so each is the player's
+     * own take; the box row itself stays.
+     */
+    private static List<PlayerActionScopeGains.Grant> quarkPackingStackGrants(Open open, PlayerActionScopeFrame.Touch touch) {
+        QuarkPacking packing = open.quarkPacking;
+        if (packing == null || packing.invalid || packing.receipt == null) return List.of();
+        List<PlayerActionScopeGains.Grant> grants = new ArrayList<>();
+        for (ItemStack stack : packing.moved) {
+            if (stack.isEmpty()) continue;
+            grants.add(new PlayerActionScopeGains.Grant(touch, stack.copyWithCount(1), stack.getCount()));
+        }
+        return grants;
+    }
+
+    private static boolean quarkReceiptStillHeld(Open open) {
+        QuarkPackingReceipt receipt = open.quarkPacking.receipt;
+        return ItemStack.matches(receipt.sample(), receipt.received())
+                && hasPackingStack(open.player, receipt.received());
+    }
+
+    private static Open quarkPackingActor(Level level, BlockPos position, Entity actor) {
+        Open open = active();
+        return open != null && actor == open.player && open.inventoryBefore != null
+                && !open.frame.hadBreakSession() && quarkPackingWithoutCommand(open)
+                && useOnPlayerAt(level, position) == actor ? open : null;
+    }
+
+    private static boolean quarkPackingWithoutCommand(Open open) {
+        return !open.frameActionInCommand && !CommandPresence.inCommand()
+                && open.frameActionCommandCount == CommandEntryCount.count();
+    }
+
+    private static QuarkPacking quarkPacking(Open open, ShulkerBoxBlockEntity operation) {
+        if (open == null) return null;
+        QuarkPacking packing = open.quarkPacking;
+        return packing != null && packing.operation == operation && !packing.invalid ? packing : null;
     }
 
     public static Scope openUse(ServerPlayer player, ServerboundUseItemPacket packet) {
@@ -2404,6 +2581,8 @@ public final class PlayerActionScopes {
         // withdrawal, so the row cap keeps or drops each group whole.
         List<List<AuditRecord>> groups = new ArrayList<>();
         List<PlayerActionScopeGains.Vanished> vanished = new ArrayList<>();
+        PlayerActionScopeGains.Grant packed = null;
+        List<PlayerActionScopeGains.Grant> packedStacks = List.of();
         // GF-SCOPE-TICKET (Advisor fold): each ticket row's own touched position (the touch key's, not the row's
         // AuditLocation, which can differ), for the stamp's written set.
         Map<AuditRecord, BlockPos> rowPositions = open.ticket == null ? null : new IdentityHashMap<>();
@@ -2422,8 +2601,17 @@ public final class PlayerActionScopes {
                     groups.add(List.of(row(open, touch, AuditAction.BLOCK_BREAK, location.get(), touch.before,
                             preimage, null, now)));
                     if (withdrawalCandidate(open, touch)) {
-                        vanished.add(new PlayerActionScopeGains.Vanished(touch, ownItem(touch.before),
-                                stacks(touch.contents)));
+                        // A packed chest is not a loose-gain candidate: its own takes are the packed stacks and the
+                        // box, so the allocator never matches a loose gain to it.
+                        PlayerActionScopeGains.Grant packing =
+                                open.frame.isClicked(touch.key) ? quarkPackingGrant(open, touch) : null;
+                        if (packing == null) {
+                            vanished.add(new PlayerActionScopeGains.Vanished(touch, ownItem(touch.before),
+                                    stacks(touch.contents)));
+                        } else {
+                            packed = packing;
+                            packedStacks = quarkPackingStackGrants(open, touch);
+                        }
                     }
                 }
                 case PLACE -> groups.add(List.of(row(open, touch, AuditAction.BLOCK_PLACE, location.get(),
@@ -2454,8 +2642,10 @@ public final class PlayerActionScopes {
                 for (AuditRecord row : groups.getLast()) rowPositions.put(row, position);
             }
         }
-        groups.addAll(withdrawals(open, vanished, gains, now));
-        groups.addAll(directPickups(open, plan, vanished, gains, now));
+        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> looseGains = packed != null && quarkReceiptStillHeld(open)
+                ? PlayerActionScopeGains.reservePackedReceipt(gains, packed.sample()) : gains;
+        groups.addAll(withdrawals(open, vanished, looseGains, packedStacks, packed, now));
+        groups.addAll(directPickups(open, plan, vanished, looseGains, now));
         // GF-SCOPE-TICKET: a ticket's scopes share its stamp's row limit with its later places.
         int max = rowLimit(MAX_ROWS, open.ticket == null ? -1 : open.ticket.rowsLeft());
         Capped<AuditRecord> capped = capWhole(groups, max);
@@ -2614,9 +2804,16 @@ public final class PlayerActionScopes {
     /** One group of rows per granted withdrawal (review-01 MINOR-9: the cap keeps or drops each grant whole). */
     private static List<List<AuditRecord>> withdrawals(Open open, List<PlayerActionScopeGains.Vanished> vanished,
                                                        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains,
-                                                       long now) {
-        if (vanished.isEmpty() || gains.isEmpty() || !withdrawalsEnabled()) return List.of();
+                                                       List<PlayerActionScopeGains.Grant> packedStacks,
+                                                       PlayerActionScopeGains.Grant packed, long now) {
+        if (packed == null && (vanished.isEmpty() || gains.isEmpty())) return List.of();
+        if (!withdrawalsEnabled()) return List.of();
         List<PlayerActionScopeGains.Grant> grants = PlayerActionScopeGains.allocate(vanished, gains);
+        if (packed != null) {
+            grants = new ArrayList<>(grants);
+            grants.addAll(packedStacks);
+            grants.add(packed);
+        }
         if (grants.isEmpty()) return List.of();
         long sessionId = NEXT_SESSION.incrementAndGet();
         if (sessionId <= 0L) return List.of();

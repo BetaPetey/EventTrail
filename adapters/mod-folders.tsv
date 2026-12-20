@@ -336,6 +336,7 @@ io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageHandlerMixin	poc
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageItemMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageMenuMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStoragePacketMixin	pocketstorage	pocketstorage	mixin
+io.github.betapetey.eventtrail.mixin.quark.QuarkShulkerPackingMixin	quark	quark	mixin
 io.github.betapetey.eventtrail.mixin.quark.QuarkSmartTransferMixin	quark	quark	mixin
 io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedClickEventMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin
 io.github.betapetey.eventtrail.mixin.reliquifiedtwilightforest.ReliquifiedSlotClickHandlerMixin	reliquifiedtwilightforest	reliquified_twilight_forest	mixin

@@ -47,6 +47,17 @@ final class PlayerActionScopeGains {
         return gains;
     }
 
+    /** The proven packed receipt is spent once, leaving every other gain available to the loose allocator. */
+    static Map<InventoryItemIdentity, Gain> reservePackedReceipt(Map<InventoryItemIdentity, Gain> gains, ItemStack box) {
+        InventoryItemIdentity identity = InventoryItemIdentity.of(box);
+        Gain gain = gains.get(identity);
+        if (gain == null) return gains;
+        Map<InventoryItemIdentity, Gain> remaining = new LinkedHashMap<>(gains);
+        if (gain.count() == 1) remaining.remove(identity);
+        else remaining.put(identity, new Gain(gain.sample(), gain.count() - 1));
+        return remaining;
+    }
+
     private static void add(List<ItemStack> stacks, Map<InventoryItemIdentity, long[]> delta,
                             Map<InventoryItemIdentity, ItemStack> samples, int sign) {
         for (ItemStack stack : stacks) {

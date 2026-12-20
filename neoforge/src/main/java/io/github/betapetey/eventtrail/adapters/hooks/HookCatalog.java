@@ -448,6 +448,7 @@ public final class HookCatalog {
         one(rows, AdapterKey.QUARK, "quark.QuarkSmartTransferMixin");
         // Mantle: the take-book payload of a lectern (a direct withdrawal and the player's overflow drop; no menu opens).
         one(rows, MANTLE, "mantle.MantleLecternBookMixin");
+        one(rows, AdapterKey.QUARK, "quark.QuarkShulkerPackingMixin");
         // Twilight Forest: the Uncrafting Table result's shift-click spill.
         one(rows, TWILIGHT_FOREST, "twilightforest.TwilightUncraftingResultSpillMixin");
         one(rows, AdapterKey.WAYSTONES, "waystones.WaystonesWarpPlateMixin");
