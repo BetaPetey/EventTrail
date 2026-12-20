@@ -77,6 +77,7 @@ import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.MenuProvider;
+import net.minecraft.world.Nameable;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HasCustomInventoryScreen;
 import net.minecraft.world.entity.player.Inventory;
@@ -4347,9 +4348,10 @@ public final class UniversalContainerTracker {
                 technicalId = canonicalBlockId(player, pos);
             }
             if (technicalId != null) {
+                String accessLabel = entityBound || usesWhiteOvenBlockLabel(player, pos, technicalId, bound)
+                        ? bound.label() : containerAccessDisplayLabel(player, pos, recent.label);
                 var access = ContainerTarget.block(bound.dimensionId(), bound.accessPosition(),
-                        entityBound ? label : containerAccessDisplayLabel(player, pos, recent.label),
-                        bound.backingContextKind(), bound.stableContextKey());
+                        accessLabel, bound.backingContextKind(), bound.stableContextKey());
                 NeoForgeContainerAccessAuditBridge.observeOpen(player, menu,
                         ContainerAccessTargetSnapshot.from(access, technicalId, STANDARD_PHYSICAL.adapterId()),
                         binding.accessGuard());
@@ -4539,8 +4541,11 @@ public final class UniversalContainerTracker {
                 var current = physicalLocation.orElseThrow().currentTarget();
                 if (current.isEmpty()) return Optional.empty();
                 ContainerTarget projected = current.orElseThrow();
+                String label = !openedByBacking && selection.adapter() == STANDARD_PHYSICAL && adapterLabel.isEmpty()
+                        && usesWhiteOvenBlockLabel(player, accessPos, technicalId, projected)
+                        ? projected.label() : target.label();
                 target = new ContainerTarget(projected.dimensionId(), projected.x(), projected.y(), projected.z(),
-                        target.label(), projected.accessKind(), projected.backingContextKind(), projected.stableContextKey());
+                        label, projected.accessKind(), projected.backingContextKind(), projected.stableContextKey());
             }
             return Optional.of(ContainerAccessTargetSnapshot.from(
                     target, technicalId, selection.adapterId()));
@@ -4581,6 +4586,19 @@ public final class UniversalContainerTracker {
                 .getResourceKey(player.level().getBlockState(pos).getBlock())
                 .map(key -> key.location().toString())
                 .orElse(null);
+    }
+
+    /** Use the transfer label for the same clicked white oven when it has its default name. */
+    private static boolean usesWhiteOvenBlockLabel(ServerPlayer player, BlockPos accessPos,
+            String technicalId, ContainerTarget proven) {
+        if (!"cookingforblockheads:white_oven".equals(technicalId)
+                || proven.backingContextKind() != BackingContextKind.WORLD_BLOCK
+                || !proven.accessPosition().equals(accessPos)) return false;
+        try {
+            return !(player.level().getBlockEntity(accessPos) instanceof Nameable nameable && nameable.hasCustomName());
+        } catch (RuntimeException | LinkageError unavailable) {
+            return false;
+        }
     }
 
     private static String containerAccessDisplayLabel(
