@@ -126,6 +126,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -1900,6 +1901,7 @@ public final class UniversalContainerTracker {
             // throwable. The AE2, Sophisticated Backpacks and Refined Storage brackets do the same (P-1 MINOR-3).
             return null;
         }
+        if (clickType != ClickType.QUICK_CRAFT) session.scannerDrag = null;
         boolean admitted = EventTrailManager.getInstance().admitCapture();
         boolean ghost = admitted && session.ownedSlotRole(clickedSlotIndex) == InventorySlotRole.GHOST_FILTER;
         if (!admitted || ghost) {
@@ -2362,6 +2364,15 @@ public final class UniversalContainerTracker {
                     return;
                 }
 
+                boolean scannerDrag = session.isSecurityCraftScanner() && token.clickType == ClickType.QUICK_CRAFT;
+                if (session.isSecurityCraftScanner() && !(scannerDrag
+                        ? scannerDragMatchesClick(token, after) : scannerCellsMatchClick(player, token, after))) {
+                    session.clearUnresolvedActionEvidence();
+                    session.cursorProvenanceLost = true;
+                    RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_OUTSIDE_CLICK_PATH, null);
+                    return;
+                }
+
                 // FU-139: a held backing stack that stayed in its slot is keyed by place, not by its own components
                 // (HeldBackingStacks); every other action, and every session without one, compares the whole captures.
                 // Only this first pass is keyed: the nested pass and the escrow rule below take the whole captures, so a
@@ -2369,10 +2380,16 @@ public final class UniversalContainerTracker {
                 HeldBackingStacks.Keyed keyed = HeldBackingStacks.key(
                         token.before.custody(), token.before.held(), after.custody(), after.held());
                 PhysicalInventoryActionCorrelator.Result result =
-                        PhysicalInventoryActionCorrelator.correlate(
-                                keyed.before(), keyed.after(), session.cursorEscrow);
+                        scannerDrag
+                                ? PhysicalInventoryActionCorrelator.correlateExact(
+                                        keyed.before(), keyed.after(), session.cursorEscrow)
+                                : PhysicalInventoryActionCorrelator.correlate(
+                                        keyed.before(), keyed.after(), session.cursorEscrow);
                 MenuTransactionAdapter.StackTransition acceptedTransition = null;
-                if (!result.accepted() && result.failureReason()
+                // A scanner drag is credited only from its exact before/after delta: the stack-transition retry
+                // rewrites the before snapshot from an adapter's witness, which a drag never has (scanner sessions
+                // run on the standard physical adapter, whose witness is empty), and it must not start to.
+                if (!scannerDrag && !result.accepted() && result.failureReason()
                         == PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION
                         && overrideProof.isEmpty() && token.stackTransition.isPresent()) {
                     var transition = token.stackTransition.orElseThrow().get();
@@ -3200,6 +3217,90 @@ public final class UniversalContainerTracker {
                 && StandardPhysicalMenuAdapter.MOB_GRINDING_SPAWNER_MENU.equals(session.menu.getClass().getName())
                 && session.ownedSlotRole(1) == InventorySlotRole.MACHINE_FUEL
                 && (CommandEntryCount.count() != token.commandEntriesMark || CommandPresence.inCommand());
+    }
+
+    private static boolean scannerCellsMatchClick(ServerPlayer player, ActionToken token, CapturedActionState after) {
+        var declared = token.session.physicalBacking.slots();
+        int index = token.clickedSlotIndex;
+        var clicked = index >= 0 && index < declared.size() ? declared.get(index) : null;
+        var beforeCells = token.before.device().slots();
+        var afterCells = after.device().slots();
+        if (beforeCells.size() != afterCells.size()) return false;
+        for (int i = 0; i < beforeCells.size(); i++) {
+            var before = beforeCells.get(i);
+            var next = afterCells.get(i);
+            if (before.equals(next)) continue;
+            if (token.clickType == ClickType.PICKUP_ALL) {
+                if (!scannerGatheredFromCell(player, token, declared, before, next)) return false;
+                continue;
+            }
+            // Both pinned layouts can shift items out of a device cell. A shift from the player area
+            // only tries other player cells. No direct click can commit an unrelated device cell.
+            if (clicked == null || clicked.role() != before.role() || clicked.access().isEmpty()
+                    || clicked.access().orElseThrow().backingSlotIndex() != before.backingSlotIndex()
+                    || token.clickType == ClickType.CLONE
+                    || (token.clickType == ClickType.QUICK_MOVE && !scannerOnlyRemoved(before, next))) return false;
+            boolean withdrew = before.item().isPresent()
+                    && (!before.item().equals(next.item()) || before.count() > next.count());
+            if (withdrew && !clicked.slot().mayPickup(player)) return false;
+        }
+        return true;
+    }
+
+    private static boolean scannerDragMatchesClick(ActionToken token, CapturedActionState after) {
+        Session session = token.session;
+        ScannerDrag active = session.scannerDrag;
+        session.scannerDrag = null;
+        ScannerDragState before = token.scannerDragState;
+        ScannerDragState next = ScannerDragState.read(session.menu);
+        boolean unchanged = token.before.custody().equals(after.custody())
+                && token.before.device().slots().equals(after.device().slots());
+        if (before == null || next == null || token.commandTaintedStorageTransfer()) return unchanged;
+        if (!next.collecting()) {
+            // Only a completed outside click can spend a drag receipt. A reset with no movement spends nothing.
+            return unchanged || (next.idle() && token.scannerDragReceipt != null
+                    && token.scannerDragReceipt.matches(session.menu));
+        }
+        if (!unchanged) return false;
+        var cursor = token.before.custody().cursor();
+        if (before.idle() && next.slots().isEmpty() && !cursor.isEmpty()
+                && token.clickedSlotIndex == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE) {
+            session.scannerDrag = new ScannerDrag(next);
+        } else if (active != null && active.matches(before)
+                && before.type() == next.type() && scannerDragSelection(token, before, next)) {
+            session.scannerDrag = new ScannerDrag(next);
+        }
+        return true;
+    }
+
+    private static boolean scannerDragSelection(ActionToken token, ScannerDragState before, ScannerDragState next) {
+        if (before.slots().equals(next.slots())) return true;
+        var declared = token.session.physicalBacking.slots();
+        int index = token.clickedSlotIndex;
+        if (index < 0 || index >= declared.size()) return false;
+        var clicked = declared.get(index);
+        var role = clicked.role();
+        return (role == InventorySlotRole.PLAYER || role == InventorySlotRole.STORAGE
+                || role == InventorySlotRole.REAL_UPGRADE)
+                && token.session.menu.getSlot(index) == clicked.slot()
+                && next.slots().contains(clicked.slot()) && !before.slots().contains(clicked.slot())
+                && next.slots().size() == before.slots().size() + 1 && next.slots().containsAll(before.slots());
+    }
+
+    private static boolean scannerGatheredFromCell(ServerPlayer player, ActionToken token,
+            List<MenuPhysicalBacking.DeclaredSlot> declared, BoundedMenuInventoryView.CapturedSlot before,
+            BoundedMenuInventoryView.CapturedSlot after) {
+        return scannerOnlyRemoved(before, after) && token.before.custody().cursor().size() == 1
+                && token.before.custody().cursor().containsKey(before.item().orElseThrow())
+                && declared.stream().anyMatch(slot -> slot.role() == before.role()
+                        && slot.access().filter(access -> access.backingSlotIndex() == before.backingSlotIndex())
+                                .isPresent()
+                        && slot.slot().mayPickup(player));
+    }
+
+    private static boolean scannerOnlyRemoved(BoundedMenuInventoryView.CapturedSlot before,
+            BoundedMenuInventoryView.CapturedSlot after) {
+        return before.count() > after.count() && (after.item().isEmpty() || before.item().equals(after.item()));
     }
 
     /**
@@ -4538,6 +4639,9 @@ public final class UniversalContainerTracker {
     }
 
     private static void invalidateSession(ServerPlayer player, Session session, String phase) {
+        if (session.isSecurityCraftScanner()) {
+            RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_CONTEXT_CHANGED, "scanner-backing");
+        }
         clearActiveAuthoritativeForSession(session);
         session.clearActionState();
         SESSIONS.remove(player.getUUID(), session);
@@ -4699,6 +4803,106 @@ public final class UniversalContainerTracker {
             BoundedMenuInventoryView.Capture device,
             List<HeldBackingStacks.Pin> held) {}
 
+    // A command that ran and finished between two drag packets is not part of the drag, even when it changed the held
+    // item (Owner 8:30 AM 12-20: "an insert is an insert, even mid-drag"): the receipt is built from the slots and
+    // cursor as they are when the end packet arrives, and only the end click's own before/after change is credited.
+    // A command inside any one packet is refused by commandTaintedStorageTransfer.
+    private record ScannerDrag(ScannerDragState state) {
+        private boolean matches(ScannerDragState current) {
+            return state.equals(current);
+        }
+    }
+
+    // The server hook has the clicked index and ClickType. Read the pinned vanilla state to distinguish start,
+    // selection and completion without calling any menu mutation or treating the outside index as a device cell.
+    private record ScannerDragState(int status, int type, Set<Slot> slots) {
+        private static final String UNAVAILABLE = "scanner drags cannot be attributed";
+        private static final Field STATUS = dragField("quickcraftStatus");
+        private static final Field TYPE = dragField("quickcraftType");
+        private static final Field SLOTS = dragField("quickcraftSlots");
+
+        private static Field dragField(String name) {
+            return openWrapperField(AbstractContainerMenu.class, name, UNAVAILABLE, LOGGER::warn);
+        }
+
+        private static ScannerDragState read(AbstractContainerMenu menu) {
+            if (STATUS == null || TYPE == null || SLOTS == null) return null;
+            try {
+                if (!(SLOTS.get(menu) instanceof Set<?> selected) || selected.size() > menu.slots.size()) return null;
+                Set<Slot> slots = Collections.newSetFromMap(new IdentityHashMap<>());
+                for (Object cell : selected) {
+                    if (!(cell instanceof Slot slot)) return null;
+                    slots.add(slot);
+                }
+                return new ScannerDragState(STATUS.getInt(menu), TYPE.getInt(menu), slots);
+            } catch (IllegalAccessException unavailable) {
+                return null;
+            }
+        }
+
+        private boolean collecting() {
+            return status == AbstractContainerMenu.QUICKCRAFT_HEADER_CONTINUE;
+        }
+
+        private boolean idle() {
+            return status == AbstractContainerMenu.QUICKCRAFT_HEADER_START && slots.isEmpty();
+        }
+    }
+
+    private record ScannerDragReceipt(ItemStack carried, List<ItemStack> stacks) {
+        private static ScannerDragReceipt expected(AbstractContainerMenu menu, ScannerDragState drag, Player player) {
+            ItemStack carried = menu.getCarried();
+            int selected = drag.slots().size();
+            if (carried.isEmpty() || selected == 0
+                    || (drag.type() != AbstractContainerMenu.QUICKCRAFT_TYPE_CLONE && carried.getCount() < selected)) {
+                return null;
+            }
+            // Vanilla delegates a one-cell finish to PICKUP. Clone has no pickup button in that branch.
+            if (selected == 1 && drag.type() == AbstractContainerMenu.QUICKCRAFT_TYPE_CLONE) return null;
+            int perSlot = AbstractContainerMenu.getQuickCraftPlaceCount(drag.slots(), drag.type(), carried);
+            int remaining = carried.getCount();
+            ItemStack swappedOut = null;
+            List<ItemStack> expected = new ArrayList<>(menu.slots.size());
+            for (Slot slot : menu.slots) {
+                ItemStack original = slot.getItem();
+                if (!drag.slots().contains(slot)) {
+                    expected.add(original.copy());
+                    continue;
+                }
+                if (!AbstractContainerMenu.canItemQuickReplace(slot, carried, true)
+                        || !slot.mayPlace(carried) || !menu.canDragTo(slot)) {
+                    // A selected cell that another player or a command filled or changed before the end packet is
+                    // read as it is now. Vanilla skips it, so it is expected to keep exactly what is in it. A
+                    // one-cell finish is a plain click instead, which swaps a different item onto the cursor.
+                    if (selected == 1 && !original.isEmpty() && !ItemStack.isSameItemSameComponents(original, carried)
+                            && slot.mayPickup(player) && slot.mayPlace(carried)
+                            && carried.getCount() <= slot.getMaxStackSize(carried)) {
+                        swappedOut = original.copy();
+                        expected.add(carried.copy());
+                    } else {
+                        expected.add(original.copy());
+                    }
+                    continue;
+                }
+                int limit = Math.min(carried.getMaxStackSize(), slot.getMaxStackSize(carried));
+                int added = Math.min(perSlot, limit - original.getCount());
+                if (added < 0) return null;
+                expected.add(carried.copyWithCount(original.getCount() + added));
+                remaining -= added;
+            }
+            if (swappedOut != null) return new ScannerDragReceipt(swappedOut, expected);
+            return remaining < 0 ? null : new ScannerDragReceipt(carried.copyWithCount(remaining), expected);
+        }
+
+        private boolean matches(AbstractContainerMenu menu) {
+            if (!ItemStack.matches(carried, menu.getCarried()) || stacks.size() != menu.slots.size()) return false;
+            for (int i = 0; i < stacks.size(); i++) {
+                if (!ItemStack.matches(stacks.get(i), menu.getSlot(i).getItem())) return false;
+            }
+            return true;
+        }
+    }
+
     static boolean sameBackingTarget(ContainerTarget expected, ContainerTarget current) {
         if (expected == null || current == null || !expected.stableContextKey().equals(current.stableContextKey())
                 || expected.backingContextKind() != current.backingContextKind()
@@ -4750,6 +4954,8 @@ public final class UniversalContainerTracker {
         private final Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles;
         /** Null unless the click is a take from a declared world-grid output. */
         private final WorldGridCraft.Probe worldGridCraft;
+        private final ScannerDragState scannerDragState;
+        private final ScannerDragReceipt scannerDragReceipt;
         private boolean authoritativeOverflowReported;
         /**
          * GF-WARNINGS r3 (MINOR-3): the thread that made this token and what it had counted then, read again by
@@ -4798,6 +5004,13 @@ public final class UniversalContainerTracker {
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
             this.worldGridCraft = worldGridCraft;
+            this.scannerDragState = clickType == ClickType.QUICK_CRAFT && session.isSecurityCraftScanner()
+                    ? ScannerDragState.read(session.menu) : null;
+            this.scannerDragReceipt = clickedSlotIndex == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE
+                    && scannerDragState != null && scannerDragState.collecting() && session.scannerDrag != null
+                    && session.scannerDrag.matches(scannerDragState)
+                    && !CommandPresence.inCommand()
+                    ? ScannerDragReceipt.expected(session.menu, scannerDragState, player) : null;
             // Physical stores with command custody gates, plus SecurityCraft held items.
             this.commandSensitiveStorage = session.guardsPhysicalMenuCommandCredit() || session.isSecurityCraftHeldItem();
             this.storageCommandAtCapture = commandSensitiveStorage && CommandPresence.inCommand();
@@ -4830,6 +5043,8 @@ public final class UniversalContainerTracker {
             this.stackTransition = Optional.empty();
             this.beforeAcceptingDepositRoles = Map.of();
             this.worldGridCraft = null;
+            this.scannerDragState = null;
+            this.scannerDragReceipt = null;
             this.commandSensitiveStorage = false;
             this.storageCommandAtCapture = false;
             this.commandAtCapture = false;
@@ -4885,6 +5100,7 @@ public final class UniversalContainerTracker {
         private final MenuTransactionAdapter adapter;
         private ServerPlayer heldAccessOpener;
         private boolean actionInProgress;
+        private ScannerDrag scannerDrag;
         private Optional<PhysicalInventoryActionCorrelator.CursorEscrow> cursorEscrow =
                 Optional.empty();
         private Optional<PhysicalInventoryRoleResolver.RoleEscrow> cursorRoleEscrow =
@@ -4940,7 +5156,7 @@ public final class UniversalContainerTracker {
         }
 
         private boolean guardsPhysicalMenuCommandCredit() {
-            return isCreatePackagePort() || isCataclysmMinistrosity()
+            return isCreatePackagePort() || isCataclysmMinistrosity() || isSecurityCraftScanner()
                     || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
@@ -4977,6 +5193,11 @@ public final class UniversalContainerTracker {
                     && MEKANISM_GENERATOR_TILES.equals(owner.getClass().getPackageName());
         }
 
+        private boolean isSecurityCraftScanner() {
+            return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                    && WholeMenuPhysicalTargetResolver.isSecurityCraftScannerMenu(menu);
+        }
+
         private InventorySlotRole ownedSlotRole(int index) {
             if (adapter != STANDARD_PHYSICAL || physicalBacking == null) return null;
             var declared = physicalBacking.slots();
@@ -4994,6 +5215,7 @@ public final class UniversalContainerTracker {
         }
 
         private void clearUnresolvedActionEvidence() {
+            scannerDrag = null;
             cursorEscrow = Optional.empty();
             cursorRoleEscrow = Optional.empty();
             lastPlayerTotals = null;

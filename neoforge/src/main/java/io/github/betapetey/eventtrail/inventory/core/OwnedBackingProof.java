@@ -48,6 +48,10 @@ public final class OwnedBackingProof {
     private static final Map<StoreReference, Registration> REGISTRY = new HashMap<>();
     private static final Map<StoreReference, Registration> PACKAGE_PORT_REGISTRY = new HashMap<>();
     static final int PACKAGE_PORT_CELLS = 18;
+    static final String SECURITYCRAFT = "net.geforcemods.securitycraft.";
+    static final String SCANNER_OWNER = SECURITYCRAFT + "blockentities.InventoryScannerBlockEntity";
+    static final int SCANNER_FILTER_CELLS = 10;
+    static final int SCANNER_INVENTORY_CELLS = 37;
     private static final ReferenceQueue<Object> COLLECTED_STORES = new ReferenceQueue<>();
 
     record MachineMenuShape(Set<String> menus, Set<String> leaves, Map<String, InventorySlotRole> slotRoles,
@@ -202,6 +206,68 @@ public final class OwnedBackingProof {
         } catch (Rejected refusal) {
             return null;
         }
+    }
+
+    static Leaf scannerLens(BlockEntity scanner, BlockEntity partner, Container store)
+            throws ReflectiveOperationException {
+        if (!(store instanceof SimpleContainer lens)
+                || !store.getClass().getName().equals(SECURITYCRAFT + "inventory.LensContainer")
+                || store.getClass().getSuperclass() != SimpleContainer.class
+                || !hasInheritedMachineContainerReads(store.getClass())
+                || !isScannerOwner(scanner) || !isScannerOwner(partner)
+                || readMachineMenuField(scanner.getClass(), "lens", scanner) != lens
+                || lens.getContainerSize() != 1 || lens.getMaxStackSize() != 1) return null;
+
+        Object partnerLens = readMachineMenuField(partner.getClass(), "lens", partner);
+        if (partnerLens == null || partnerLens == lens || partnerLens.getClass() != lens.getClass()) return null;
+        Object contents = readMachineMenuField(SimpleContainer.class, "items", lens);
+        if (!exactList(contents, 1) || readMachineMenuField(SimpleContainer.class, "items", partnerLens) == contents) {
+            return null;
+        }
+        try {
+            register(lens, lens.getClass(), scanner);
+            register(contents, lens.getClass(), scanner);
+            return new Leaf(lens, Kind.CONTAINER, 1, scanner, contents);
+        } catch (Rejected refusal) {
+            return null;
+        }
+    }
+
+    static Leaf scannerStorage(BlockEntity scanner, BlockEntity partner) throws ReflectiveOperationException {
+        if (!(scanner instanceof Container storage) || !isScannerOwner(scanner) || !isScannerOwner(partner)
+                || storage.getContainerSize() != SCANNER_INVENTORY_CELLS
+                || scanner.getClass().getMethod("getItem", int.class).getDeclaringClass() != scanner.getClass()) {
+            return null;
+        }
+        Object contents = readMachineMenuField(scanner.getClass(), "inventoryContents", scanner);
+        if (!exactList(contents, SCANNER_INVENTORY_CELLS)) return null;
+        var list = (NonNullList<?>) contents;
+        for (int cell = SCANNER_FILTER_CELLS; cell < SCANNER_INVENTORY_CELLS; cell++) {
+            if (list.get(cell) != storage.getItem(cell)) return null;
+        }
+
+        // Native menu removal can hand this very list to the other live half. Only that proven partner
+        // may use its existing registration. Keep the clicked scanner as the leaf's owner and row target.
+        BlockEntity registrant = scanner;
+        Registration existing = REGISTRY.get(new StoreReference(contents, null));
+        if (existing != null && existing.owners.stream().anyMatch(ref -> ref.get() == partner)
+                && readMachineMenuField(partner.getClass(), "inventoryContents", partner) == contents) {
+            registrant = partner;
+        }
+        try {
+            register(contents, scanner.getClass(), registrant);
+            return new Leaf(storage, Kind.CONTAINER, SCANNER_INVENTORY_CELLS, scanner, contents);
+        } catch (Rejected refusal) {
+            return null;
+        }
+    }
+
+    private static boolean exactList(Object value, int size) {
+        return value != null && value.getClass() == NonNullList.class && ((NonNullList<?>) value).size() == size;
+    }
+
+    static boolean isScannerOwner(BlockEntity owner) {
+        return owner != null && owner.getClass().getName().equals(SCANNER_OWNER) && isLive(owner);
     }
 
     static Inspection entityProof(Object owner, Container container, Consumer<Throwable> reporter) {

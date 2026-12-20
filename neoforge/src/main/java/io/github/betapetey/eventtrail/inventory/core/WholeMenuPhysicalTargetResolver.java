@@ -19,6 +19,7 @@ import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ContainerLevelAccess;
 import net.minecraft.world.inventory.CrafterMenu;
 import net.minecraft.world.inventory.HorseInventoryMenu;
 import net.minecraft.world.inventory.NonInteractiveResultSlot;
@@ -28,6 +29,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.CrafterBlockEntity;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
@@ -87,6 +89,9 @@ public final class WholeMenuPhysicalTargetResolver {
     private static final int MINISTROSITY_FIRST_CELL = 2;
     private static final int MINISTROSITY_VISIBLE_CELLS = 15;
 
+    private static final String SCANNER_INVENTORY = OwnedBackingProof.SECURITYCRAFT + "inventory.";
+    private static final String SCANNER_MENU = SCANNER_INVENTORY + "InventoryScannerMenu";
+
     private WholeMenuPhysicalTargetResolver() {}
 
     public static boolean isCreatePackagePortMenu(AbstractContainerMenu menu) {
@@ -99,6 +104,10 @@ public final class WholeMenuPhysicalTargetResolver {
 
     public static boolean isCataclysmMinistrosityMenu(AbstractContainerMenu menu) {
         return menu != null && menu.getClass().getName().equals(CATACLYSM_MINISTROSITY_MENU);
+    }
+
+    public static boolean isSecurityCraftScannerMenu(AbstractContainerMenu menu) {
+        return menu != null && menu.getClass().getName().equals(SCANNER_MENU);
     }
 
     public static Optional<ResolvedTarget> resolve(
@@ -239,6 +248,8 @@ public final class WholeMenuPhysicalTargetResolver {
                     return Optional.empty();
                 }
                 described = DraconicOwnedMachines.describe(menu, playerInventory, owner);
+            } else if (isSecurityCraftScannerMenu(menu)) {
+                described = describeScanner(menu, playerInventory, owner, level, position);
             } else {
                 boolean cookingPot = isCookingPotMenu(menu);
                 if (cookingPot && !isOwnedCookingPot(menu, playerInventory, owner)) return Optional.empty();
@@ -254,6 +265,160 @@ public final class WholeMenuPhysicalTargetResolver {
             failureReporter.accept(failure);
             return Optional.empty();
         }
+    }
+
+    private static Optional<OwnedMenu> describeScanner(AbstractContainerMenu menu, Inventory inventory,
+            BlockEntity owner, Level level, BlockPos pos) throws ReflectiveOperationException {
+        if (!OwnedBackingProof.isScannerOwner(owner) || inventory.player.containerMenu != menu
+                || inventory.player.level() != level || inventory.player.getInventory() != inventory
+                || OwnedBackingProof.readMachineMenuField(menu.getClass(), "be", menu) != owner
+                || !(OwnedBackingProof.readMachineMenuField(menu.getClass(), "worldPosCallable", menu)
+                        instanceof ContainerLevelAccess access)
+                || !access.evaluate((world, site) -> world == level && pos.equals(site), false)) {
+            return Optional.empty();
+        }
+        BlockEntity partner = scannerPartner(owner, level, pos);
+        if (partner == null) return Optional.empty();
+
+        int lensIndex = menu.slots.size() - 37;
+        if (lensIndex != OwnedBackingProof.SCANNER_FILTER_CELLS
+                && lensIndex != OwnedBackingProof.SCANNER_INVENTORY_CELLS) return Optional.empty();
+        boolean offersStorage = lensIndex == OwnedBackingProof.SCANNER_INVENTORY_CELLS;
+        Class<?> ownerClass = owner.getClass();
+        boolean isOwner = Boolean.TRUE.equals(ownerClass.getMethod("isOwnedBy", Entity.class)
+                .invoke(owner, inventory.player));
+        if (offersStorage != (isOwner && scannerStorageEnabled(owner))) return Optional.empty();
+
+        Slot lensSlot = menu.slots.get(lensIndex);
+        if (lensSlot == null || !lensSlot.getClass().getName().equals(SCANNER_MENU + "$1")
+                || !lensSlot.getClass().getSuperclass().getName().equals(SCANNER_INVENTORY + "LensSlot")
+                || lensSlot.getClass().getSuperclass().getSuperclass() != Slot.class
+                || OwnedBackingProof.readMachineMenuField(lensSlot.getClass(), "this$0", lensSlot) != menu
+                || !nativeSlotAccess(lensSlot, false) || lensSlot.getMaxStackSize() != 1) return Optional.empty();
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot == null || slot.index != i) return Optional.empty();
+            if (i < OwnedBackingProof.SCANNER_FILTER_CELLS) {
+                if (!scannerGhost(slot, menu, owner, i)) return Optional.empty();
+            } else if (i < lensIndex) {
+                if (slot.getClass() != Slot.class || slot.container != owner || slot.getSlotIndex() != i) {
+                    return Optional.empty();
+                }
+            } else if (i == lensIndex) {
+                if (slot.getSlotIndex() != 0) return Optional.empty();
+            } else {
+                int playerCell = (i - lensIndex - 1 + 9) % 36;
+                if (slot.getClass() != Slot.class || slot.container != inventory || slot.getSlotIndex() != playerCell) {
+                    return Optional.empty();
+                }
+            }
+        }
+
+        var lens = OwnedBackingProof.scannerLens(owner, partner, lensSlot.container);
+        if (lens == null) return Optional.empty();
+        ItemStack dye = lens.read(0);
+        if (!dye.isEmpty() && (dye.getCount() != 1 || !lensSlot.mayPlace(dye))) return Optional.empty();
+        var storage = offersStorage ? OwnedBackingProof.scannerStorage(owner, partner) : null;
+        if (offersStorage && storage == null) return Optional.empty();
+
+        var declared = new ArrayList<MenuPhysicalBacking.DeclaredSlot>(menu.slots.size());
+        var backings = new ArrayList<MenuPhysicalBacking.Backing>(2);
+        var cells = new ArrayList<OwnedBackingProof.Cell>();
+        for (int i = 0; i < OwnedBackingProof.SCANNER_FILTER_CELLS; i++) {
+            declared.add(new MenuPhysicalBacking.DeclaredSlot(i, menu.slots.get(i),
+                    InventorySlotRole.GHOST_FILTER, Optional.empty()));
+        }
+        if (storage != null) {
+            int first = OwnedBackingProof.SCANNER_FILTER_CELLS;
+            for (int i = first; i < lensIndex; i++) {
+                int cell = i;
+                cells.add(new OwnedBackingProof.Cell(storage, cell));
+                declared.add(new MenuPhysicalBacking.DeclaredSlot(i, menu.slots.get(i), InventorySlotRole.STORAGE,
+                        Optional.of(new MenuSlotAccess(storage.identity(), cell - first, () -> storage.read(cell)))));
+            }
+            backings.add(new MenuPhysicalBacking.Backing(storage.identity(), lensIndex - first,
+                    projected -> storage.read(first + projected)));
+        }
+        cells.add(new OwnedBackingProof.Cell(lens, 0));
+        declared.add(new MenuPhysicalBacking.DeclaredSlot(lensIndex, lensSlot, InventorySlotRole.REAL_UPGRADE,
+                Optional.of(new MenuSlotAccess(lens.identity(), 0, () -> lens.read(0)))));
+        backings.add(new MenuPhysicalBacking.Backing(lens.identity(), 1, lens::read));
+        for (int i = lensIndex + 1; i < menu.slots.size(); i++) {
+            declared.add(new MenuPhysicalBacking.DeclaredSlot(i, menu.slots.get(i), InventorySlotRole.PLAYER,
+                    Optional.empty()));
+        }
+        return Optional.of(new OwnedMenu(new MenuPhysicalBacking.Description(owner, backings, declared, true),
+                cells, partner));
+    }
+
+    private static boolean scannerGhost(Slot slot, AbstractContainerMenu menu, BlockEntity owner, int cell)
+            throws ReflectiveOperationException {
+        Class<?> type = slot.getClass();
+        return type.getName().equals(SCANNER_INVENTORY + "OwnerRestrictedSlot")
+                && type.getSuperclass() == Slot.class && slot.container == owner && slot.getSlotIndex() == cell
+                && OwnedBackingProof.readMachineMenuField(type, "ownable", slot) == owner
+                && OwnedBackingProof.readMachineMenuField(type, "menu", slot) == menu
+                && Boolean.TRUE.equals(OwnedBackingProof.readMachineMenuField(type, "isGhostSlot", slot));
+    }
+
+    private static boolean scannerStorageEnabled(BlockEntity owner) throws ReflectiveOperationException {
+        Class<?> moduleType = Class.forName(OwnedBackingProof.SECURITYCRAFT + "misc.ModuleType", false,
+                owner.getClass().getClassLoader());
+        return moduleType.isEnum() && Boolean.TRUE.equals(owner.getClass().getMethod("isModuleEnabled", moduleType)
+                .invoke(owner, moduleType.getField("STORAGE").get(null)));
+    }
+
+    private static BlockEntity scannerPartner(BlockEntity owner, Level level, BlockPos pos)
+            throws ReflectiveOperationException {
+        int range = scannerRange(owner);
+        BlockPos other = loadedScannerEnd(level, pos, range);
+        if (other == null || !pos.equals(loadedScannerEnd(level, other, range))) return null;
+        BlockEntity candidate = level.getBlockEntity(other);
+        if (!OwnedBackingProof.isScannerOwner(candidate) || candidate.getLevel() != level
+                || candidate.getClass() != owner.getClass() || owner.getLevel() != level
+                || owner.getBlockState().getBlock() != level.getBlockState(pos).getBlock()
+                || candidate.getBlockState().getBlock() != level.getBlockState(other).getBlock()) return null;
+        var disabled = owner.getClass().getMethod("isDisabled");
+        if (!Boolean.FALSE.equals(disabled.invoke(owner)) || !Boolean.FALSE.equals(disabled.invoke(candidate))) {
+            return null;
+        }
+        // The preflight bounds both native scans to loaded positions. Native lookup still decides its configured range.
+        Class<?> blockType = Class.forName(OwnedBackingProof.SECURITYCRAFT + "blocks.InventoryScannerBlock", false,
+                owner.getClass().getClassLoader());
+        var connected = blockType.getMethod("getConnectedInventoryScanner", Level.class, BlockPos.class);
+        return Modifier.isStatic(connected.getModifiers()) && connected.getReturnType() == owner.getClass()
+                && connected.invoke(null, level, pos) == candidate && connected.invoke(null, level, other) == owner
+                ? candidate : null;
+    }
+
+    private static int scannerRange(BlockEntity owner) throws ReflectiveOperationException {
+        Class<?> config = Class.forName(OwnedBackingProof.SECURITYCRAFT + "ConfigHandler", false,
+                owner.getClass().getClassLoader());
+        Object server = config.getField("SERVER").get(null);
+        if (server == null) return 0;
+        Object option = server.getClass().getField("inventoryScannerRange").get(server);
+        return option instanceof java.util.function.Supplier<?> value && value.get() instanceof Integer range
+                ? Math.min(range, 2 * Level.MAX_LEVEL_SIZE) : 0;
+    }
+
+    private static BlockPos loadedScannerEnd(Level level, BlockPos start, int range) {
+        var source = level.getBlockState(start);
+        var property = BlockStateProperties.HORIZONTAL_FACING;
+        if (!source.hasProperty(property)) return null;
+        var direction = source.getValue(property);
+        // The corridor ends at the configured range, world edge, first unloaded position or first obstruction.
+        for (int distance = 1; distance <= range; distance++) {
+            BlockPos pos = start.relative(direction, distance);
+            if (!level.isInWorldBounds(pos) || !level.hasChunkAt(pos)) return null;
+            var state = level.getBlockState(pos);
+            if (state.getBlock() == source.getBlock()) {
+                if (state.getValue(property) == direction.getOpposite()) return pos;
+            } else if (!state.isAir() && !state.canBeReplaced() && !state.getBlock().getClass().getName()
+                    .equals(OwnedBackingProof.SECURITYCRAFT + "blocks.InventoryScannerFieldBlock")) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static Optional<OwnedMenu> describePackagePort(AbstractContainerMenu menu, Inventory inventory,
@@ -330,7 +495,8 @@ public final class WholeMenuPhysicalTargetResolver {
     static Optional<ResolvedTarget> resolveOwnedEntity(AbstractContainerMenu menu, Inventory playerInventory,
             Level level, Entity entity, int maximumSlots, Consumer<Throwable> failureReporter,
             Function<Entity, IItemHandler> capability) {
-        if (!boundedMenu(menu, playerInventory, maximumSlots) || !(level instanceof ServerLevel serverLevel)
+        if (isSecurityCraftScannerMenu(menu) || !boundedMenu(menu, playerInventory, maximumSlots)
+                || !(level instanceof ServerLevel serverLevel)
                 || entity == null) return Optional.empty();
         try {
             var uuid = entity.getUUID();
@@ -648,13 +814,19 @@ public final class WholeMenuPhysicalTargetResolver {
         }
     }
 
-    public record OwnedMenu(MenuPhysicalBacking.Description description, List<OwnedBackingProof.Cell> nativeCells) {
+    public record OwnedMenu(MenuPhysicalBacking.Description description, List<OwnedBackingProof.Cell> nativeCells,
+            BlockEntity scannerPartner) {
+        public OwnedMenu(MenuPhysicalBacking.Description description, List<OwnedBackingProof.Cell> nativeCells) {
+            this(description, nativeCells, null);
+        }
+
         public OwnedMenu {
             nativeCells = List.copyOf(nativeCells);
         }
 
         public boolean sameNativeCells(OwnedMenu next) {
             if (description.ownerIdentity() != next.description.ownerIdentity()
+                    || scannerPartner != next.scannerPartner
                     || nativeCells.size() != next.nativeCells.size()) return false;
             for (int index = 0; index < nativeCells.size(); index++) {
                 var a = nativeCells.get(index);
@@ -682,7 +854,8 @@ public final class WholeMenuPhysicalTargetResolver {
 
     static Optional<Container> selectDeviceBacking(
             AbstractContainerMenu menu, Container playerInventory, int maximumSlots) {
-        if (menu == null || playerInventory == null || maximumSlots < 1
+        // A malformed scanner layout must not gain custody through the single-container fallback.
+        if (menu == null || isSecurityCraftScannerMenu(menu) || playerInventory == null || maximumSlots < 1
                 || menu.slots.size() > maximumSlots
                 || menu.slots.size() > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) {
             return Optional.empty();
