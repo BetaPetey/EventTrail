@@ -46,6 +46,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *     proof, which has not landed: an exact plain class, or one shared with anything else, is not proven.</li>
  *     <li>Cooking for Blockheads' verified Balm backing, with the Oven's five exact views read once as
  *     the full owned store.</li>
+ *     <li>Cyclic 1.14.2's verified Ender Shelf handler: its exact owner, bound inventory, four fields and five slots.</li>
  *     <li>unproven views: the block entity itself when it is a {@link Container}, and every other
  *     {@link IItemHandler} or {@link Container} field. They are read only to see whether they changed.</li>
  * </ul>
@@ -111,6 +112,8 @@ final class DirectStoreSources {
     private static final String NEST_BLOCK = "net.blay09.mods.farmingforblockheads.block.ChickenNestBlock";
     private static final String NEST_HOLDER = "net.blay09.mods.farmingforblockheads.block.entity.ChickenNestBlockEntity";
     private static final String BALM_CONTAINER = "net.blay09.mods.balm.api.container.";
+    private static final String CYCLIC_BLOCK = "com.lothrazar.cyclic.block.";
+    private static final String CYCLIC_SHELF = CYCLIC_BLOCK + "endershelf.";
     private static final List<OvenView> OVEN_VIEWS = List.of(
             new OvenView("inputContainer", 0, 3),
             new OvenView("fuelContainer", 3, 4),
@@ -150,6 +153,9 @@ final class DirectStoreSources {
         } catch (ReflectiveOperationException | RuntimeException | LinkageError denied) {
             throw new Unreadable("frame representation");
         }
+    }
+
+    private record EnderShelfStore(Field field, ItemStackHandler handler, List<Object> identity) {
     }
 
     private DirectStoreSources() {
@@ -217,6 +223,7 @@ final class DirectStoreSources {
     static List<Reading> read(Object owner, Layout layout) throws Unreadable {
         if (owner == null || layout == null || layout.refused()) throw new Unreadable("layout");
         BalmStore owned = balmStore(owner);
+        EnderShelfStore shelf = enderShelfStore(owner);
         List<Reading> readings = new ArrayList<>();
         for (Candidate candidate : layout.candidates()) {
             if (owned != null) {
@@ -227,6 +234,11 @@ final class DirectStoreSources {
                     readings.add(new Reading(backing.refs(), backing.copies(), true, owned.identity()));
                     continue;
                 }
+            }
+            if (shelf != null && shelf.field().equals(candidate.field())) {
+                Reading r = readValue(owner, candidate.shape(), shelf.handler());
+                readings.add(new Reading(r.refs(), r.copies(), true, shelf.identity()));
+                continue;
             }
             Object value;
             try {
@@ -443,6 +455,41 @@ final class DirectStoreSources {
                 }
             }
             return new BalmStore(field, backing, List.copyOf(aliases), List.copyOf(identity));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /** Cyclic 1.14.2's Ender Shelf owns one handler whose three arrays contain no items. */
+    private static EnderShelfStore enderShelfStore(Object owner) {
+        Class<?> type = owner.getClass();
+        if (!type.getName().equals(CYCLIC_SHELF + "TileEnderShelf")
+                || !type.getSuperclass().getName().equals(CYCLIC_BLOCK + "TileBlockEntityCyclic")) return null;
+
+        try {
+            Field field = type.getDeclaredField("inventory");
+            int modifiers = field.getModifiers();
+            Class<?> handlerType = field.getType();
+            if (Modifier.isStatic(modifiers) || !Modifier.isFinal(modifiers) || !Modifier.isPublic(modifiers)
+                    || !handlerType.getName().equals(CYCLIC_SHELF + "EnderShelfItemHandler")
+                    || !field.trySetAccessible()) return null;
+            if (!(field.get(owner) instanceof ItemStackHandler handler) || handler.getClass() != handlerType
+                    || handlerType.getSuperclass() != ItemStackHandler.class
+                    || !readsUnchanged(handlerType, ItemStackHandler.class, HANDLER_READS)) return null;
+
+            var fields = Map.of("shelf", type, "nameCache", String[].class, "enchantmentIdCache", String[].class,
+                    "extraBooks", int[].class);
+            long instanceFields = Arrays.stream(handlerType.getDeclaredFields())
+                    .filter(member -> !Modifier.isStatic(member.getModifiers())).count();
+            if (instanceFields != fields.size()) return null;
+            for (var expected : fields.entrySet()) {
+                Field member = handlerType.getDeclaredField(expected.getKey());
+                if (Modifier.isStatic(member.getModifiers()) || member.getType() != expected.getValue()
+                        || !member.trySetAccessible()) return null;
+                if (member.getName().equals("shelf") && member.get(handler) != owner) return null;
+            }
+            if (handler.getSlots() != 5) return null;
+            return new EnderShelfStore(field, handler, List.of(handler));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             return null;
         }
