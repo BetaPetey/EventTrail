@@ -2389,6 +2389,9 @@ public final class UniversalContainerTracker {
                                 nested.reason());
                     }
                 }
+                boolean cookingPotCommand = WholeMenuPhysicalTargetResolver.isCookingPotMenu(menu)
+                        && (token.commandActiveAtCapture || CommandEntryCount.count() != token.commandEntriesMark
+                                || CommandPresence.inCommand());
                 if (!result.accepted()) {
                     if (overrideProof.isEmpty() && !adapterFailedSince(adapterFailures)
                             && isCreativeClone(player, session, token, after, result)) {
@@ -2440,7 +2443,8 @@ public final class UniversalContainerTracker {
                             result.failureReason());
                     boolean escrowPublished = false;
                     if (escrowWithdrawal.isPresent()) {
-                        if (isTransferCompatibleWithAction(player, token, escrowWithdrawal.orElseThrow())
+                        if (!cookingPotCommand
+                                && isTransferCompatibleWithAction(player, token, escrowWithdrawal.orElseThrow())
                                 && !adapterFailedSince(adapterFailures)) {
                             publishTransfers(player, List.of(physicalTransferEvidence(player, session,
                                     token.actionSequence, escrowWithdrawal.orElseThrow(),
@@ -2486,7 +2490,12 @@ public final class UniversalContainerTracker {
                 boolean commandTaintedGeneratorTake =
                         (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
                                 && token.generatorCommandTainted();
-                if (incompatibleTransfer || commandTaintedTake || commandTaintedGeneratorTake) {
+                // A pickup can acquire escrow with no resolved transfer. Refuse both kinds of command-tainted
+                // custody now, while the action still has its command mark, before a later click or close settles it.
+                boolean commandTaintedCookingPot = cookingPotCommand
+                        && (!roleResult.transfers().isEmpty() || result.nextEscrow().isPresent());
+                if (incompatibleTransfer || commandTaintedTake || commandTaintedGeneratorTake
+                        || commandTaintedCookingPot) {
                     session.clearUnresolvedActionEvidence();
                     session.cursorProvenanceLost = true;
                     if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
@@ -4672,6 +4681,7 @@ public final class UniversalContainerTracker {
         private final boolean commandSensitiveStorage;
         private final boolean storageCommandAtCapture;
         private final boolean commandAtCapture;
+        private final boolean commandActiveAtCapture;
 
         private ActionToken(
                 ServerPlayer player,
@@ -4706,6 +4716,8 @@ public final class UniversalContainerTracker {
             this.commandSensitiveStorage = session.guardsPhysicalMenuCommandCredit() || session.isSecurityCraftHeldItem();
             this.storageCommandAtCapture = commandSensitiveStorage && CommandPresence.inCommand();
             this.commandAtCapture = CommandPresence.inCommand();
+            this.commandActiveAtCapture = WholeMenuPhysicalTargetResolver.isCookingPotMenu(session.menu)
+                    && CommandPresence.inCommand();
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -4734,6 +4746,7 @@ public final class UniversalContainerTracker {
             this.commandSensitiveStorage = false;
             this.storageCommandAtCapture = false;
             this.commandAtCapture = false;
+            this.commandActiveAtCapture = false;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
