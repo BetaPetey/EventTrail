@@ -39,6 +39,8 @@ public final class OwnedBackingProof {
     private static final int MAX_CELLS = MenuInventoryLimits.MAX_DEVICE_CUSTODY_CELLS;
     private static final Set<String> HANDLER_ACCESS = Set.of("getSlots", "getStackInSlot", "setStackInSlot",
             "insertItem", "extractItem");
+    private static final String FORGEENDERTECH_TILE_INVENTORY =
+            "com.endertech.minecraft.forge.tiles.TileInventory";
     private static final Set<String> CONTAINER_ACCESS = Set.of("getContainerSize", "getItem", "setItem",
             "getItems", "removeItem", "removeItemNoUpdate", "clearContent");
     private static final Set<String> MACHINE_CONTAINER_READS = Set.of(
@@ -88,6 +90,13 @@ public final class OwnedBackingProof {
 
     static boolean namesMenu(MachineMenuShape shape, String name) {
         return shape.menus().contains(name);
+    }
+
+    static boolean hasNamedType(Class<?> type, String binaryName) {
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            if (current.getName().equals(binaryName)) return true;
+        }
+        return false;
     }
 
     private OwnedBackingProof() {}
@@ -433,7 +442,9 @@ public final class OwnedBackingProof {
                 // This container reads the horse's BODY equipment cell directly.
                 return new Leaf(value, Kind.CONTAINER, 1, owner, value);
             }
+            // The library base alone cannot prove the concrete consumer's field and native slot mapping.
             if (value instanceof ItemStackHandler handler
+                    && !hasNamedType(handler.getClass(), FORGEENDERTECH_TILE_INVENTORY)
                     && isPlainLeaf(handler, ItemStackHandler.class, HANDLER_ACCESS, owner)) {
                 kind = Kind.HANDLER;
                 size = handler.getSlots();

@@ -71,6 +71,8 @@ public final class WholeMenuPhysicalTargetResolver {
             "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove");
 
     private static final String CREATE_PACKAGE_PORT = "com.simibubi.create.content.logistics.packagePort.";
+    private static final String FORGEENDERTECH_CONTAINER =
+            "com.endertech.minecraft.forge.tiles.TileInventory$AbstractContainer";
     private static final int PACKAGE_PORT_PLAYER_SLOTS = 36;
     private static final String COOKING_POT = "vectorwing.farmersdelight.common.block.entity.CookingPotBlockEntity";
     private static final String COOKING_POT_MENU =
@@ -240,6 +242,10 @@ public final class WholeMenuPhysicalTargetResolver {
             return Optional.empty();
         }
         try {
+            // A consumer-specific proof must bind this library menu's inventory and slots to the live tile.
+            if (OwnedBackingProof.hasNamedType(menu.getClass(), FORGEENDERTECH_CONTAINER)) {
+                return Optional.empty();
+            }
             Optional<OwnedMenu> described;
             if (isCreatePackagePortMenu(menu)) {
                 described = describePackagePort(menu, playerInventory, owner, level, position);
