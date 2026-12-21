@@ -57,6 +57,7 @@ import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
+import io.github.betapetey.eventtrail.events.block.CanonicalBlockStateSnapshot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -68,7 +69,9 @@ import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
+import net.neoforged.bus.api.Event;
 import net.neoforged.bus.api.EventPriority;
+import net.neoforged.bus.api.ICancellableEvent;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.common.util.BlockSnapshot;
@@ -207,6 +210,8 @@ public final class PlayerActionScopes {
         DirectStoreActions.Watch directStore;
         DirectStoreActions.Watch frameBreakStore;
         QuarkPacking quarkPacking;
+        QuarkHarvestClick quarkHarvestClick;
+        PlayerActionScopeFrame.Key quarkReset;
         long frameActionCommandCount;
         boolean frameActionInCommand;
         boolean frameDestroyPacket;
@@ -482,6 +487,200 @@ public final class PlayerActionScopes {
             this.operation = operation;
             this.source = source;
         }
+    }
+
+    private static final String QUARK_HARVEST_MODULE =
+            "org.violetmoon.quark.content.tweaks.module.SimpleHarvestModule";
+    private static final String QUARK_HARVEST_MESSAGE = "org.violetmoon.quark.base.network.message.HarvestMessage";
+    private static final String QUARK_PACKET_REGISTRY = "org.violetmoon.quark.catnip.net.base.CatnipPacketRegistry";
+    private static final String QUARK_HARVEST_EVENT = "org.violetmoon.quark.api.event.SimpleHarvestEvent";
+
+    private static final class QuarkHarvestClick {
+        final InteractionHand hand;
+        QuarkHarvestSite site;
+
+        QuarkHarvestClick(InteractionHand hand) {
+            this.hand = hand;
+        }
+    }
+
+    private static final class QuarkHarvestSite {
+        final PlayerActionScopeFrame.Key key;
+        final AuditLocation nativeLocation;
+        final List<AuditRecord> priorRows = new ArrayList<>();
+        Optional<AuditLocation> priorLocation;
+        PlayerActionScopeFrame.Touch committed;
+        boolean writeSeen;
+
+        QuarkHarvestSite(Level level, BlockPos position) {
+            this.key = new PlayerActionScopeFrame.Key(level, position);
+            this.nativeLocation = new AuditLocation(level.dimension().location(), key.position());
+        }
+
+        void note(Open open, AuditRecord record) {
+            if ((record.action() != AuditAction.BLOCK_BREAK && record.action() != AuditAction.BLOCK_PLACE)
+                    || !open.playerId.equals(record.attribution().indexedParty().playerId())
+                    || priorRows.size() > MAX_ROWS) return;
+            if (!nativeLocation.equals(record.location())) {
+                if (priorLocation == null) {
+                    priorLocation = AuditBlockLocations.capture((Level) key.level(), key.position())
+                            .flatMap(AuditBlockLocations.Frame::currentLocation);
+                }
+                if (priorLocation.filter(record.location()::equals).isEmpty()) return;
+            }
+            priorRows.add(record);
+        }
+
+        void applyPriorRows() {
+            if (committed == null) return;
+            if (priorRows.size() > MAX_ROWS) {
+                committed.quarkHarvestAfter = null;
+                return;
+            }
+            Optional<AuditLocation> auditLocation = location(committed);
+            String before = CanonicalBlockStateSnapshot.capture(committed.before).storageText();
+            String after = CanonicalBlockStateSnapshot.capture(committed.quarkHarvestAfter).storageText();
+            for (AuditRecord record : priorRows) {
+                if (!nativeLocation.equals(record.location()) && auditLocation.filter(record.location()::equals).isEmpty()) {
+                    continue;
+                }
+                String state = record.subject().technicalIdentity();
+                if (record.action() == AuditAction.BLOCK_BREAK && before.equals(state)) {
+                    committed.quarkBreakWritten = true;
+                } else if (record.action() == AuditAction.BLOCK_PLACE && after.equals(state)) {
+                    committed.quarkPlaceWritten = true;
+                }
+            }
+        }
+    }
+
+    /** Reuses the ordinary packet scope or the authenticated sender's native harvest payload scope. */
+    public static boolean observeQuarkHarvestClick(Player actor, InteractionHand hand, BlockPos position,
+            BlockHitResult hit, BooleanSupplier original) {
+        Open outer = active();
+        Scope local = NOOP;
+        Open owner = outer;
+        QuarkHarvestClick click = null;
+        QuarkHarvestClick previous = outer == null ? null : outer.quarkHarvestClick;
+        try {
+            if (previous == null && actor instanceof ServerPlayer player && !player.isRemoved()
+                    && !player.isSpectator() && hand != null && hit != null && hit.getType() == HitResult.Type.BLOCK
+                    && hit.getBlockPos().equals(position) && !externallyMasked(player.level())
+                    && (outer == null || quarkHarvestActor(outer, player.level(), player))) {
+                boolean useOn = outer != null && outer.frame.kind == PlayerActionScopeRules.Kind.USE_ON
+                        && outer.frame.isClicked(new PlayerActionScopeFrame.Key(player.level(), position));
+                boolean payload = !useOn && (outer == null || outer.frame.kind == PlayerActionScopeRules.Kind.PAYLOAD)
+                        && quarkHarvestPayloadCaller();
+                if (outer == null && payload) {
+                    local = open(PlayerActionScopeRules.Kind.PAYLOAD, player, position, hand, "quark simple harvest");
+                    if (local instanceof Open opened) {
+                        owner = opened;
+                        owner.frame.quarkHarvestOnly = true;
+                    }
+                }
+                if (owner != null && (useOn || payload)) click = new QuarkHarvestClick(hand);
+            }
+            if (owner != null) owner.quarkHarvestClick = click;
+            return original.getAsBoolean();
+        } finally {
+            if (owner != null) owner.quarkHarvestClick = previous;
+            try {
+                if (click != null && click.site != null) click.site.applyPriorRows();
+            } finally {
+                local.close();
+            }
+        }
+    }
+
+    private static boolean quarkHarvestPayloadCaller() {
+        return WALKER.walk(frames -> {
+            var callers = frames.dropWhile(frame -> !QUARK_HARVEST_MODULE.equals(frame.getClassName())
+                    || !"click".equals(frame.getMethodName())).skip(1).limit(2).toList();
+            return callers.size() == 2
+                    && QUARK_HARVEST_MESSAGE.equals(callers.get(0).getClassName())
+                    && "handle".equals(callers.get(0).getMethodName())
+                    && QUARK_PACKET_REGISTRY.equals(callers.get(1).getClassName())
+                    && "lambda$registerAllPackets$2".equals(callers.get(1).getMethodName());
+        });
+    }
+
+    /** Reads the effective target of the exact native event after its listeners returned. */
+    public static Event observeQuarkHarvestTarget(Level level, BlockPos position, LivingEntity actor,
+            InteractionHand hand, Event event, Supplier<Event> original) throws ReflectiveOperationException {
+        Open open = active();
+        QuarkHarvestClick click = open == null ? null : open.quarkHarvestClick;
+        if (click == null || click.hand != hand || !quarkHarvestActor(open, level, actor)
+                || !quarkTryInClick(false)) return original.get();
+
+        QuarkHarvestSite previous = click.site;
+        click.site = null;
+        if (previous != null) previous.applyPriorRows();
+        Event result = original.get();
+        if (event instanceof ICancellableEvent cancellable && !cancellable.isCanceled()
+                && QUARK_HARVEST_EVENT.equals(event.getClass().getName())
+                && position.equals(event.getClass().getMethod("getTargetPos").invoke(event))) {
+            click.site = new QuarkHarvestSite(level, position);
+        }
+        return result;
+    }
+
+    /**
+     * Only the native try call made by this click can supply a site. At the write and at prior-writer offers,
+     * require its direct harvest helper too, excluding a villager or a callback's separate operation.
+     */
+    private static boolean quarkTryInClick(boolean inHarvest) {
+        String nativeMethod = inHarvest ? "harvestAndReplant" : "tryHarvestOrClickCrop";
+        return WALKER.walk(frames -> {
+            var chain = frames.dropWhile(frame -> !QUARK_HARVEST_MODULE.equals(frame.getClassName())
+                    || !nativeMethod.equals(frame.getMethodName())).limit(inHarvest ? 3 : 2).toList();
+            int last = inHarvest ? 2 : 1;
+            return chain.size() == last + 1 && QUARK_HARVEST_MODULE.equals(chain.get(last).getClassName())
+                    && (!inHarvest || (QUARK_HARVEST_MODULE.equals(chain.get(1).getClassName())
+                            && "tryHarvestOrClickCrop".equals(chain.get(1).getMethodName())));
+        });
+    }
+
+    /** Observes a single native write and returns exactly what that write returned. */
+    public static boolean observeQuarkHarvestReset(Level level, BlockPos position, BlockState reset,
+            BlockState ripe, LivingEntity actor, InteractionHand hand, BooleanSupplier original) {
+        Open open = active();
+        if (open == null || !(level instanceof ServerLevel)) return original.getAsBoolean();
+        PlayerActionScopeFrame.Key key = new PlayerActionScopeFrame.Key(level, position);
+        BlockState before = level.getBlockState(position);
+        QuarkHarvestClick click = open.quarkHarvestClick;
+        QuarkHarvestSite site = click == null ? null : click.site;
+        PlayerActionScopeFrame.Touch touch = null;
+        if (site != null && !site.writeSeen && site.key.equals(key) && click.hand == hand
+                && quarkHarvestActor(open, level, actor) && before == ripe && before != reset
+                && !reset.isAir() && before.getBlock() == reset.getBlock() && quarkTryInClick(true)) {
+            site.writeSeen = true;
+            if (open.frame.wantsTouch(key)) {
+                touch = open.frame.touch(key, before);
+                touch.quarkReset = true;
+                captureTouch(open, level, position, touch);
+            }
+        }
+        if (touch == null && before != reset) open.frame.rewrite(key, true, before);
+        PlayerActionScopeFrame.Key previous = open.quarkReset;
+        open.quarkReset = key;
+        long commandCount = CommandEntryCount.count();
+        try {
+            boolean wrote = original.getAsBoolean();
+            if (wrote && touch != null && !touch.tainted() && level.getBlockState(position) == reset
+                    && quarkHarvestActor(open, level, actor) && commandCount == CommandEntryCount.count()) {
+                touch.quarkHarvestAfter = reset;
+                site.committed = touch;
+            }
+            return wrote;
+        } finally {
+            open.quarkReset = previous;
+        }
+    }
+
+    private static boolean quarkHarvestActor(Open open, Level level, Entity actor) {
+        return actor == open.player && !open.player.isRemoved() && open.player.level() == level && !level.isClientSide()
+                && !open.frame.foreign() && !open.frame.suspended() && !open.frame.boneMealSeen()
+                && !externallyMasked(level);
     }
 
     private record QuarkPackingReceipt(ItemStack received, ItemStack sample) {
@@ -1998,6 +2197,14 @@ public final class PlayerActionScopes {
             if (open == null || open.closed) return;
             if (!(level instanceof ServerLevel) || position == null) return;
             PlayerActionScopeFrame.Key key = new PlayerActionScopeFrame.Key(level, position);
+            if (key.equals(open.quarkReset)) {
+                if ((open.frame.foreign() || open.frame.suspended() || externallyMasked(level))
+                        && level.getBlockState(position) != newState) {
+                    open.frame.rewrite(key, true, level.getBlockState(position));
+                }
+                return;
+            }
+            if (open.frame.quarkHarvestOnly) return;
             boolean touched = open.frame.touched(key);
             boolean foreign = open.frame.foreign();
             if (touched || foreign) {
@@ -2012,14 +2219,19 @@ public final class PlayerActionScopes {
             BlockState before = level.getBlockState(position);
             if (before == newState) return;
             PlayerActionScopeFrame.Touch touch = open.frame.touch(key, before);
-            touch.locationFrame = AuditBlockLocations.capture(level, position).orElse(null);
-            touch.preimage = BlockAuditPreimage.capture(System.currentTimeMillis(), level, position, before,
-                    EventTrailManager.getInstance().canAcceptAuditWrite());
-            if (open.frame.kind.isUse() && before.hasBlockEntity()) touch.contents = heldStacks(level, position, before);
-            touch.script = scriptDetail();
+            captureTouch(open, level, position, touch);
         } catch (Throwable failure) {
             report("touch", failure);
         }
+    }
+
+    private static void captureTouch(Open open, Level level, BlockPos position, PlayerActionScopeFrame.Touch touch) {
+        BlockState before = touch.before;
+        touch.locationFrame = AuditBlockLocations.capture(level, position).orElse(null);
+        touch.preimage = BlockAuditPreimage.capture(System.currentTimeMillis(), level, position, before,
+                EventTrailManager.getInstance().canAcceptAuditWrite());
+        if (open.frame.kind.isUse() && before.hasBlockEntity()) touch.contents = heldStacks(level, position, before);
+        touch.script = scriptDetail();
     }
 
     /** Masks the frame cannot see itself: a command running (Q4), or an explosion removing blocks in that level. */
@@ -2103,6 +2315,10 @@ public final class PlayerActionScopes {
                 default -> { }
             }
             if (record.location() == null) return;
+            QuarkHarvestSite site = open.quarkHarvestClick == null ? null : open.quarkHarvestClick.site;
+            if (site != null && quarkHarvestActor(open, (Level) site.key.level(), open.player) && quarkTryInClick(true)) {
+                site.note(open, record);
+            }
             switch (record.action()) {
                 case BLOCK_BREAK, BLOCK_PLACE, EXPLOSION -> open.blockRowsWritten.add(record.location());
                 case CONTAINER_WITHDRAWAL -> open.withdrawalsWritten.add(record.location());
@@ -2634,11 +2850,18 @@ public final class PlayerActionScopes {
                 case SWAP -> groups.add(List.of(row(open, touch, AuditAction.BLOCK_PLACE, location.get(),
                         planned.after(), afterEvidence(level, position, planned, now),
                         "replaced " + BuiltInRegistries.BLOCK.getKey(touch.before.getBlock()), now)));
-                case HARVEST -> groups.add(List.of(
-                        row(open, touch, AuditAction.BLOCK_BREAK, location.get(), touch.before, preimage,
-                                "harvest", now),
-                        row(open, touch, AuditAction.BLOCK_PLACE, location.get(), planned.after(),
-                                afterEvidence(level, position, planned, now), "harvest", now)));
+                case HARVEST -> {
+                    List<AuditRecord> harvest = new ArrayList<>(2);
+                    if (!touch.quarkBreakWritten) {
+                        harvest.add(row(open, touch, AuditAction.BLOCK_BREAK, location.get(), touch.before, preimage,
+                                "harvest", now));
+                    }
+                    if (!touch.quarkPlaceWritten) {
+                        harvest.add(row(open, touch, AuditAction.BLOCK_PLACE, location.get(), planned.after(),
+                                afterEvidence(level, position, planned, now), "harvest", now));
+                    }
+                    groups.add(harvest);
+                }
                 // p2gf-4 #5 (Q12), review-01 MINOR-4: a fluid source put into or taken out of a block is a place or
                 // break row of the fluid source, carrying the block it is in.
                 case FLUID_PLACE -> groups.add(List.of(fluidRow(open, touch, AuditAction.BLOCK_PLACE,
@@ -2933,6 +3156,8 @@ public final class PlayerActionScopes {
                 case BREAK, SWAP, HARVEST -> {
                     try {
                         PlayerActionScopeFrame.Touch touch = planned.touch();
+                        // Native harvest has a separate receipt boundary for its world remainder.
+                        if (touch.quarkReset) continue;
                         Optional<AuditLocation> location = location(touch);
                         if (location.isEmpty() || !(touch.key.level() instanceof Level level)) continue;
                         Set<Item> kinds = PlayerActionScopePickups.dropKinds(level, touch.key.position(),

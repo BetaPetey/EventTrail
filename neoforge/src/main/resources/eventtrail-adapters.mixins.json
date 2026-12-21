@@ -199,6 +199,7 @@
     "mantle.MantleLecternBookMixin",
     "quark.QuarkShulkerPackingMixin",
     "quark.QuarkPickarangReturnMixin",
+    "quark.QuarkSimpleHarvestMixin",
     "twilightforest.TwilightUncraftingResultSpillMixin",
     "draconicevolution.DraconicEnderCollectionMixin",
     "draconicevolution.DraconicEnderCollectionReceiptMixin",

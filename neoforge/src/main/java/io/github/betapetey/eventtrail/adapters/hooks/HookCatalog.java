@@ -450,6 +450,7 @@ public final class HookCatalog {
         one(rows, MANTLE, "mantle.MantleLecternBookMixin");
         one(rows, AdapterKey.QUARK, "quark.QuarkShulkerPackingMixin");
         one(rows, AdapterKey.QUARK, "quark.QuarkPickarangReturnMixin");
+        one(rows, AdapterKey.QUARK, "quark.QuarkSimpleHarvestMixin");
         // Twilight Forest: the Uncrafting Table result's shift-click spill.
         one(rows, TWILIGHT_FOREST, "twilightforest.TwilightUncraftingResultSpillMixin");
         one(rows, AdapterKey.WAYSTONES, "waystones.WaystonesWarpPlateMixin");

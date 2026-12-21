@@ -74,6 +74,10 @@ final class PlayerActionScopeFrame {
          * meal never taints it; every other mask does, as for any touch.
          */
         boolean growth;
+        boolean quarkReset;
+        BlockState quarkHarvestAfter;
+        boolean quarkBreakWritten;
+        boolean quarkPlaceWritten;
 
         Touch(Key key, BlockState before) {
             this.key = key;
@@ -131,6 +135,8 @@ final class PlayerActionScopeFrame {
     private int foreign;
     private int foreignWrites;
     private boolean boneMeal;
+    // A scope opened by the native payload boundary only observes its proven crop resets.
+    boolean quarkHarvestOnly;
     private boolean breakSession;
     private int touchesNotChecked;
     /**
@@ -475,6 +481,13 @@ final class PlayerActionScopeFrame {
             }
             boolean partOnly = touch.tainted();
             BlockState after = partOnly ? touch.partAfter : finalState.apply(touch.key);
+            if (touch.quarkReset) {
+                if (touch.quarkHarvestAfter != null && after == touch.quarkHarvestAfter
+                        && !(touch.quarkBreakWritten && touch.quarkPlaceWritten)) {
+                    rows.add(new Planned(touch, PlayerActionScopeRules.Outcome.HARVEST, after, partOnly));
+                }
+                continue;
+            }
             boolean produce = droppedAt(touch.key) || (handedOver && isClicked(touch.key));
             PlayerActionScopeRules.Outcome outcome =
                     PlayerActionScopeRules.classify(touch.before, after, kind, produce, touch.destroyTarget);
