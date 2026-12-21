@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.spi;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 
@@ -100,6 +101,23 @@ public interface MenuTransactionAdapter {
      */
     default Optional<MenuPhysicalBlockTarget> resolvePhysicalBlockTarget(
             MenuAdapterContext context) {
+        return Optional.empty();
+    }
+
+    /** Entity exposed by a current, exact owner menu. Empty for other physical routes. */
+    default Optional<Entity> resolvePhysicalEntity(MenuAdapterContext context) {
+        return Optional.empty();
+    }
+
+    enum EntityMenuOpening { NONE, INTERACTION, SWITCH }
+
+    /** Identifies the exact server-side caller of an admitted entity menu's open. */
+    default EntityMenuOpening physicalEntityOpening(MenuAdapterContext context) {
+        return EntityMenuOpening.NONE;
+    }
+
+    /** Pins the menu's own inputs before a repair result click and checks their native committed state afterwards. */
+    default Optional<BooleanSupplier> captureRepairResult(MenuAdapterContext context, int slotIndex, Slot slot) {
         return Optional.empty();
     }
 

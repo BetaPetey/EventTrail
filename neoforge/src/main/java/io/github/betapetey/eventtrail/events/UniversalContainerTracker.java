@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.adapters.AdapterFamilyMisses;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.ItemsNotTrackedOpens;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
+import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.adapters.hooks.OpenActionAbort;
 import io.github.betapetey.eventtrail.inventory.adapters.HeldItemHandlerMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.adapters.OtherPlayerStoreMenuAdapter;
@@ -45,6 +46,7 @@ import io.github.betapetey.eventtrail.inventory.moving.MovingStorageEpoch;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
@@ -69,6 +71,7 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -212,6 +215,7 @@ public final class UniversalContainerTracker {
     private static final Map<UUID, InputTick> INPUT_TICKS = new ConcurrentHashMap<>();
     private static final Map<UUID, Session> SESSIONS = new ConcurrentHashMap<>();
     private static final ThreadLocal<ActionToken> ACTIVE_AUTHORITATIVE_ACTION = new ThreadLocal<>();
+    private static final ThreadLocal<PayloadMenuSwitch> PAYLOAD_MENU_SWITCH = new ThreadLocal<>();
     private static final AtomicLong NEXT_SESSION_ID = new AtomicLong();
     private static volatile long runtimeGeneration;
     private static final StandardPhysicalMenuAdapter STANDARD_PHYSICAL = new StandardPhysicalMenuAdapter();
@@ -442,19 +446,60 @@ public final class UniversalContainerTracker {
      */
     public static Runnable countPayloadInputFirst(Object listener, Runnable work) {
         if (work == null || !(listener instanceof ServerGamePacketListenerImpl connection)) return work;
-        return () -> {
-            countPayloadSender(connection);
+        return () -> withPayloadMenuSwitch(connection, () -> {
             work.run();
-        };
+            return null;
+        });
     }
 
     /** D-674: as {@link #countPayloadInputFirst(Object, Runnable)}, for the value-returning form of the work. */
     public static <T> Supplier<T> countPayloadInputFirst(Object listener, Supplier<T> work) {
         if (work == null || !(listener instanceof ServerGamePacketListenerImpl connection)) return work;
-        return () -> {
-            countPayloadSender(connection);
+        return () -> withPayloadMenuSwitch(connection, work);
+    }
+
+    private static <T> T withPayloadMenuSwitch(ServerGamePacketListenerImpl connection, Supplier<T> work) {
+        countPayloadSender(connection);
+        ServerPlayer player = connection.player;
+        Session session = player == null ? null : SESSIONS.get(player.getUUID());
+        PayloadMenuSwitch parent = PAYLOAD_MENU_SWITCH.get();
+        if (session != null && session.isAdapterEntityMenu() && player.containerMenu == session.menu) {
+            PAYLOAD_MENU_SWITCH.set(new PayloadMenuSwitch(player, session));
+        } else {
+            PAYLOAD_MENU_SWITCH.remove();
+        }
+        try {
             return work.get();
-        };
+        } finally {
+            if (parent == null) PAYLOAD_MENU_SWITCH.remove();
+            else PAYLOAD_MENU_SWITCH.set(parent);
+        }
+    }
+
+    /** One bounded custom-payload task, with its exact previously admitted screen and observed close. */
+    private static final class PayloadMenuSwitch {
+        private final ServerPlayer player;
+        private final Session previous;
+        private Entity closedEntity;
+
+        private PayloadMenuSwitch(ServerPlayer player, Session previous) {
+            this.player = player;
+            this.previous = previous;
+        }
+
+        private void closed(ServerPlayer actor, AbstractContainerMenu menu, Session session) {
+            if (actor != player || session != previous || previous.menu != menu) return;
+            if (currentPhysicalTarget(actor, previous).isEmpty()) return;
+            closedEntity = (Entity) previous.physicalBacking.ownershipMembers().getFirst();
+        }
+
+        private boolean accept(ServerPlayer actor, AbstractContainerMenu menu, MenuTransactionAdapter adapter,
+                Entity target) {
+            Entity closed = closedEntity;
+            closedEntity = null;
+            return actor == player && closed == target && previous.adapter == adapter
+                    && previous.menu != menu && previous.menu.getType() != menu.getType();
+        }
     }
 
     private static void countPayloadSender(ServerGamePacketListenerImpl connection) {
@@ -700,6 +745,14 @@ public final class UniversalContainerTracker {
                         independentTarget = selection.adapter().resolveMenuBackingTarget(
                                 new MenuAdapterContext(menu, player, false));
                     } else {
+                        var entity = selection.adapter().resolvePhysicalEntity(physicalContext);
+                        if (entity.isPresent()) {
+                            if (!openAdapterEntity(player, menu, selection.adapter(), entity.orElseThrow(),
+                                    clicked, accessTracking) && accessTracking) {
+                                NeoForgeContainerAccessAuditBridge.unresolvedTarget();
+                            }
+                            return;
+                        }
                         adapterPhysicalTarget = selection.adapter().resolvePhysicalBlockTarget(physicalContext);
                     }
                 } catch (RuntimeException | LinkageError failure) {
@@ -1572,7 +1625,10 @@ public final class UniversalContainerTracker {
 
         Session session = SESSIONS.get(player.getUUID());
         if (session == null || !isExactMenuIdentity(session.menu, menu)) return;
+        NeoForgeItemDropAuditBridge.observeMenuClosed(player, menu);
         if (!SESSIONS.remove(player.getUUID(), session)) return;
+        PayloadMenuSwitch window = PAYLOAD_MENU_SWITCH.get();
+        if (window != null) window.closed(player, menu, session);
         clearActiveAuthoritativeForSession(session);
         if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
             // GF-WARNINGS (GF-QUICKMOVE carry): items held from the device at this close are counted, not dropped
@@ -1585,7 +1641,9 @@ public final class UniversalContainerTracker {
         }
 
         if (session.strategy == ObservationStrategy.ACTION_SCOPED_PHYSICAL) {
-            resolvePhysicalClose(player, session);
+            RobitInputClose robitClose = session.robitInputClose;
+            resolveRobitInputClose(player, session);
+            resolvePhysicalClose(player, session, robitClose);
         }
     }
 
@@ -1656,6 +1714,7 @@ public final class UniversalContainerTracker {
      */
     public static void publishHeldTakeBeforeForcedClose(ServerPlayer player) {
         try {
+            captureRobitInputClose(player);
             heldTakeBeforeForcedClose(player, PRODUCTION_FORCED_CLOSE_IO);
         } catch (Throwable failure) {
             entryFailed("forced close", player, failure);
@@ -1728,6 +1787,7 @@ public final class UniversalContainerTracker {
         // Published or refused, the take leaves the escrow here, so it is never written again.
         session.cursorEscrow = Optional.empty();
         session.cursorRoleEscrow = Optional.empty();
+        session.robitCraftedCursorQuantity = 0L;
         return outcome;
     }
 
@@ -1993,8 +2053,8 @@ public final class UniversalContainerTracker {
             // a probe failure counted by the fail-safe skips this action like any other capture failure.
             Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles =
                     probeDepositRolesBeforeClick(player, session, clickedSlotIndex, clickType, clickedRole);
-            WorldGridCraft.Probe worldGridCraft =
-                    probeWorldGridCraft(player, session, clickedSlotIndex, clickType, clickedRole);
+            MenuResultProbe resultProbe = clickType == ClickType.THROW ? null
+                    : probeMenuResult(player, session, clickedSlotIndex, clickType, clickedRole);
             var stackTransition = session.adapter.captureStackTransition(
                     new MenuAdapterContext(menu, player, false), clickedSlotIndex, clickType);
             if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
@@ -2022,7 +2082,7 @@ public final class UniversalContainerTracker {
                     actionGuard,
                     stackTransition,
                     beforeAcceptingDepositRoles,
-                    worldGridCraft);
+                    resultProbe);
         } catch (RuntimeException | LinkageError failure) {
             endActionOrSession(player, session, adapterFailures, "pre-action");
             LOGGER.warn("Container action capture failed for {}; no transaction was attributed ({})",
@@ -2111,20 +2171,25 @@ public final class UniversalContainerTracker {
         }
     }
 
-    private static WorldGridCraft.Probe probeWorldGridCraft(
+    private record MenuResultProbe(WorldGridCraft.Probe result, Optional<BooleanSupplier> repairCommit) {}
+
+    private static MenuResultProbe probeMenuResult(
             ServerPlayer player, Session session, int clickedSlotIndex, ClickType clickType,
             InventorySlotRole clickedRole) {
         try {
             if (clickedRole != InventorySlotRole.CRAFTING_OUTPUT
                     || (clickType != ClickType.PICKUP && clickType != ClickType.QUICK_MOVE
-                            && clickType != ClickType.SWAP)
+                            && clickType != ClickType.SWAP && clickType != ClickType.THROW)
                     || clickedSlotIndex < 0 || clickedSlotIndex >= session.menu.slots.size()) {
                 return null;
             }
             MenuAdapterContext context = new MenuAdapterContext(
                     session.menu, player, session.physicalContainer != null);
             Slot slot = session.menu.slots.get(clickedSlotIndex);
-            if (!session.adapter.isWorldGridCraftOutput(context, clickedSlotIndex, slot)) return null;
+            boolean craft = session.adapter.isWorldGridCraftOutput(context, clickedSlotIndex, slot);
+            Optional<BooleanSupplier> repair = !craft && session.isAdapterEntityMenu()
+                    ? session.adapter.captureRepairResult(context, clickedSlotIndex, slot) : Optional.empty();
+            if (!craft && repair.isEmpty()) return null;
             ItemStack stack = slot.getItem();
             if (stack.isEmpty()) return null;
 
@@ -2134,7 +2199,8 @@ public final class UniversalContainerTracker {
             } catch (IllegalArgumentException unidentified) {
                 return null; // no audit identity, so no transfer of it can be proven: nothing to probe
             }
-            return new WorldGridCraft.Probe(item, stack.getCount(), clickType != ClickType.QUICK_MOVE);
+            return new MenuResultProbe(
+                    new WorldGridCraft.Probe(item, stack.getCount(), clickType != ClickType.QUICK_MOVE), repair);
         } catch (RuntimeException | LinkageError failure) {
             adapterFailed(session.adapter, SITE_ACTION_ROLE, failure);
             return null;
@@ -2304,6 +2370,8 @@ public final class UniversalContainerTracker {
                 ACTIVE_AUTHORITATIVE_ACTION.remove();
             }
             session.actionInProgress = false;
+            boolean reconciledRobitDrop = session.reconciledRobitDropAction == token.actionSequence;
+            session.reconciledRobitDropAction = 0;
             // GF-WARNINGS (B46, KLL R5; GF-QUICKMOVE carry "the close inside a click"): the player, menu or session
             // changed before this action completed. It records nothing, as before, and is named and counted.
             String changed = player == null || player.getUUID() == null || player != token.player ? "player"
@@ -2473,24 +2541,27 @@ public final class UniversalContainerTracker {
                                 EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
                         return;
                     }
-                    if (token.worldGridCraft != null && overrideProof.isEmpty()
+                    if (token.resultProbe != null && overrideProof.isEmpty()
                             && !adapterFailedSince(adapterFailures)) {
-                        OptionalLong crafted = worldGridCraft(player, session, token, after, result,
+                        OptionalLong delivered = committedMenuResult(player, session, token, after, result,
                                 currentTarget.orElseThrow(), adapterFailures);
-                        if (crafted.isPresent()) {
-                            // GF-WORLDGRID (Owner, 2026-11-15): record what reached the crafter as one withdrawal
-                            // from the block. The ingredients write nothing. The result on the cursor is now the
-                            // crafter's own, so the next click starts without device escrow.
+                        if (delivered.isPresent()) {
+                            // Account for the crafted increment now. A proven take already on the cursor
+                            // keeps its own custody until it is stowed or returned at close.
                             var transfer = new PhysicalInventoryRoleResolver.RoleTransfer(
-                                    TransactionDirection.WITHDRAWAL, token.worldGridCraft.result(),
-                                    crafted.getAsLong(), InventorySlotRole.STORAGE);
+                                    TransactionDirection.WITHDRAWAL, token.resultProbe.result().result(),
+                                    delivered.getAsLong(), InventorySlotRole.STORAGE);
+                            var priorEscrow = session.cursorEscrow;
+                            var priorRoleEscrow = session.cursorRoleEscrow;
+                            long creditedCursorQuantity = priorEscrow.isPresent()
+                                    ? Math.addExact(session.robitCraftedCursorQuantity, delivered.getAsLong()) : 0L;
                             session.clearUnresolvedActionEvidence();
+                            session.cursorEscrow = priorEscrow;
+                            session.cursorRoleEscrow = priorRoleEscrow;
+                            session.robitCraftedCursorQuantity = creditedCursorQuantity;
                             session.lastPlayerTotals = after.custody().player();
                             publishTransfers(player, List.of(physicalTransferEvidence(
                                     player, session, token.actionSequence, transfer, currentTarget.orElseThrow())));
-                            LOGGER.debug("A world-grid craft by {} withdrew {} crafted item(s)",
-                                    EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64),
-                                    crafted.getAsLong());
                             return;
                         }
                     }
@@ -2526,7 +2597,8 @@ public final class UniversalContainerTracker {
                     // GF-WARNINGS (B45, r2 m-2): counted only when no row was written for this click: the first pass
                     // refused, the nested pass (if it ran) refused too, and the escrow rule published nothing. The
                     // detail is the first pass's reason only; the nested reason stays in the debug line above.
-                    if (!escrowPublished) {
+                    if (!escrowPublished && !(reconciledRobitDrop
+                            && result.failureReason() == PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION)) {
                         reportUnattributableAction(session.adapter, String.valueOf(result.failureReason()));
                     }
                     return;
@@ -2588,6 +2660,10 @@ public final class UniversalContainerTracker {
                     return;
                 }
 
+                if (session.robitCraftedCursorQuantity != 0L && (!session.cursorEscrow.equals(result.nextEscrow())
+                        || !token.before.custody().cursor().equals(after.custody().cursor()))) {
+                    session.robitCraftedCursorQuantity = 0L;
+                }
                 session.cursorEscrow = result.nextEscrow();
                 session.cursorRoleEscrow = roleResult.nextEscrow();
                 session.lastPlayerTotals = after.custody().player();
@@ -3195,27 +3271,59 @@ public final class UniversalContainerTracker {
                 && cloneOnlyChange(token.before.custody(), after.custody());
     }
 
-    private static OptionalLong worldGridCraft(
+    private static OptionalLong committedMenuResult(
             ServerPlayer player, Session session, ActionToken token, CapturedActionState after,
             PhysicalInventoryActionCorrelator.Result result, ContainerTarget currentTarget, long adapterFailures) {
-        if (CommandEntryCount.count() != token.commandEntriesMark || CommandPresence.inCommand()
+        if (token.commandTaintedStorageTransfer()
+                || CommandEntryCount.count() != token.commandEntriesMark || CommandPresence.inCommand()
                 || result.failureReason() != PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION
-                || player.isSpectator() || EventTrailEventHandler.isFakePlayer(player)
-                || !session.cursorEscrow.isEmpty() || !session.cursorRoleEscrow.isEmpty()) {
+                || player.isSpectator() || EventTrailEventHandler.isFakePlayer(player)) {
             return OptionalLong.empty();
         }
         BackingContextKind kind = currentTarget.backingContextKind();
-        if (kind != BackingContextKind.WORLD_BLOCK && kind != BackingContextKind.COMPOUND_BLOCK) {
+        if (kind != BackingContextKind.WORLD_BLOCK && kind != BackingContextKind.COMPOUND_BLOCK
+                && !session.isAdapterEntityMenu()) return OptionalLong.empty();
+        MenuResultProbe evidence = token.resultProbe;
+        if (evidence.repairCommit().isPresent() && !evidence.repairCommit().orElseThrow().getAsBoolean()) {
             return OptionalLong.empty();
         }
-        WorldGridCraft.Probe probe = token.worldGridCraft;
+        WorldGridCraft.Probe probe = evidence.result();
+        if ((session.cursorEscrow.isPresent() || session.cursorRoleEscrow.isPresent())
+                && !retainsRobitCraftEscrow(session, token, after, evidence)) {
+            return OptionalLong.empty();
+        }
+        boolean partialQuickMove = session.isAdapterEntityMenu() && evidence.repairCommit().isEmpty();
         WorldGridCraft.Result craft = WorldGridCraft.classify(probe, token.before.custody(), after.custody(),
-                roleSnapshot(token.before.device()), roleSnapshot(after.device()));
-        if (!craft.craft()) return OptionalLong.empty();
+                roleSnapshot(token.before.device()), roleSnapshot(after.device()), partialQuickMove);
+        if (!craft.craft() || evidence.repairCommit().isPresent() && craft.crafted() != probe.countBefore()) {
+            return OptionalLong.empty();
+        }
         var transfer = new PhysicalInventoryRoleResolver.RoleTransfer(
                 TransactionDirection.WITHDRAWAL, probe.result(), craft.crafted(), InventorySlotRole.STORAGE);
         return isTransferCompatibleWithAction(player, token, transfer, null) && !adapterFailedSince(adapterFailures)
                 ? OptionalLong.of(craft.crafted()) : OptionalLong.empty();
+    }
+
+    private static boolean retainsRobitCraftEscrow(
+            Session session, ActionToken token, CapturedActionState after, MenuResultProbe evidence) {
+        if (!session.isAdapterEntityMenu() || token.clickType != ClickType.PICKUP
+                || evidence.repairCommit().isPresent()
+                || session.cursorEscrow.isEmpty() || session.cursorRoleEscrow.isEmpty()) {
+            return false;
+        }
+        var escrow = session.cursorEscrow.orElseThrow();
+        var roleEscrow = session.cursorRoleEscrow.orElseThrow();
+        var probe = evidence.result();
+        if (!probe.result().equals(escrow.item()) || !escrow.item().equals(roleEscrow.item())
+                || escrow.quantity() != roleEscrow.quantity() || roleEscrow.role() != InventorySlotRole.STORAGE) {
+            return false;
+        }
+        var before = token.before.custody();
+        var committed = after.custody();
+        long priorQuantity = Math.addExact(escrow.quantity(), session.robitCraftedCursorQuantity);
+        return before.player().equals(committed.player())
+                && before.cursor().equals(Map.of(escrow.item(), priorQuantity))
+                && committed.cursor().equals(Map.of(escrow.item(), Math.addExact(priorQuantity, probe.countBefore())));
     }
 
     /**
@@ -3455,7 +3563,213 @@ public final class UniversalContainerTracker {
                 transfer.role());
     }
 
-    private static void resolvePhysicalClose(ServerPlayer player, Session session) {
+    public enum RobitDropRoute { THROW, CRAFT_SPILL, GRID_CLOSE }
+
+    /** Captures the already admitted Robit and the bounded source of this native toss. */
+    public static Optional<RobitDropScope> captureRobitDrop(ServerPlayer player, AbstractContainerMenu menu,
+            RobitDropRoute route, int index, int button) {
+        Session session = SESSIONS.get(player.getUUID());
+        if (session == null || session.menu != menu || !session.isAdapterEntityMenu()
+                || route == RobitDropRoute.GRID_CLOSE && session.actionInProgress
+                || currentPhysicalTarget(player, session).isEmpty()) return Optional.empty();
+
+        MenuAdapterContext context = new MenuAdapterContext(menu, player, false);
+        Entity entity = session.adapter.resolvePhysicalEntity(context).orElse(null);
+        if (entity == null) return Optional.empty();
+        ItemStack source = ItemStack.EMPTY;
+        int expectedCount = 0;
+        MenuResultProbe result = null;
+        if (route == RobitDropRoute.THROW) {
+            var role = session.ownedSlotRole(index);
+            if (role == null || (role != InventorySlotRole.CRAFTING_OUTPUT && !role.isRealDeviceCustody())) {
+                return Optional.empty();
+            }
+            var slot = menu.getSlot(index);
+            if (!slot.mayPickup(player) || slot.getItem().isEmpty()) return Optional.empty();
+            if (role == InventorySlotRole.CRAFTING_OUTPUT) {
+                if (!menu.getCarried().isEmpty()) return Optional.empty();
+                result = probeMenuResult(player, session, index, ClickType.THROW, role);
+                if (result == null) return Optional.empty();
+            } else {
+                source = slot.getItem().copy();
+                expectedCount = button == 0 ? 1 : source.getCount();
+            }
+        } else if (route == RobitDropRoute.CRAFT_SPILL) {
+            result = probeMenuResult(player, session, index, ClickType.QUICK_MOVE, session.ownedSlotRole(index));
+            if (result == null || result.repairCommit().isPresent()) return Optional.empty();
+        }
+
+        CapturedActionState before = capturePhysicalAction(player, session);
+        if (before == null) return Optional.empty();
+        ServerLevel level = player.serverLevel();
+        var pose = entity.position();
+        BooleanSupplier afterClose = EntityBackingGuard.capture(session.target, level, entity,
+                UniversalContainerTracker::runtimeGeneration,
+                () -> !OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId()),
+                () -> player.level() == level && player.isAlive() && !player.isRemoved() && !player.isSpectator()
+                        && level.getEntity(player.getUUID()) == player && NeoForgePlayerProvenance.isListedPlayer(player),
+                () -> pose.equals(entity.position()),
+                failure -> adapterFailed(session.adapter, SITE_SESSION_GUARD, failure));
+        return Optional.of(new RobitDropScope(player, session, route, index, source, expectedCount, result, before, afterClose));
+    }
+
+    public static final class RobitDropScope {
+        private final ServerPlayer player;
+        private final Session session;
+        private final RobitDropRoute route;
+        private final int index;
+        private final ItemStack source;
+        private final int expectedCount;
+        private final MenuResultProbe result;
+        private final CapturedActionState before;
+        private final BooleanSupplier afterClose;
+        private final Map<InventoryItemIdentity, Long> gridBudget;
+        private final long actionSequence;
+        private boolean nativeClose;
+
+        private RobitDropScope(ServerPlayer player, Session session, RobitDropRoute route, int index,
+                ItemStack source, int expectedCount, MenuResultProbe result, CapturedActionState before,
+                BooleanSupplier afterClose) {
+            this.player = player;
+            this.session = session;
+            this.route = route;
+            this.index = index;
+            this.source = source;
+            this.expectedCount = expectedCount;
+            this.result = result;
+            this.before = before;
+            this.afterClose = afterClose;
+            this.actionSequence = session.actionSequence;
+            this.gridBudget = route == RobitDropRoute.GRID_CLOSE ? new HashMap<>(before.custody().device()) : Map.of();
+        }
+
+        public boolean live() {
+            return SESSIONS.get(player.getUUID()) == session && currentPhysicalTarget(player, session).isPresent();
+        }
+
+        public boolean reserve(ItemStack candidate) {
+            if (candidate.isEmpty() || !live()) return false;
+            if (route == RobitDropRoute.THROW && result == null) {
+                return ItemStack.isSameItemSameComponents(source, candidate) && candidate.getCount() == expectedCount;
+            }
+            var item = InventoryItemIdentity.of(candidate);
+            if (result != null) {
+                var shown = result.result();
+                return shown.result().equals(item) && (route == RobitDropRoute.THROW
+                        ? candidate.getCount() == shown.countBefore() : candidate.getCount() < shown.countBefore());
+            }
+            long remaining = gridBudget.getOrDefault(item, 0L) - candidate.getCount();
+            if (remaining < 0L) return false;
+            gridBudget.put(item, remaining);
+            return true;
+        }
+
+        public void observeClose(ServerPlayer actor, AbstractContainerMenu menu) {
+            if (route != RobitDropRoute.GRID_CLOSE || actor != player || menu != session.menu || !live()) return;
+            var after = capturePhysicalAction(player, session);
+            nativeClose = after != null && after.custody().device().isEmpty();
+        }
+
+        /** Checks the committed source even when the world admitted only part of its original toss. */
+        public boolean committed(ItemStack candidate) {
+            if (route == RobitDropRoute.GRID_CLOSE) {
+                return nativeClose && player.containerMenu == player.inventoryMenu
+                        && SESSIONS.get(player.getUUID()) == null && afterClose.getAsBoolean();
+            }
+            if (!live()) return false;
+            if (route == RobitDropRoute.THROW && result == null) {
+                ItemStack remaining = session.menu.getSlot(index).getItem();
+                return source.getCount() - remaining.getCount() == expectedCount
+                        && (remaining.isEmpty() || ItemStack.isSameItemSameComponents(source, remaining));
+            }
+            var after = capturePhysicalAction(player, session);
+            if (after == null) return false;
+            var shown = result.result();
+            if (route == RobitDropRoute.THROW) {
+                if (result.repairCommit().isPresent() && !result.repairCommit().orElseThrow().getAsBoolean()) {
+                    return false;
+                }
+                return WorldGridCraft.classifyFullDiscard(shown, before.custody(), after.custody(),
+                        roleSnapshot(before.device()), roleSnapshot(after.device()), candidate.getCount()).craft();
+            }
+            var craft = WorldGridCraft.classify(shown, before.custody(), after.custody(),
+                    roleSnapshot(before.device()), roleSnapshot(after.device()), true);
+            return craft.craft() && after.custody().cursor().equals(before.custody().cursor())
+                    && (craft.crafted() + candidate.getCount()) % shown.countBefore() == 0;
+        }
+
+        /** The native drop boundary already settled this exact click's non-conserving leg. */
+        public void accountForClickRefusal() {
+            if (route != RobitDropRoute.GRID_CLOSE && session.actionInProgress
+                    && session.actionSequence == actionSequence) {
+                session.reconciledRobitDropAction = actionSequence;
+            }
+        }
+
+        public AuditLocation location() {
+            return new AuditLocation(ResourceLocation.parse(session.target.dimensionId()), session.target.accessPosition());
+        }
+    }
+
+    private record RobitInputClose(CapturedActionState before, long commandEntries) {}
+
+    /** The existing doCloseContainer wrapper runs while the native input containers still hold their contents. */
+    private static void captureRobitInputClose(ServerPlayer player) {
+        if (player == null || CommandPresence.inCommand()) return;
+        Session session = SESSIONS.get(player.getUUID());
+        if (session == null || session.robitInputClose != null || session.actionInProgress
+                || !session.isAdapterEntityMenu()
+                || session.physicalBacking.slots().stream().noneMatch(slot -> slot.role() == InventorySlotRole.CRAFTING_OUTPUT)
+                || currentPhysicalTarget(player, session).isEmpty()) return;
+        CapturedActionState before = capturePhysicalAction(player, session);
+        if (before != null && (!before.custody().device().isEmpty() || session.robitCraftedCursorQuantity != 0L)) {
+            session.robitInputClose = new RobitInputClose(before, CommandEntryCount.count());
+        }
+    }
+
+    private static void resolveRobitInputClose(ServerPlayer player, Session session) {
+        RobitInputClose closing = session.robitInputClose;
+        session.robitInputClose = null;
+        if (closing == null || closing.commandEntries() != CommandEntryCount.count() || CommandPresence.inCommand()) {
+            return;
+        }
+        Optional<ContainerTarget> target = currentPhysicalTarget(player, session);
+        if (target.isEmpty()) return;
+        var after = capturePhysicalAction(player, session);
+        if (after == null || !after.custody().device().isEmpty() || !after.custody().cursor().isEmpty()) return;
+
+        // Vanilla clears the real inputs on close and returns what fits. If the same item could have arrived
+        // from the old cursor, count it only when both sources can be accounted for in full.
+        var before = closing.before().custody();
+        Set<InventoryItemIdentity> items = new HashSet<>(before.player().keySet());
+        items.addAll(after.custody().player().keySet());
+        Map<InventoryItemIdentity, Long> returned = new HashMap<>();
+        for (InventoryItemIdentity item : items) {
+            long gained = after.custody().player().getOrDefault(item, 0L) - before.player().getOrDefault(item, 0L);
+            long input = before.device().getOrDefault(item, 0L);
+            long cursor = before.cursor().getOrDefault(item, 0L);
+            if (gained < 0 || gained > input + cursor) return;
+            if (gained > 0 && input > 0 && (cursor == 0 || gained == input + cursor)) {
+                returned.put(item, gained - cursor);
+            }
+        }
+        if (returned.isEmpty() || !EventTrailManager.getInstance().admitCapture()) return;
+        long sequence = session.nextActionSequence();
+        List<InventoryTransactionEvidence> transfers = new ArrayList<>();
+        returned.forEach((item, count) -> transfers.add(physicalTransferEvidence(player, session, sequence,
+                new PhysicalInventoryRoleResolver.RoleTransfer(TransactionDirection.WITHDRAWAL, item, count,
+                        InventorySlotRole.STORAGE), target.orElseThrow())));
+        publishTransfers(player, transfers);
+        // The generic cursor-retention proof compares whole player totals. Account for these separately proved
+        // input returns so both proven sources can settle once in the same close.
+        if (before.player().equals(session.lastPlayerTotals)) {
+            var expected = new HashMap<>(session.lastPlayerTotals);
+            returned.forEach((item, count) -> expected.merge(item, count, Long::sum));
+            session.lastPlayerTotals = Map.copyOf(expected);
+        }
+    }
+
+    private static void resolvePhysicalClose(ServerPlayer player, Session session, RobitInputClose robitClose) {
         // GF-RESYNC r2 (review-01 MINOR-1, root fix): a close inside a click (a mod that closes the menu, or opens
         // another, from a slot callback) runs between that click's before and after captures. The escrow and the
         // player totals are the previous click's, and the inventory already holds this click's changes, so the
@@ -3504,7 +3818,7 @@ public final class UniversalContainerTracker {
             session.clearActionState();
             return;
         }
-        if (!retainedOnClose(player, session, current.totals, escrow)) {
+        if (!retainedOnClose(player, session, current.totals, escrow, robitClose)) {
             closeCursorUntraced(session, "not-retained");
             session.clearActionState();
             return;
@@ -3533,8 +3847,17 @@ public final class UniversalContainerTracker {
 
     private static boolean retainedOnClose(
             ServerPlayer player, Session session, Map<InventoryItemIdentity, Long> current,
-            PhysicalInventoryActionCorrelator.CursorEscrow escrow) {
+            PhysicalInventoryActionCorrelator.CursorEscrow escrow, RobitInputClose robitClose) {
         Map<InventoryItemIdentity, Long> before = session.lastPlayerTotals;
+        if (session.robitCraftedCursorQuantity != 0L) {
+            // The live Robit close must return the entire previously proved merged cursor.
+            // The withdrawal published by the caller still counts only the old escrow.
+            long count = Math.addExact(escrow.quantity(), session.robitCraftedCursorQuantity);
+            return robitClose != null && robitClose.commandEntries() == CommandEntryCount.count()
+                    && !CommandPresence.inCommand() && session.menu.getCarried().isEmpty()
+                    && robitClose.before().custody().cursor().equals(Map.of(escrow.item(), count))
+                    && isExactCloseRetention(before, current, escrow.item(), count);
+        }
         if (!session.savesHeldContentsOnClose()) {
             return isExactCloseRetention(before, current, escrow.item(), escrow.quantity());
         }
@@ -3984,6 +4307,7 @@ public final class UniversalContainerTracker {
             }
             session.cursorEscrow = Optional.empty();
             session.cursorRoleEscrow = Optional.empty();
+            session.robitCraftedCursorQuantity = 0L;
             session.lastPlayerTotals = null;
             session.lastCloseHeldPins = List.of();
             if (refused != null) closeCursorUntraced(session, refused);
@@ -4462,6 +4786,65 @@ public final class UniversalContainerTracker {
         }
         openPhysicalSession(player.getUUID(), new Session(menu, bound, null, null,
                 ObservationStrategy.ACTION_SCOPED_PHYSICAL, STANDARD_PHYSICAL, currentBacking, binding));
+        return true;
+    }
+
+    private static boolean openAdapterEntity(ServerPlayer player, AbstractContainerMenu menu,
+            MenuTransactionAdapter adapter, Entity entity, RecentTarget clicked, boolean accessTracking) {
+        MenuAdapterContext context = new MenuAdapterContext(menu, player, false);
+        ServerLevel level = player.serverLevel();
+        UUID uuid = entity.getUUID();
+        if (uuid == null || entity.level() != level) return false;
+        boolean authenticated = switch (adapter.physicalEntityOpening(context)) {
+            case INTERACTION -> clicked != null && clicked.entityInteraction != null
+                    && clicked.entityInteraction.entity() == entity && clicked.entityInteraction.level() == level
+                    && uuid.equals(clicked.entityInteraction.uuid()) && clicked.pos.equals(entity.blockPosition())
+                    && !player.isShiftKeyDown();
+            case SWITCH -> {
+                PayloadMenuSwitch window = PAYLOAD_MENU_SWITCH.get();
+                yield window != null && window.accept(player, menu, adapter, entity);
+            }
+            case NONE -> false;
+        };
+        if (!authenticated) return false;
+
+        BlockPos position = entity.blockPosition();
+        var pose = entity.position();
+        String label = interactionLabel(entity.getName().getString());
+        String identity = ContainerTarget.entityKey(uuid);
+        ContainerTarget target = ContainerTarget.block(level.dimension().location().toString(),
+                position, label, BackingContextKind.ENTITY_BOUND, identity);
+        var backing = MenuPhysicalBacking.resolve(menu, player.getInventory(), identity, BackingContextKind.ENTITY_BOUND,
+                () -> adapter.resolvePhysicalEntity(context).filter(current -> current == entity)
+                        .flatMap(ignored -> adapter.describePhysicalBacking(context))
+                        .filter(description -> description.ownerIdentity() == entity));
+        if (backing.isEmpty()) return false;
+        MenuPhysicalBacking cells = backing.orElseThrow();
+        BooleanSupplier authority = EntityBackingGuard.capture(target, level, entity,
+                UniversalContainerTracker::runtimeGeneration,
+                () -> !OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(adapter.adapterId()),
+                () -> player.level() == level && player.containerMenu == menu && player.isAlive() && !player.isRemoved()
+                        && !player.isSpectator() && !EventTrailEventHandler.isFakePlayer(player)
+                        && level.getEntity(player.getUUID()) == player && player.server != null
+                        && player.server.getPlayerList().getPlayer(player.getUUID()) == player,
+                () -> pose.equals(entity.position()) && cells.isCurrent(),
+                failure -> adapterFailed(adapter, SITE_SESSION_GUARD, failure));
+        var location = PhysicalContainerLocationBinding.captureEntity(level, target, authority);
+        if (location.isEmpty()) return false;
+
+        PhysicalContainerLocationBinding binding = location.orElseThrow();
+        if (accessTracking) {
+            var type = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
+            if (type == null) {
+                NeoForgeContainerAccessAuditBridge.unresolvedTarget();
+            } else {
+                NeoForgeContainerAccessAuditBridge.observeOpen(player, menu,
+                        ContainerAccessTargetSnapshot.from(target, type.toString(), adapter.adapterId()),
+                        binding.accessGuard());
+            }
+        }
+        openPhysicalSession(player.getUUID(), new Session(menu, target, null, null,
+                ObservationStrategy.ACTION_SCOPED_PHYSICAL, adapter, cells, binding));
         return true;
     }
 
@@ -5078,8 +5461,8 @@ public final class UniversalContainerTracker {
         private final Optional<Supplier<Optional<MenuTransactionAdapter.StackTransition>>> stackTransition;
         /** GF-QUICKMOVE: per exact item, the device roles with a slot that accepted it before the click. */
         private final Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles;
-        /** Null unless the click is a take from a declared world-grid output. */
-        private final WorldGridCraft.Probe worldGridCraft;
+        /** Null unless the click could take from a declared Crafting or Repair result. */
+        private final MenuResultProbe resultProbe;
         private final ItemStack draconiumShiftSource;
         private final ScannerDragState scannerDragState;
         private final ScannerDragReceipt scannerDragReceipt;
@@ -5113,7 +5496,7 @@ public final class UniversalContainerTracker {
                 Optional<BooleanSupplier> actionGuard,
                 Optional<Supplier<Optional<MenuTransactionAdapter.StackTransition>>> stackTransition,
                 Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles,
-                WorldGridCraft.Probe worldGridCraft) {
+                MenuResultProbe resultProbe) {
             this.playerId = player.getUUID();
             this.player = player;
             this.session = session;
@@ -5130,7 +5513,7 @@ public final class UniversalContainerTracker {
             this.stackTransition = Objects.requireNonNull(stackTransition, "stackTransition");
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
-            this.worldGridCraft = worldGridCraft;
+            this.resultProbe = resultProbe;
             this.draconiumShiftSource = session.isDraconiumChest()
                     && clickType == ClickType.QUICK_MOVE && clickedRole == InventorySlotRole.PLAYER
                     ? session.menu.getSlot(clickedSlotIndex).getItem().copy() : ItemStack.EMPTY;
@@ -5172,7 +5555,7 @@ public final class UniversalContainerTracker {
             this.actionGuard = Optional.empty();
             this.stackTransition = Optional.empty();
             this.beforeAcceptingDepositRoles = Map.of();
-            this.worldGridCraft = null;
+            this.resultProbe = null;
             this.draconiumShiftSource = ItemStack.EMPTY;
             this.scannerDragState = null;
             this.scannerDragReceipt = null;
@@ -5237,7 +5620,10 @@ public final class UniversalContainerTracker {
         private Optional<PhysicalInventoryRoleResolver.RoleEscrow> cursorRoleEscrow =
                 Optional.empty();
         private Map<InventoryItemIdentity, Long> lastPlayerTotals;
+        private long robitCraftedCursorQuantity;
         private List<HeldBackingStacks.Pin> lastCloseHeldPins = List.of();
+        private RobitInputClose robitInputClose;
+        private long reconciledRobitDropAction;
         /**
          * R2-menu (review-01 MAJOR-1): an action of this session was not recorded and its cursor evidence was cleared
          * while device items may be on the cursor. Set at every exit that keeps the session after such a skip, at the
@@ -5287,7 +5673,7 @@ public final class UniversalContainerTracker {
         }
 
         private boolean guardsPhysicalMenuCommandCredit() {
-            return isCreatePackagePort() || isCreateSchematic() || isCataclysmMinistrosity() || isSecurityCraftScanner()
+            return isAdapterEntityMenu() || isCreatePackagePort() || isCreateSchematic() || isCataclysmMinistrosity() || isSecurityCraftScanner()
                     || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
@@ -5304,6 +5690,12 @@ public final class UniversalContainerTracker {
         private boolean isDraconiumChest() {
             return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                     && DraconicOwnedMachines.isChestMenu(menu);
+        }
+
+        private boolean isAdapterEntityMenu() {
+            return physicalBacking != null && physicalLocation != null
+                    && target.backingContextKind() == BackingContextKind.ENTITY_BOUND
+                    && adapterKey(adapter) == AdapterKey.MEKANISM;
         }
 
         private boolean isCreatePackagePort() {
@@ -5342,7 +5734,7 @@ public final class UniversalContainerTracker {
         }
 
         private InventorySlotRole ownedSlotRole(int index) {
-            if (adapter != STANDARD_PHYSICAL || physicalBacking == null) return null;
+            if (physicalBacking == null || adapter != STANDARD_PHYSICAL && !isAdapterEntityMenu()) return null;
             var declared = physicalBacking.slots();
             return index >= 0 && index < declared.size() ? declared.get(index).role() : InventorySlotRole.UNKNOWN;
         }
@@ -5354,6 +5746,7 @@ public final class UniversalContainerTracker {
 
         private void clearActionState() {
             actionInProgress = false;
+            reconciledRobitDropAction = 0;
             clearUnresolvedActionEvidence();
         }
 
@@ -5361,6 +5754,7 @@ public final class UniversalContainerTracker {
             scannerDrag = null;
             cursorEscrow = Optional.empty();
             cursorRoleEscrow = Optional.empty();
+            robitCraftedCursorQuantity = 0L;
             lastPlayerTotals = null;
             lastCloseHeldPins = List.of();
         }

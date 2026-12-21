@@ -30,12 +30,35 @@ public final class WorldGridCraft {
 
     public static Result classify(Probe probe, Snapshot before, Snapshot after,
                                   RoleSnapshot rolesBefore, RoleSnapshot rolesAfter) {
+        return classify(probe, before, after, rolesBefore, rolesAfter, false);
+    }
+
+    /** A pinned Robit quick move can commit a craft while only part of its result fits in the actor inventory. */
+    public static Result classify(Probe probe, Snapshot before, Snapshot after,
+                                  RoleSnapshot rolesBefore, RoleSnapshot rolesAfter, boolean allowPartialQuickMove) {
+        return classify(probe, before, after, rolesBefore, rolesAfter, allowPartialQuickMove, 0L);
+    }
+
+    /** A native result throw must account for the whole taken batch with no other delivery. */
+    public static Result classifyFullDiscard(Probe probe, Snapshot before, Snapshot after,
+                                             RoleSnapshot rolesBefore, RoleSnapshot rolesAfter, long discarded) {
+        if (!probe.singleTake() || discarded != probe.countBefore()
+                || !before.cursor().isEmpty() || !after.cursor().isEmpty()
+                || !before.player().equals(after.player())) {
+            return refused("discard-changed");
+        }
+        return classify(probe, before, after, rolesBefore, rolesAfter, false, discarded);
+    }
+
+    private static Result classify(Probe probe, Snapshot before, Snapshot after, RoleSnapshot rolesBefore,
+                                   RoleSnapshot rolesAfter, boolean allowPartialQuickMove, long discarded) {
         try {
             Objects.requireNonNull(rolesBefore, "rolesBefore");
             Objects.requireNonNull(rolesAfter, "rolesAfter");
             InventoryItemIdentity result = probe.result();
-            long crafted = Math.addExact(delta(before.player(), after.player(), result),
+            long delivered = Math.addExact(delta(before.player(), after.player(), result),
                     delta(before.cursor(), after.cursor(), result));
+            long crafted = Math.addExact(delivered, discarded);
             if (crafted <= 0L) return refused("nothing-taken");
 
             Map<InventoryItemIdentity, Long> player = deltas(before.player(), after.player());
@@ -77,7 +100,7 @@ public final class WorldGridCraft {
             }
             if (probe.singleTake()) {
                 if (crafted > probe.countBefore()) return refused("more-than-shown");
-            } else if (crafted % probe.countBefore() != 0L) {
+            } else if (!allowPartialQuickMove && crafted % probe.countBefore() != 0L) {
                 return refused("partial-craft");
             }
             return new Result(true, crafted, "");

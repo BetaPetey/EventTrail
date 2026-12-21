@@ -9,6 +9,7 @@ import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
@@ -431,6 +432,24 @@ public final class GuardedMenuAdapter implements MenuTransactionAdapter {
     public Optional<ContainerTarget> resolveMenuBackingTarget(MenuAdapterContext context) {
         return guarded("menu resolveMenuBackingTarget", delegate -> delegate.resolveMenuBackingTarget(context),
                 Optional.empty());
+    }
+
+    @Override
+    public Optional<Entity> resolvePhysicalEntity(MenuAdapterContext context) {
+        return guarded("menu resolvePhysicalEntity", delegate -> delegate.resolvePhysicalEntity(context),
+                Optional.empty());
+    }
+
+    @Override
+    public EntityMenuOpening physicalEntityOpening(MenuAdapterContext context) {
+        return guarded("menu physicalEntityOpening", delegate -> delegate.physicalEntityOpening(context),
+                EntityMenuOpening.NONE);
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureRepairResult(MenuAdapterContext context, int slotIndex, Slot slot) {
+        return guarded("menu captureRepairResult", delegate -> delegate.captureRepairResult(context, slotIndex, slot),
+                Optional.<BooleanSupplier>empty()).map(guard -> guardedGuard("menu repair result", guard));
     }
 
     @Override

@@ -4,6 +4,9 @@ import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker.RobitDropRoute;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker.RobitDropScope;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.CommittedItemDropEvidence;
 import io.github.betapetey.eventtrail.events.evidence.ForcedCloseDropAuditSession;
@@ -20,16 +23,20 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.inventory.TransientCraftingContainer;
 import net.minecraft.world.item.ItemStack;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +55,9 @@ public final class NeoForgeItemDropAuditBridge {
     private static final ThreadLocal<ActiveOperation> ACTIVE = new ThreadLocal<>();
     private static final Boundary INACTIVE = new Boundary(null);
     private static final int TWILIGHT_RESULT_SLOT = 1;
+    private static final StackWalker DROP_CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    private static final String ROBIT_MENU_PACKAGE = "mekanism.common.inventory.container.entity.robit.";
+    private static final String ROBIT_CRAFTING = ROBIT_MENU_PACKAGE + "CraftingRobitContainer";
 
     private NeoForgeItemDropAuditBridge() {
     }
@@ -75,6 +85,14 @@ public final class NeoForgeItemDropAuditBridge {
             int slot,
             int button,
             ClickType clickType) {
+        if (player != null && isRobitMenu(menu) && clickType == ClickType.THROW
+                && isExplicitMenuDiscard(menu, slot, button, clickType)
+                && menu.getSlot(slot).container != player.getInventory()) {
+            return beginRobitDrop(player, menu, RobitDropRoute.THROW, slot, button);
+        }
+        if (player != null && isRobitCrafting(menu) && clickType == ClickType.QUICK_MOVE && slot == 0) {
+            return beginRobitDrop(player, menu, RobitDropRoute.CRAFT_SPILL, slot, button);
+        }
         if (!isExplicitMenuDiscard(menu, slot, button, clickType)) {
             return beginScopedDrop(player, menu, PRODUCTION_CLOSE_IO,
                     clickType == ClickType.QUICK_MOVE && slot == TWILIGHT_RESULT_SLOT);
@@ -91,6 +109,63 @@ public final class NeoForgeItemDropAuditBridge {
         return source.isEmpty()
                 ? INACTIVE
                 : beginExplicitDiscard(player, source.copyWithCount(count));
+    }
+
+    private static boolean isRobitCrafting(AbstractContainerMenu menu) {
+        return menu != null && ROBIT_CRAFTING.equals(menu.getClass().getName());
+    }
+
+    private static boolean isRobitMenu(AbstractContainerMenu menu) {
+        if (menu == null) return false;
+        return switch (menu.getClass().getName()) {
+            case ROBIT_MENU_PACKAGE + "MainRobitContainer", ROBIT_MENU_PACKAGE + "RobitContainer",
+                    ROBIT_CRAFTING, ROBIT_MENU_PACKAGE + "RepairRobitContainer" -> true;
+            default -> false;
+        };
+    }
+
+    private static Boundary beginRobitDrop(ServerPlayer player, AbstractContainerMenu menu,
+            RobitDropRoute route, int slot, int button) {
+        ActiveOperation existing = ACTIVE.get();
+        if (route == RobitDropRoute.THROW) {
+            existing = stepAside(existing);
+            if (existing != null) existing.rejectNested();
+        }
+        if (existing != null) return INACTIVE;
+        try {
+            if (!(player.level() instanceof ServerLevel level) || !level.getServer().isSameThread()) return INACTIVE;
+            return activateRobitDrop(player, level, menu, route, slot, button);
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("begin Robit item drop", failure);
+            return INACTIVE;
+        }
+    }
+
+    private static Boundary activateRobitDrop(ServerPlayer player, ServerLevel level, AbstractContainerMenu menu,
+            RobitDropRoute route, int slot, int button) {
+        long commands = CommandEntryCount.count();
+        boolean commandAtEntry = CommandPresence.inCommand();
+        var actor = NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null);
+        if (actor.isEmpty()) return INACTIVE;
+        var proof = UniversalContainerTracker.captureRobitDrop(player, menu, route, slot, button).orElse(null);
+        boolean genericClose = route == RobitDropRoute.GRID_CLOSE && EventTrailConfig.TRACK_ITEM_DROPS.get();
+        if (proof == null && !genericClose) return INACTIVE;
+        var io = new RobitDropIo(route, proof, genericClose, commands, commandAtEntry);
+        var drops = new ForcedCloseDropAuditSession(System.currentTimeMillis(), actor.orElseThrow(),
+                level.dimension().location());
+        return activate(new ActiveOperation(player, level, null, drops, io));
+    }
+
+    /** Called by the tracker while the close event still names the exact live menu. */
+    public static void observeMenuClosed(ServerPlayer player, AbstractContainerMenu menu) {
+        ActiveOperation operation = ACTIVE.get();
+        if (operation == null || !(operation.closeIo instanceof RobitDropIo robit) || robit.proof == null) return;
+        try {
+            robit.proof.observeClose(player, menu);
+        } catch (RuntimeException | LinkageError failure) {
+            operation.abortSession();
+            logFailure("observe Robit menu close", failure);
+        }
     }
 
     /** Captures the exact client-supplied creative discard stack. */
@@ -130,7 +205,8 @@ public final class NeoForgeItemDropAuditBridge {
         ActiveOperation existing = ACTIVE.get();
         existing = stepAside(existing);
         if (existing != null) {
-            if (existing.forcedClose() && existing.player == player) {
+            if (existing.forcedClose() && existing.player == player
+                    && (!(existing.closeIo instanceof RobitDropIo robit) || robit.route == RobitDropRoute.GRID_CLOSE)) {
                 return INACTIVE; // joins the outer window, which owns every toss until it ends
             }
             if (allLeftoversFall(player)) existing.rejectNested();
@@ -139,10 +215,13 @@ public final class NeoForgeItemDropAuditBridge {
 
         try {
             if (!(player.level() instanceof ServerLevel level)
-                    || !level.getServer().isSameThread()
-                    || !EventTrailConfig.TRACK_ITEM_DROPS.get()) {
+                    || !level.getServer().isSameThread()) {
                 return INACTIVE;
             }
+            if (io == PRODUCTION_CLOSE_IO && isRobitCrafting(player.containerMenu)) {
+                return activateRobitDrop(player, level, player.containerMenu, RobitDropRoute.GRID_CLOSE, -1, -1);
+            }
+            if (!EventTrailConfig.TRACK_ITEM_DROPS.get()) return INACTIVE;
 
             Optional<ActorProvenance> actor = NeoForgePlayerProvenance.capture(
                     player,
@@ -331,7 +410,8 @@ public final class NeoForgeItemDropAuditBridge {
      * operation unchanged.
      */
     private static ActiveOperation stepAside(ActiveOperation existing) {
-        if (existing != null && existing.closeIo instanceof ScopedDropIo) {
+        if (existing != null && (existing.closeIo instanceof ScopedDropIo
+                || existing.closeIo instanceof RobitDropIo robit && robit.route == RobitDropRoute.CRAFT_SPILL)) {
             existing.abortSession();
             ACTIVE.remove();
             return null;
@@ -432,6 +512,9 @@ public final class NeoForgeItemDropAuditBridge {
                     if (scoped.spill != null) scoped.spill.beginToss(player, operation.player, candidateStack);
                     if (CommandPresence.inCommand()) candidateActor = null;
                 }
+                if (operation.closeIo instanceof RobitDropIo robit && !robit.begin(candidateActor, candidateStack)) {
+                    candidateActor = null;
+                }
                 operation.closeSession.acceptCandidate(candidateActor, candidateStack);
             } else {
                 operation.session.acceptCandidate(candidateActor, candidateStack);
@@ -469,8 +552,14 @@ public final class NeoForgeItemDropAuditBridge {
             BlockPos position = entity == null ? null : entity.blockPosition();
             ItemStack admittedStack = entity == null ? ItemStack.EMPTY : entity.getItem();
             if (operation.forcedClose()) {
+                RobitToss source = operation.closeIo instanceof RobitDropIo robit
+                        ? robit.end(admittedStack) : null;
+                if (operation.closeIo instanceof RobitDropIo && source == null) admitted = false;
                 boolean recorded = operation.closeSession.observe(
                         observedActor, entityId, dimension, position, admittedStack, admitted);
+                if (recorded && operation.closeIo instanceof RobitDropIo robit) {
+                    robit.receipts.putIfAbsent(entityId, source);
+                }
                 if (operation.closeIo instanceof ScopedDropIo scoped && scoped.resultSlot != null) {
                     int evidenceIndex = recorded ? scoped.evidenceCount++ : -1;
                     if (evidenceIndex >= 0) {
@@ -507,6 +596,7 @@ public final class NeoForgeItemDropAuditBridge {
 
         try {
             operation.closeSession.tossFailed();
+            if (operation.closeIo instanceof RobitDropIo robit) robit.pending.poll();
             if (operation.closeIo instanceof ScopedDropIo scoped && scoped.spill != null) {
                 scoped.spill.endToss(null, ItemStack.EMPTY, -1);
             }
@@ -524,6 +614,10 @@ public final class NeoForgeItemDropAuditBridge {
         try {
             if (ACTIVE.get() != operation) {
                 operation.abortSession();
+                return;
+            }
+            if (operation.closeIo instanceof RobitDropIo robit) {
+                finishRobitDrop(operation, robit);
                 return;
             }
             if (operation.closeIo instanceof ScopedDropIo scoped) {
@@ -574,6 +668,45 @@ public final class NeoForgeItemDropAuditBridge {
         for (CommittedItemDropEvidence evidence : completion.evidence()) {
             operation.closeIo.write(evidence);
         }
+    }
+
+    private static void finishRobitDrop(ActiveOperation operation, RobitDropIo robit) {
+        boolean sameWorld = operation.player.level() == operation.level && operation.level.getServer().isSameThread();
+        var completion = operation.closeSession.complete(sameWorld, operation.actor(),
+                operation.level.dimension().location());
+        ACTIVE.remove();
+        boolean command = robit.commandObserved || CommandPresence.inCommand()
+                || CommandEntryCount.count() != robit.commandEntries;
+        boolean countedGap = false;
+        if (completion.rejectionReason() == ItemDropAuditSession.RejectionReason.NONE
+                && robit.throwAttempt != null && robit.proof.committed(robit.throwAttempt)) {
+            // Cancelling or refusing the spawn does not restore a stack already removed by this native click.
+            robit.proof.accountForClickRefusal();
+        }
+        Set<UUID> seen = new HashSet<>();
+        List<CommittedItemDropEvidence> rows = new ArrayList<>();
+        for (var drop : completion.evidence()) {
+            if (!seen.add(drop.itemEntityId())) continue;
+            RobitToss toss = robit.receipts.get(drop.itemEntityId());
+            if (toss == null) continue;
+            if (toss.candidate() == null) {
+                rows.add(drop); // Preserve the ordinary carried-stack close drop.
+            } else if (robit.proof.committed(toss.candidate())) {
+                if (command) {
+                    if (!countedGap) {
+                        RecordingGaps.drop(AdapterKey.MEKANISM, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
+                                "command-during-robit-drop");
+                        robit.proof.accountForClickRefusal();
+                        countedGap = true;
+                    }
+                } else {
+                    var location = robit.proof.location();
+                    rows.add(new CommittedItemDropEvidence(drop.timestamp(), drop.operationId(), drop.itemEntityId(),
+                            drop.actor(), location.dimensionId(), location.position(), drop.stack()));
+                }
+            }
+        }
+        if (!rows.isEmpty() && robit.admitCapture()) rows.forEach(robit::write);
     }
 
     private static void finishScopedDrop(ActiveOperation operation, ScopedDropIo scoped) {
@@ -747,6 +880,88 @@ public final class NeoForgeItemDropAuditBridge {
         public void write(CommittedItemDropEvidence evidence) {
             delegate.write(evidence);
         }
+    }
+
+    private record RobitToss(ItemStack candidate, boolean eligible) {}
+
+    private static final class RobitDropIo implements ForcedCloseIo {
+        private final RobitDropRoute route;
+        private final RobitDropScope proof;
+        private final boolean genericClose;
+        private final long commandEntries;
+        private final Deque<RobitToss> pending = new ArrayDeque<>();
+        private final Map<UUID, RobitToss> receipts = new HashMap<>();
+        private ItemStack throwAttempt;
+        private boolean commandObserved;
+
+        private RobitDropIo(RobitDropRoute route, RobitDropScope proof, boolean genericClose,
+                long commandEntries, boolean commandAtEntry) {
+            this.route = route;
+            this.proof = proof;
+            this.genericClose = genericClose;
+            this.commandEntries = commandEntries;
+            this.commandObserved = commandAtEntry;
+        }
+
+        private boolean begin(ActorProvenance actor, ItemStack stack) {
+            boolean outer = actor != null && pending.isEmpty();
+            boolean nativeSource = outer && nativeCaller(route);
+            boolean eligible = nativeSource
+                    ? proof != null && proof.reserve(stack)
+                    : outer && genericClose;
+            ItemStack candidate = nativeSource ? stack.copy() : null;
+            if (eligible && nativeSource) {
+                commandObserved |= CommandPresence.inCommand();
+                if (route == RobitDropRoute.THROW) throwAttempt = candidate;
+            }
+            pending.push(new RobitToss(candidate, eligible));
+            return eligible;
+        }
+
+        private RobitToss end(ItemStack admitted) {
+            RobitToss toss = pending.poll();
+            if (toss == null || !toss.eligible()) return null;
+            ItemStack candidate = toss.candidate();
+            if (candidate == null) return toss;
+            commandObserved |= CommandPresence.inCommand();
+            return proof.live() && ItemStack.isSameItemSameComponents(candidate, admitted)
+                    && admitted.getCount() <= candidate.getCount() ? toss : null;
+        }
+
+        @Override public boolean admitCapture() { return PRODUCTION_CLOSE_IO.admitCapture(); }
+
+        @Override public void write(CommittedItemDropEvidence evidence) { PRODUCTION_CLOSE_IO.write(evidence); }
+    }
+
+    /**
+     * Require the direct pinned native caller of Player.drop. A callback can run on the same thread with the same
+     * actor and stack while this window is open, so the packet kind alone cannot identify the source of a toss.
+     */
+    private static boolean nativeCaller(RobitDropRoute route) {
+        return DROP_CALLER.walk(frames -> {
+            var callers = frames.dropWhile(frame -> !playerDropFrame(frame))
+                    .dropWhile(NeoForgeItemDropAuditBridge::playerDropFrame).iterator();
+            if (!callers.hasNext()) return false;
+            var caller = callers.next();
+            return switch (route) {
+                case THROW -> isCaller(caller, AbstractContainerMenu.class, "doClick");
+                case CRAFT_SPILL -> isCaller(caller, CraftingMenu.class, "quickMoveStack");
+                case GRID_CLOSE -> {
+                    while (isCaller(caller, Inventory.class, "placeItemBackInInventory") && callers.hasNext()) {
+                        caller = callers.next();
+                    }
+                    yield isCaller(caller, AbstractContainerMenu.class, "clearContainer");
+                }
+            };
+        });
+    }
+
+    private static boolean playerDropFrame(StackWalker.StackFrame frame) {
+        return frame.getMethodName().equals("drop") && Player.class.isAssignableFrom(frame.getDeclaringClass());
+    }
+
+    private static boolean isCaller(StackWalker.StackFrame frame, Class<?> owner, String method) {
+        return frame.getDeclaringClass() == owner && frame.getMethodName().equals(method);
     }
 
     /** The native spill call, made at most once. Its own failure is kept so that it passes on unchanged. */

@@ -52,7 +52,26 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
+import mekanism.api.security.IEntitySecurityUtils;
+import mekanism.common.entity.EntityRobit;
+import mekanism.common.inventory.container.entity.IEntityContainer;
+import mekanism.common.inventory.container.entity.robit.CraftingRobitContainer;
+import mekanism.common.inventory.container.entity.robit.MainRobitContainer;
+import mekanism.common.inventory.container.entity.robit.RepairRobitContainer;
+import mekanism.common.inventory.container.entity.robit.RobitContainer;
+import mekanism.common.inventory.container.slot.HotBarSlot;
+import mekanism.common.inventory.container.slot.MainInventorySlot;
+import mekanism.common.network.to_server.button.PacketEntityButtonPress;
+import mekanism.common.registries.MekanismContainerTypes;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.inventory.CraftingMenu;
+import net.minecraft.world.inventory.ItemCombinerMenu;
+import net.minecraft.world.inventory.ResultContainer;
+import net.minecraft.world.inventory.ResultSlot;
 import net.minecraft.world.item.ItemStack;
+
+import java.lang.reflect.Field;
 
 import java.util.Optional;
 import java.util.List;
@@ -103,6 +122,235 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     private static final String QIO_DRIVE_ARRAY_TILE = "mekanism.common.tile.qio.TileEntityQIODriveArray";
     private static final int DRIVE_CELLS = 12;
 
+    private static final String ROBIT_MENU_PACKAGE = "mekanism.common.inventory.container.entity.robit.";
+    private static final String OPEN_MENU_DESCRIPTOR =
+            "(Lnet/minecraft/world/MenuProvider;Ljava/util/function/Consumer;)Ljava/util/OptionalInt;";
+    private static final StackWalker OPEN_CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    private enum RobitScreen {
+        MAIN, INVENTORY, SMELTING, CRAFTING, REPAIR
+    }
+
+    private static boolean isRobitMenuFamily(Class<?> type) {
+        return switch (type.getName()) {
+            case ROBIT_MENU_PACKAGE + "MainRobitContainer", ROBIT_MENU_PACKAGE + "RobitContainer",
+                    ROBIT_MENU_PACKAGE + "CraftingRobitContainer", ROBIT_MENU_PACKAGE + "RepairRobitContainer" -> true;
+            default -> false;
+        };
+    }
+
+    private static RobitScreen robitScreen(AbstractContainerMenu menu) {
+        Class<?> type = menu.getClass();
+        if (!isRobitMenuFamily(type)) return null;
+        var nativeType = menu.getType();
+        if (type == MainRobitContainer.class && nativeType == MekanismContainerTypes.MAIN_ROBIT.get()) {
+            return RobitScreen.MAIN;
+        }
+        if (type == RobitContainer.class) {
+            if (nativeType == MekanismContainerTypes.INVENTORY_ROBIT.get()) return RobitScreen.INVENTORY;
+            if (nativeType == MekanismContainerTypes.SMELTING_ROBIT.get()) return RobitScreen.SMELTING;
+        }
+        if (type == CraftingRobitContainer.class && nativeType == MekanismContainerTypes.CRAFTING_ROBIT.get()) {
+            return RobitScreen.CRAFTING;
+        }
+        if (type == RepairRobitContainer.class && nativeType == MekanismContainerTypes.REPAIR_ROBIT.get()) {
+            return RobitScreen.REPAIR;
+        }
+        return null;
+    }
+
+    @Override
+    public Optional<Entity> resolvePhysicalEntity(MenuAdapterContext context) {
+        if (context == null || context.menu() == null || context.player() == null) return Optional.empty();
+        ServerPlayer player = context.player();
+        if (player.containerMenu != context.menu() || player.isSpectator()
+                || robitScreen(context.menu()) == null
+                || !(context.menu() instanceof IEntityContainer<?> owner)
+                || !(owner.getEntity() instanceof EntityRobit robit)
+                || robit.getClass() != EntityRobit.class || robit.level() != player.level()
+                || !context.menu().stillValid(player)
+                || IEntitySecurityUtils.INSTANCE.securityCapability(robit) != robit
+                || !IEntitySecurityUtils.INSTANCE.canAccess(player, robit)) {
+            return Optional.empty();
+        }
+        return Optional.of(robit);
+    }
+
+    @Override
+    public EntityMenuOpening physicalEntityOpening(MenuAdapterContext context) {
+        RobitScreen screen = robitScreen(context.menu());
+        if (screen == null) return EntityMenuOpening.NONE;
+        // Each pinned caller invokes this overload once. Require the direct caller of the real server open, since
+        // an event handler invoked inside the Robit packet can itself try to open a completely different menu.
+        return OPEN_CALLER.walk(frames -> frames.dropWhile(frame ->
+                        frame.getDeclaringClass() != ServerPlayer.class
+                                || !frame.getMethodName().equals("openMenu")
+                                || !frame.getDescriptor().equals(OPEN_MENU_DESCRIPTOR))
+                .skip(1).findFirst().map(frame -> {
+                    if (screen == RobitScreen.MAIN && frame.getDeclaringClass() == EntityRobit.class
+                            && frame.getMethodName().equals("interactAt")
+                            && frame.getDescriptor().equals("(Lnet/minecraft/world/entity/player/Player;"
+                                    + "Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/world/InteractionHand;)"
+                                    + "Lnet/minecraft/world/InteractionResult;")) return EntityMenuOpening.INTERACTION;
+                    if (frame.getDeclaringClass() == PacketEntityButtonPress.class && frame.getMethodName().equals("handle")
+                            && frame.getDescriptor().equals("(Lnet/neoforged/neoforge/network/handling/"
+                                    + "IPayloadContext;)V")) return EntityMenuOpening.SWITCH;
+                    return EntityMenuOpening.NONE;
+                }).orElse(EntityMenuOpening.NONE));
+    }
+
+    private Optional<MenuPhysicalBacking.Description> describeRobit(MenuAdapterContext context) {
+        var entity = resolvePhysicalEntity(context);
+        if (entity.isEmpty()) return Optional.empty();
+        EntityRobit robit = (EntityRobit) entity.orElseThrow();
+        AbstractContainerMenu menu = context.menu();
+        var inventory = context.player().getInventory();
+        RobitScreen screen = robitScreen(menu);
+        return switch (screen) {
+            case MAIN, INVENTORY, SMELTING -> describeRobitCells(menu, inventory, robit, screen);
+            case CRAFTING, REPAIR -> describeRobitGrid(menu, inventory, robit, screen);
+        };
+    }
+
+    private static Optional<MenuPhysicalBacking.Description> describeRobitCells(
+            AbstractContainerMenu menu, Container inventory, EntityRobit robit, RobitScreen screen) {
+        List<IInventorySlot> owned = robit.getContainerInventorySlots(menu.getType());
+        int size = switch (screen) {
+            case MAIN -> 1;
+            case INVENTORY -> 27;
+            case SMELTING -> 2;
+            default -> throw new IllegalArgumentException("Not an entity inventory screen");
+        };
+        if (owned == null || owned.size() != size || menu.slots.size() != size + 36) return Optional.empty();
+        List<MenuPhysicalBacking.Backing> backings = new ArrayList<>();
+        List<MenuPhysicalBacking.DeclaredSlot> slots = new ArrayList<>();
+        IdentityHashMap<IInventorySlot, Boolean> seen = new IdentityHashMap<>();
+        for (int i = 0; i < size; i++) {
+            IInventorySlot cell = owned.get(i);
+            Slot slot = menu.slots.get(i);
+            if (cell == null || seen.put(cell, true) != null || slot == null
+                    || slot.getClass() != InventoryContainerSlot.class
+                    || ((InventoryContainerSlot) slot).getInventorySlot() != cell) return Optional.empty();
+            InventorySlotRole role = switch (screen) {
+                case MAIN -> cell.getClass() == EnergyInventorySlot.class
+                        ? InventorySlotRole.MACHINE_FUEL : InventorySlotRole.UNKNOWN;
+                case INVENTORY -> cell.getClass() == BasicInventorySlot.class
+                        ? InventorySlotRole.STORAGE : InventorySlotRole.UNKNOWN;
+                case SMELTING -> i == 0 && cell.getClass() == InputInventorySlot.class
+                        ? InventorySlotRole.MACHINE_INPUT
+                        : i == 1 && cell.getClass() == OutputInventorySlot.class
+                                ? InventorySlotRole.MACHINE_OUTPUT : InventorySlotRole.UNKNOWN;
+                default -> InventorySlotRole.UNKNOWN;
+            };
+            if (role == InventorySlotRole.UNKNOWN) return Optional.empty();
+            backings.add(new MenuPhysicalBacking.Backing(cell, 1, ignored -> cell.getStack()));
+            slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, role,
+                    Optional.of(new MenuSlotAccess(cell, 0, cell::getStack))));
+        }
+        return appendRobitPlayerSlots(menu, inventory, size, slots, true)
+                ? Optional.of(new MenuPhysicalBacking.Description(robit, backings, slots, true)) : Optional.empty();
+    }
+
+    private static Optional<MenuPhysicalBacking.Description> describeRobitGrid(
+            AbstractContainerMenu menu, Container inventory, EntityRobit robit, RobitScreen screen) {
+        boolean crafting = screen == RobitScreen.CRAFTING;
+        int resultIndex = crafting ? 0 : 2;
+        int inputCount = crafting ? 9 : 2;
+        int nonPlayer = inputCount + 1;
+        if (menu.slots.size() != nonPlayer + 36) return Optional.empty();
+        Container inputs = readContainer(crafting ? RobitGridFields.CRAFT_INPUTS : RobitGridFields.REPAIR_INPUTS, menu);
+        Container result = readContainer(crafting ? RobitGridFields.CRAFT_RESULT : RobitGridFields.REPAIR_RESULT, menu);
+        if (inputs == null || inputs.getContainerSize() != inputCount || !(result instanceof ResultContainer)) {
+            return Optional.empty();
+        }
+        List<MenuPhysicalBacking.DeclaredSlot> slots = new ArrayList<>();
+        for (int i = 0; i < nonPlayer; i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot == null) return Optional.empty();
+            if (i == resultIndex) {
+                boolean resultSlot = crafting ? slot.getClass() == ResultSlot.class
+                        : slot.getClass().getName().equals("net.minecraft.world.inventory.ItemCombinerMenu$2");
+                if (!resultSlot || slot.container != result || slot.getContainerSlot() != resultIndex) {
+                    return Optional.empty();
+                }
+                slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, InventorySlotRole.CRAFTING_OUTPUT,
+                        Optional.empty()));
+            } else {
+                boolean inputSlot = crafting ? slot.getClass() == Slot.class
+                        : slot.getClass().getName().equals("net.minecraft.world.inventory.ItemCombinerMenu$1");
+                int cell = crafting ? i - 1 : i;
+                if (!inputSlot || slot.container != inputs || slot.getContainerSlot() != cell) return Optional.empty();
+                slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, InventorySlotRole.STORAGE,
+                        Optional.of(new MenuSlotAccess(inputs, cell, () -> inputs.getItem(cell)))));
+            }
+        }
+        return appendRobitPlayerSlots(menu, inventory, nonPlayer, slots, false)
+                ? Optional.of(new MenuPhysicalBacking.Description(robit,
+                        List.of(new MenuPhysicalBacking.Backing(inputs, inputCount, inputs::getItem)), slots, true))
+                : Optional.empty();
+    }
+
+    private static boolean appendRobitPlayerSlots(AbstractContainerMenu menu, Container inventory, int first,
+            List<MenuPhysicalBacking.DeclaredSlot> slots, boolean mekanism) {
+        for (int i = 0; i < 36; i++) {
+            Slot slot = menu.slots.get(first + i);
+            int cell = (i + 9) % 36;
+            Class<?> type = !mekanism ? Slot.class : i < 27 ? MainInventorySlot.class : HotBarSlot.class;
+            if (slot == null || slot.getClass() != type || slot.container != inventory || slot.getContainerSlot() != cell) {
+                return false;
+            }
+            slots.add(new MenuPhysicalBacking.DeclaredSlot(first + i, slot, InventorySlotRole.PLAYER, Optional.empty()));
+        }
+        return true;
+    }
+
+    private static final class RobitGridFields {
+        private static final Field CRAFT_INPUTS = containerField(CraftingMenu.class, "craftSlots");
+        private static final Field CRAFT_RESULT = containerField(CraftingMenu.class, "resultSlots");
+        private static final Field REPAIR_INPUTS = containerField(ItemCombinerMenu.class, "inputSlots");
+        private static final Field REPAIR_RESULT = containerField(ItemCombinerMenu.class, "resultSlots");
+    }
+
+    private static Field containerField(Class<?> menuClass, String name) {
+        try {
+            Field field = menuClass.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Missing Robit menu container " + name, failure);
+        }
+    }
+
+    private static Container readContainer(Field field, AbstractContainerMenu menu) {
+        try {
+            return (Container) field.get(menu);
+        } catch (IllegalAccessException failure) {
+            throw new IllegalStateException("Cannot inspect Robit menu container", failure);
+        }
+    }
+
+    @Override
+    public boolean isWorldGridCraftOutput(MenuAdapterContext context, int slotIndex, Slot slot) {
+        return slotIndex == 0 && slot.getClass() == ResultSlot.class
+                && robitScreen(context.menu()) == RobitScreen.CRAFTING;
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureRepairResult(MenuAdapterContext context, int slotIndex, Slot result) {
+        if (slotIndex != 2 || robitScreen(context.menu()) != RobitScreen.REPAIR
+                || !(context.menu() instanceof RepairRobitContainer menu) || !result.mayPickup(context.player())) {
+            return Optional.empty();
+        }
+        Container inputs = readContainer(RobitGridFields.REPAIR_INPUTS, menu);
+        ItemStack tool = inputs.getItem(0);
+        ItemStack material = inputs.getItem(1);
+        int spent = menu.repairItemCountCost;
+        if (tool.isEmpty() || spent < 0 || spent > material.getCount()) return Optional.empty();
+        ItemStack remainder = spent == 0 ? ItemStack.EMPTY : material.copyWithCount(material.getCount() - spent);
+        return Optional.of(() -> inputs.getItem(0).isEmpty() && ItemStack.matches(remainder, inputs.getItem(1))
+                && result.getItem().isEmpty() && menu.getCost() == 0);
+    }
+
     @Override
     public String adapterId() {
         return ADAPTER_ID;
@@ -116,6 +364,7 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     @Override
     public AdapterMatch match(MenuAdapterContext context) {
         if (context == null || context.menu() == null) return AdapterMatch.NO_MATCH;
+        if (isRobitMenuFamily(context.menu().getClass())) return AdapterMatch.SUPPORTED;
         Class<?> tileType = null;
         if (context.menu() instanceof MekanismTileContainer<?> tileMenu
                 && tileMenu.getTileEntity() != null) {
@@ -136,6 +385,9 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
 
     @Override
     public Optional<MenuPhysicalBacking.Description> describePhysicalBacking(MenuAdapterContext context) {
+        if (context != null && context.menu() != null && isRobitMenuFamily(context.menu().getClass())) {
+            return describeRobit(context);
+        }
         if (context == null || context.player() == null
                 || context.player().containerMenu != context.menu()
                 || match(context) != AdapterMatch.SUPPORTED
