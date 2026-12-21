@@ -1205,7 +1205,13 @@ public final class UniversalContainerTracker {
                 if (binding.isEmpty() || current.isEmpty()) {
                     refusal = ItemsNotTrackedOpens.Refusal.NOT_BOUND;
                 } else {
-                    ContainerAccessTargetSnapshot target = ContainerAccessTargetSnapshot.from(current.orElseThrow(),
+                    ContainerTarget accessTarget = current.orElseThrow();
+                    if (usesWhiteOvenBlockLabel(player, pos, clickedId, accessTarget)) {
+                        accessTarget = ContainerTarget.block(accessTarget.dimensionId(), accessTarget.accessPosition(),
+                                physicalContainerLabel(player, pos, recent.label), accessTarget.backingContextKind(),
+                                accessTarget.stableContextKey());
+                    }
+                    ContainerAccessTargetSnapshot target = ContainerAccessTargetSnapshot.from(accessTarget,
                             clickedId, ContainerAccessPayloadCodec.ITEMS_NOT_TRACKED_PROVIDER);
                     NeoForgeContainerAccessAuditBridge.observeOpen(player, menu, target,
                             binding.orElseThrow().accessGuard());
