@@ -29,8 +29,10 @@ abstract class PlayerActionScopeButtonMixin {
             allow = 1)
     private boolean eventtrail$menuButtonScope(AbstractContainerMenu menu, Player player, int button,
                                                Operation<Boolean> original) {
-        try (PlayerActionScopes.Scope scope = PlayerActionScopes.openMenuButton(player, menu)) {
-            return original.call(menu, player, button);
+        try (PlayerActionScopes.Scope scope = PlayerActionScopes.openMenuButton(player, menu, button)) {
+            boolean accepted = original.call(menu, player, button);
+            PlayerActionScopes.completeMenuButton(scope, accepted);
+            return accepted;
         }
     }
 }

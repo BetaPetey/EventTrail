@@ -1081,9 +1081,10 @@ public final class PlayerActionScopes {
     }
 
     /** GF-DIRECTSTORE, the lectern take: a newly opened outermost button scope watches the one lectern holding this screen's book. */
-    private static void watchLecternTake(Scope scope, LecternMenu menu) {
+    private static void watchLecternTake(Scope scope, LecternMenu menu, int button) {
         if (!(scope instanceof Open open) || open.closed || open.directStore != null) return;
         try {
+            if (LecternTakes.amendmentsMenu(menu) && button != LecternTakes.TAKE_BOOK_BUTTON) return;
             open.directStore = LecternTakes.begin(open.player, menu);
         } catch (Throwable failure) {
             report("lectern take", failure);
@@ -1352,12 +1353,14 @@ public final class PlayerActionScopes {
      * GF-SCOPE-PAYLOAD (2): a menu's {@code clickMenuButton} called from {@code handleContainerButtonClick} for the
      * clicking player (an enchanting, stonecutter or lectern button, a mod's screen button sent as a button click).
      */
-    public static Scope openMenuButton(Player player, AbstractContainerMenu menu) {
+    public static Scope openMenuButton(Player player, AbstractContainerMenu menu, int button) {
         try {
             if (!(player instanceof ServerPlayer serverPlayer)) return NOOP;
+            var outer = activeAmendmentsTake();
+            if (outer != null) outer.invalidate();
             if (menu != null && (menu.getClass() == LecternMenu.class || LecternTakes.namedModLecternScreen(menu))) {
                 Scope scope = open(PlayerActionScopeRules.Kind.MENU_BUTTON, serverPlayer, null, null, menuButtonDetail(menu));
-                watchLecternTake(scope, (LecternMenu) menu);
+                watchLecternTake(scope, (LecternMenu) menu, button);
                 return scope;
             }
             return open(PlayerActionScopeRules.Kind.MENU_BUTTON, serverPlayer, null, null, menuButtonDetail(menu));
@@ -1365,6 +1368,31 @@ public final class PlayerActionScopes {
             report("open", failure);
             return NOOP;
         }
+    }
+
+    public static Scope openMenuButton(Player player, AbstractContainerMenu menu) {
+        return openMenuButton(player, menu, -1);
+    }
+
+    /** Only a normally returned call can finish the watch's own Take Book action. */
+    public static void completeMenuButton(Scope scope, boolean succeeded) {
+        if (scope instanceof Open open && active() == open && open.directStore != null
+                && open.directStore.amendmentsTake != null) {
+            open.directStore.amendmentsTake.complete(succeeded);
+        }
+    }
+
+    /**
+     * Borrow the live button's evidence for a synchronous toss; no drop operation is opened here. The only side
+     * effect is that a live take whose frame is foreign or suspended is invalidated; when no take exists (no open
+     * scope, no direct store, or no Amendments take) it returns null and changes nothing.
+     */
+    static LecternTakes.AmendmentsTake activeAmendmentsTake() {
+        Open open = active();
+        if (open == null || open.directStore == null) return null;
+        var take = open.directStore.amendmentsTake;
+        if (take != null && (open.frame.foreign() || open.frame.suspended())) take.invalidate();
+        return take;
     }
 
     /** The detail of a MENU_BUTTON scope's rows: the menu type's id when it can be read. */

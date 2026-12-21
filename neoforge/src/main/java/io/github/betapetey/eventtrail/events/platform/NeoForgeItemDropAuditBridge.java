@@ -394,7 +394,7 @@ public final class NeoForgeItemDropAuditBridge {
         return entity;
     }
 
-    private static boolean worldAdmitted(ServerLevel level, ItemEntity entity) {
+    static boolean worldAdmitted(ServerLevel level, ItemEntity entity) {
         return entity != null && entity.level() == level && entity.isAddedToLevel() && !entity.isRemoved()
                 && level.getEntity(entity.getUUID()) == entity;
     }
@@ -503,6 +503,15 @@ public final class NeoForgeItemDropAuditBridge {
             Player player,
             ItemStack candidateStack) {
         ActiveOperation operation = ACTIVE.get();
+        var take = PlayerActionScopes.activeAmendmentsTake();
+        if (take != null) {
+            try {
+                take.tossCandidate(player, candidateStack, operation != null);
+            } catch (RuntimeException | LinkageError failure) {
+                take.invalidate();
+                logFailure("correlate lectern toss candidate", failure);
+            }
+        }
         if (operation == null) return;
 
         try {
@@ -536,6 +545,15 @@ public final class NeoForgeItemDropAuditBridge {
     public static void observeTossResult(Player player, ItemEntity entity) {
         NeoForgeItemPickupAuditBridge.observeCommandToss(entity);
         ActiveOperation operation = ACTIVE.get();
+        var take = PlayerActionScopes.activeAmendmentsTake();
+        if (take != null) {
+            try {
+                take.tossResult(player, entity, operation != null);
+            } catch (RuntimeException | LinkageError failure) {
+                take.invalidate();
+                logFailure("observe lectern toss result", failure);
+            }
+        }
         if (operation == null) return;
 
         try {
@@ -591,6 +609,8 @@ public final class NeoForgeItemDropAuditBridge {
      * explicit discard is left to its own rules, as before (its one candidate never gets an observation).
      */
     public static void observeTossFailure(Player player) {
+        var take = PlayerActionScopes.activeAmendmentsTake();
+        if (take != null) take.invalidate();
         ActiveOperation operation = ACTIVE.get();
         if (operation == null || !operation.forcedClose()) return;
 

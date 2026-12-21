@@ -1,14 +1,20 @@
 package io.github.betapetey.eventtrail.events.platform;
 
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
+import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
+import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
@@ -20,6 +26,7 @@ import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Watches the one vanilla or SecurityCraft Reinforced Lectern holding the book displayed in the player's menu.
@@ -34,9 +41,12 @@ final class LecternTakes {
     private LecternTakes() {
     }
 
+    private static final String AMENDMENTS_MENU = "net.mehvahdjukaar.amendments.common.LecternEditMenu";
+    static final int TAKE_BOOK_BUTTON = 3;
+
     /** The two mod lectern screens the Owner named (2:14 PM 12-05), each matched by its exact class name. */
     static final List<String> MOD_LECTERN_SCREENS = List.of(
-            "net.mehvahdjukaar.amendments.common.LecternEditMenu",
+            AMENDMENTS_MENU,
             "io.github.mortuusars.scholar.menu.LecternSpreadMenu");
 
     private static final String REINFORCED_LECTERN_MENU = "net.geforcemods.securitycraft.inventory.ReinforcedLecternMenu";
@@ -45,6 +55,10 @@ final class LecternTakes {
     static boolean namedModLecternScreen(Object menu) {
         if (menu instanceof LecternMenu && MOD_LECTERN_SCREENS.contains(menu.getClass().getName())) return true;
         return menu instanceof LecternMenu && REINFORCED_LECTERN_MENU.equals(menu.getClass().getName());
+    }
+
+    static boolean amendmentsMenu(LecternMenu menu) {
+        return AMENDMENTS_MENU.equals(menu.getClass().getName());
     }
 
     static String refusal(boolean ownMenu, GameType mode, boolean exactInventory, boolean bookPresent) {
@@ -128,6 +142,12 @@ final class LecternTakes {
             var watch = new DirectStoreActions.Watch(claims, player, level, pos, lectern, state.getBlock(), mode,
                     inventory, menu, menu.getCarried().copy(), layout, before, playerBefore, ItemStack.EMPTY,
                     location.get(), pos, null, nativeTarget, false);
+            if (amendmentsMenu(menu)) {
+                ItemStack source = lectern.getBook();
+                if (lectern.getClass() != LecternBlockEntity.class || source != menu.getBook()
+                        || source.getCount() != 1) return null;
+                watch.amendmentsTake = new AmendmentsTake(watch, lectern, source);
+            }
             handedOff = true;
             return watch;
         } catch (DirectStoreSources.Unreadable unreadable) {
@@ -135,6 +155,139 @@ final class LecternTakes {
             return null;
         } finally {
             if (!handedOff) DirectStoreClaims.endWatch(claims);
+        }
+    }
+
+    /** The evidence belongs to one admitted Amendments button and its one direct-store watch. */
+    static final class AmendmentsTake {
+        private final DirectStoreActions.Watch watch;
+        private final LecternBlockEntity lectern;
+        private final ItemStack source;
+        private final ItemStack expected;
+        private final InventoryItemIdentity book;
+        private final long commandAtEntry = CommandEntryCount.count();
+        private final boolean commandActiveAtEntry = CommandPresence.inCommand();
+        private final boolean fullAtEntry;
+        private boolean commandObserved;
+        private boolean tossStarted;
+        private boolean invalid;
+        private ItemEntity joined;
+        private ItemEntity admitted;
+        private boolean completed;
+        private boolean succeeded;
+        private boolean gapReported;
+
+        /**
+         * True when a command touched this take and the book changed, so the row is refused. The attribution gap is
+         * reported on the first such call only: finish, record and the write may each ask for the same take.
+         */
+        boolean refusesForCommand() {
+            if (!commandTainted() || !changedBook()) return false;
+            if (!gapReported) {
+                gapReported = true;
+                UniversalContainerTracker.reportUnattributableAction(null, "Amendments lectern take during command");
+            }
+            return true;
+        }
+
+        void complete(boolean accepted) {
+            if (completed) invalidate();
+            completed = true;
+            succeeded = accepted;
+        }
+
+        AmendmentsTake(DirectStoreActions.Watch watch, LecternBlockEntity lectern, ItemStack source) {
+            this.watch = watch;
+            this.lectern = lectern;
+            this.source = source;
+            this.expected = source.copy();
+            this.book = InventoryItemIdentity.of(expected);
+            this.fullAtEntry = !CreativeStoreMoves.hasRoomFor(watch.inventory, book);
+        }
+
+        void invalidate() {
+            invalid = true;
+        }
+
+        boolean commandTainted() {
+            return commandActiveAtEntry || commandObserved || CommandPresence.inCommand()
+                    || commandAtEntry != CommandEntryCount.count();
+        }
+
+        boolean changedBook() {
+            return lectern.getBook() != source || !ItemStack.matches(expected, source);
+        }
+
+        void tossCandidate(Player actor, ItemStack stack, boolean discardOwned) {
+            commandObserved |= CommandPresence.inCommand();
+            // The native Take Book calls drop with the same object removed from the lectern.
+            if (completed || tossStarted || discardOwned || !fullAtEntry || actor != watch.player
+                    || actor.level() != watch.level || actor.containerMenu != watch.menu || stack != source
+                    || !ItemStack.matches(expected, stack) || !sourceDetached()) {
+                invalidate();
+            }
+            tossStarted = true;
+        }
+
+        void itemJoined(ItemEntity item, Object level, boolean masked) {
+            commandObserved |= CommandPresence.inCommand();
+            if (masked || item == null || !tossStarted || joined != null || level != watch.level
+                    || !ItemStack.matches(expected, item.getItem())) {
+                invalidate();
+                return;
+            }
+            joined = item;
+        }
+
+        void tossResult(Player actor, ItemEntity result, boolean discardOwned) {
+            commandObserved |= CommandPresence.inCommand();
+            if (invalid || completed || discardOwned || !tossStarted || actor != watch.player
+                    || actor.level() != watch.level || actor.containerMenu != watch.menu
+                    || admitted != null || result != joined
+                    || !NeoForgeItemDropAuditBridge.worldAdmitted(watch.level, result)
+                    || !ItemStack.matches(expected, result.getItem())) {
+                invalidate();
+                return;
+            }
+            admitted = result;
+        }
+
+        boolean provedSpill() {
+            return succeeded && !invalid && !commandTainted() && admitted != null
+                    && NeoForgeItemDropAuditBridge.worldAdmitted(watch.level, admitted)
+                    && ItemStack.matches(expected, admitted.getItem());
+        }
+
+        private boolean sourceDetached() {
+            return lectern.getBook() != source && lectern.getBook().isEmpty()
+                    && ((LecternMenu) watch.menu).getBook().isEmpty();
+        }
+
+        boolean validAtWrite() {
+            return succeeded && !invalid && !commandTainted() && (!tossStarted || provedSpill());
+        }
+
+        List<PhysicalInventoryActionCorrelator.Transfer> balance(Map<InventoryItemIdentity, Long> storeBefore,
+                Map<InventoryItemIdentity, Long> storeAfter, Map<InventoryItemIdentity, Long> playerAfter,
+                List<PhysicalInventoryActionCorrelator.Transfer> delivered) {
+            if (!succeeded || invalid || commandTainted() || !sourceDetached() || !storeAfter.isEmpty()
+                    || !storeBefore.equals(Map.of(book, 1L))) return null;
+
+            if (tossStarted) {
+                if (!provedSpill()) return null;
+                delivered = DirectStoreActions.spillBalance(storeBefore, watch.playerBefore, storeAfter,
+                        playerAfter, watch.spills);
+            } else if (source.getCount() != 0) {
+                // Successful native Inventory.add empties this very stack, including creative overflow.
+                return null;
+            } else if (delivered == null && watch.expected.mode() == GameType.CREATIVE && fullAtEntry
+                    && watch.playerBefore.equals(playerAfter)) {
+                delivered = DirectStoreActions.balance(storeBefore, Map.of(), storeAfter, Map.of(book, 1L));
+            }
+            if (delivered == null || delivered.size() != 1) return null;
+            var transfer = delivered.getFirst();
+            return transfer.direction() == TransactionDirection.WITHDRAWAL && transfer.quantity() == 1
+                    && transfer.item().equals(book) ? delivered : null;
         }
     }
 

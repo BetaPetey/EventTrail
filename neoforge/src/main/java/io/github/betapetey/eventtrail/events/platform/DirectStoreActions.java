@@ -397,6 +397,7 @@ public final class DirectStoreActions {
         McjtylibModuleInstallActions.Witness moduleInstall;
         final Spills spills = new Spills();
         FrameStore frameStore;
+        LecternTakes.AmendmentsTake amendmentsTake;
         final long commandAtBegin;
         boolean chickenNestCommandAtBegin;
         final ContainerTarget bareClothTarget;
@@ -1373,10 +1374,12 @@ public final class DirectStoreActions {
             // At an altar, only its own native ejection may join; any other join fails the spill closed.
             if (watch.altar != null && !watch.altar.ownsJoin(watch, item, level, cell)) masked = true;
             watch.spills.note(level, cell, masked || item == null ? null : item.getItem(), masked);
+            if (watch.amendmentsTake != null) watch.amendmentsTake.itemJoined(item, level, masked);
         } catch (Throwable failure) {
             watch.spills.overflowed = true;
             failed("spill", failure);
         }
+        if (watch.spills.overflowed && watch.amendmentsTake != null) watch.amendmentsTake.invalidate();
     }
 
     /** Clears only the drop fault for a generic use-on that saw all its spills within a one-block cube. */
@@ -1415,6 +1418,12 @@ public final class DirectStoreActions {
                 evidence = new ScopeEvidence(evidence.foreign(), false, evidence.itemRows(),
                         evidence.blockRows(), evidence.bridgeOwned(), evidence.otherBlockChange());
             }
+            if (!claimed && watch.amendmentsTake != null && evidence != null && evidence.dropped()
+                    && watch.amendmentsTake.provedSpill()) {
+                // Clear only the explained drop fault; every independent scope and world guard still runs.
+                evidence = new ScopeEvidence(evidence.foreign(), false, evidence.itemRows(),
+                        evidence.blockRows(), evidence.bridgeOwned(), evidence.otherBlockChange());
+            }
             ScopeEvidence accepted = acceptSpill(watch.useOn, watch.answer == null && watch.moduleInstall == null,
                     watch.level, watch.position, evidence, watch.spills);
             watch.spillAccepted = accepted != evidence;
@@ -1424,6 +1433,7 @@ public final class DirectStoreActions {
             else if (!claimed) {
                 Refusal stoveCommand = stoveCommandRefusal(watch);
                 if (stoveCommand != null) refusal = stoveCommand;
+                amendmentsCommandRefusal(watch);
             }
             // A command's masked item join leaves the spill refusal in place and still reports a changed altar.
             if (refusal == Refusal.ITEM_DROPPED && altarCommandTainted(watch) && watch.altar.storeChanged(watch)) {
@@ -1537,9 +1547,17 @@ public final class DirectStoreActions {
                 && transfer.item().equals(InventoryItemIdentity.of(moved));
     }
 
+    private static Refusal amendmentsCommandRefusal(Watch watch) {
+        // finish, record and the write all reach this refusal for one take; the take counts its gap once.
+        if (watch.amendmentsTake == null || !watch.amendmentsTake.refusesForCommand()) return null;
+        return Refusal.BLOCK_CHANGED;
+    }
+
     private static Refusal record(Watch watch) {
         Refusal stoveCommand = stoveCommandRefusal(watch);
         if (stoveCommand != null) return stoveCommand;
+        Refusal amendmentsCommand = amendmentsCommandRefusal(watch);
+        if (amendmentsCommand != null) return amendmentsCommand;
         ServerPlayer player = watch.player;
         ItemStack clothItem = ItemStack.EMPTY;
         boolean firstClothPut = watch.bareClothTarget != null;
@@ -1617,6 +1635,12 @@ public final class DirectStoreActions {
             Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(after.get(selection.index()));
             List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
                     storeAfter, playerAfter);
+            if (watch.amendmentsTake != null) {
+                balanced = watch.amendmentsTake.balance(storeBefore, storeAfter, playerAfter, balanced);
+                if (balanced == null) {
+                    return Refusal.UNBALANCED;
+                }
+            }
             if (!clothItem.isEmpty()) {
                 TransactionDirection direction = firstClothPut ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL;
                 if (!exactClothTransfer(balanced, clothItem, direction, watch.layout,
@@ -1705,6 +1729,9 @@ public final class DirectStoreActions {
         if (target.isEmpty()) return Refusal.NO_LOCATION;
         stoveCommand = stoveCommandRefusal(watch);
         if (stoveCommand != null) return stoveCommand;
+        amendmentsCommand = amendmentsCommandRefusal(watch);
+        if (amendmentsCommand != null) return amendmentsCommand;
+        if (watch.amendmentsTake != null && !watch.amendmentsTake.validAtWrite()) return Refusal.UNBALANCED;
         if (!clothItem.isEmpty() && watch.commandAtBegin != CommandEntryCount.count()) return Refusal.BLOCK_CHANGED;
         if (chickenNest && (watch.chickenNestCommandAtBegin || CommandPresence.inCommand()
                 || watch.commandAtBegin != CommandEntryCount.count())) {
