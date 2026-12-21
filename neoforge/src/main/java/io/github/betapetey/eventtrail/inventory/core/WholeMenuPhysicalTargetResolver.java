@@ -49,6 +49,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Resolves one physical inventory from the complete bounded menu instead of
@@ -94,7 +95,23 @@ public final class WholeMenuPhysicalTargetResolver {
     private static final String SCANNER_INVENTORY = OwnedBackingProof.SECURITYCRAFT + "inventory.";
     private static final String SCANNER_MENU = SCANNER_INVENTORY + "InventoryScannerMenu";
 
+    private static final String MCJTY_MENU = "mcjty.lib.container.GenericContainer";
+    private static final String XNET_MODULE = "mcjty.xnet.modules.controller.ControllerModule";
+    private static final int XNET_PLAYER_SLOTS = 36;
+
     private WholeMenuPhysicalTargetResolver() {}
+
+    /** The shared GenericContainer class carries no authority without XNet's registered menu type. */
+    public static boolean isXnetControllerMenu(AbstractContainerMenu menu) {
+        if (menu == null || !MCJTY_MENU.equals(menu.getClass().getName())) return false;
+        try {
+            Class<?> module = Class.forName(XNET_MODULE, false, menu.getClass().getClassLoader());
+            Object registration = module.getField("CONTAINER_CONTROLLER").get(null);
+            return registration instanceof Supplier<?> type && type.get() == menu.getType();
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
 
     public static boolean isCreatePackagePortMenu(AbstractContainerMenu menu) {
         return menu != null && menu.getClass().getName().equals(CREATE_PACKAGE_PORT + "PackagePortMenu");
@@ -247,7 +264,12 @@ public final class WholeMenuPhysicalTargetResolver {
                 return Optional.empty();
             }
             Optional<OwnedMenu> described;
-            if (isCreatePackagePortMenu(menu)) {
+            boolean controllerMenu = isXnetControllerMenu(menu);
+            boolean controllerOwner = OwnedBackingProof.XNET_CONTROLLER.equals(owner.getClass().getName());
+            if (controllerMenu || controllerOwner) {
+                if (!controllerMenu || !controllerOwner) return Optional.empty();
+                described = describeXnetController(menu, playerInventory, owner);
+            } else if (isCreatePackagePortMenu(menu)) {
                 described = describePackagePort(menu, playerInventory, owner, level, position);
             } else if (StandardPhysicalMenuAdapter.isCreateSchematicMenu(menu)) {
                 if (!isOwnedCreateSchematic(menu, playerInventory, owner, level, position)) return Optional.empty();
@@ -668,6 +690,64 @@ public final class WholeMenuPhysicalTargetResolver {
         return level.dimension().location() + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ();
     }
 
+    /** A native Controller menu that names a different owner or opener cannot use the access fallback. */
+    public static boolean xnetControllerAccessConflicts(AbstractContainerMenu menu, BlockEntity owner,
+            Inventory inventory) throws ReflectiveOperationException {
+        return isXnetControllerMenu(menu) && !matchesXnetControllerAccess(menu, owner, inventory);
+    }
+
+    private static boolean matchesXnetControllerAccess(AbstractContainerMenu menu, BlockEntity owner,
+            Inventory inventory) throws ReflectiveOperationException {
+        Class<?> type = menu.getClass();
+        return OwnedBackingProof.readMachineMenuField(type, "be", menu) == owner
+                && owner.getBlockPos().equals(OwnedBackingProof.readMachineMenuField(type, "pos", menu))
+                && OwnedBackingProof.readMachineMenuField(type, "player", menu) == inventory.player;
+    }
+
+    private static Optional<OwnedMenu> describeXnetController(AbstractContainerMenu menu, Inventory inventory,
+            BlockEntity owner) throws ReflectiveOperationException {
+        int bays = OwnedBackingProof.XNET_BAYS;
+        Class<?> menuClass = menu.getClass();
+        if (menu.slots.size() != bays + XNET_PLAYER_SLOTS || !matchesXnetControllerAccess(menu, owner, inventory)
+                || !(OwnedBackingProof.readMachineMenuField(menuClass, "inventories", menu) instanceof Map<?, ?> stores)
+                || !(stores.get("player") instanceof InvWrapper bank) || bank.getClass() != InvWrapper.class
+                || bank.getInv() != inventory) return Optional.empty();
+
+        Object handler = stores.get("container");
+        var proof = OwnedBackingProof.xnetControllerBays(owner, handler,
+                OwnedBackingProof.readMachineMenuField(menuClass, "factory", menu));
+        if (!proof.accepted()) return Optional.empty();
+
+        var declared = new ArrayList<MenuPhysicalBacking.DeclaredSlot>(menu.slots.size());
+        for (int index = 0; index < menu.slots.size(); index++) {
+            Slot menuSlot = menu.slots.get(index);
+            if (!(menuSlot instanceof SlotItemHandler slot) || menuSlot.index != index) {
+                return Optional.empty();
+            }
+            if (index < bays) {
+                if (!slot.getClass().getName().equals(MCJTY_MENU + "$3") || !nativeSlotAccess(slot, false)
+                        || slot.getItemHandler() != handler || slot.getSlotIndex() != index) return Optional.empty();
+                var cell = proof.cells().get(index);
+                ItemStack stack = cell.leaf().read(cell.index());
+                if (!stack.isEmpty() && !slot.mayPlace(stack)) return Optional.empty();
+                var access = new MenuSlotAccess(handler, index, () -> cell.leaf().read(cell.index()));
+                declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.STORAGE,
+                        Optional.of(access)));
+            } else {
+                // ContainerFactory.playerSlots emits main inventory 9..35, then hotbar 0..8.
+                int playerIndex = (index - bays + 9) % XNET_PLAYER_SLOTS;
+                if (OpeningPlayerSlots.xnetPlayerSlotOwner(slot) != owner || slot.getItemHandler() != bank
+                        || slot.getSlotIndex() != playerIndex) return Optional.empty();
+                declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.PLAYER,
+                        Optional.empty()));
+            }
+        }
+        var leaf = proof.cells().getFirst().leaf();
+        var backing = new MenuPhysicalBacking.Backing(handler, bays, leaf::read);
+        var description = new MenuPhysicalBacking.Description(owner, List.of(backing), declared, true);
+        return Optional.of(new OwnedMenu(description, proof.cells()));
+    }
+
     private static Optional<OwnedMenu> describeOwned(AbstractContainerMenu menu, Inventory inventory, Object owner,
             OwnedBackingProof.Inspection proof, Container horseInventory, Container bodyArmor,
             OwnedBackingProof.MachineMenuShape shape, boolean cookingPot) throws ReflectiveOperationException {
@@ -916,6 +996,7 @@ public final class WholeMenuPhysicalTargetResolver {
             AbstractContainerMenu menu, Container playerInventory, int maximumSlots) {
         // A malformed exact layout cannot gain custody through the single-container fallback.
         if (menu == null || isSecurityCraftScannerMenu(menu) || DraconicOwnedMachines.isChestMenu(menu)
+                || isXnetControllerMenu(menu)
                 || playerInventory == null || maximumSlots < 1
                 || menu.slots.size() > maximumSlots
                 || menu.slots.size() > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) {

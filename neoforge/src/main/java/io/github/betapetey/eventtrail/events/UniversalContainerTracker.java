@@ -632,6 +632,11 @@ public final class UniversalContainerTracker {
         RecentTarget clicked = consumeRecentTarget(
                 RECENT_TARGETS, id, player.level().dimension(), System.currentTimeMillis());
 
+        if (CommandPresence.inCommand() && WholeMenuPhysicalTargetResolver.isXnetControllerMenu(menu)) {
+            reportUnattributableAction(STANDARD_PHYSICAL, "XNet Controller opened during command");
+            return;
+        }
+
         // af-2 (Owner R-M1 b): one counted gate per container open. Transaction tracking is on exactly while
         // EventTrail is ready, so a not-ready open returned here before as well (it skips both sessions).
         if (!EventTrailManager.getInstance().admitCapture()) return;
@@ -1235,6 +1240,8 @@ public final class UniversalContainerTracker {
                 refusal = ItemsNotTrackedOpens.Refusal.NO_BLOCK_ENTITY;
             } else if (!clickedId.equals(canonicalBlockId(player, recent.pos))) {
                 refusal = ItemsNotTrackedOpens.Refusal.BLOCK_CHANGED;
+            } else if (WholeMenuPhysicalTargetResolver.xnetControllerAccessConflicts(menu, block, player.getInventory())) {
+                refusal = ItemsNotTrackedOpens.Refusal.OTHER_BLOCK;
             } else if ((refusal = slotStorageRefusal(player, menu, level, recent.pos)) != null) {
                 // F7 (KL-168): the refusal is set: OTHER_BLOCK, or CHECK_FAILED when a wrapper's field was unreadable.
             } else if (!hasSlotThatMayHoldThisBlocksItems(player, menu)
@@ -3990,6 +3997,8 @@ public final class UniversalContainerTracker {
     /** Whether the whole-menu proof names the click's own block or entity as this screen's owner; opens nothing. */
     private static boolean ownedProofPasses(ServerPlayer player, AbstractContainerMenu menu, RecentTarget click) {
         if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(STANDARD_PHYSICAL.adapterId())) return false;
+        if (WholeMenuPhysicalTargetResolver.isXnetControllerMenu(menu)
+                && (click.entityInteraction != null || !isControllerBlockClick(player, click))) return false;
         boolean[] reported = {false};
         Consumer<Throwable> reporter = failure -> {
             if (!reported[0]) {
@@ -4714,6 +4723,8 @@ public final class UniversalContainerTracker {
         if (recent == null || OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(STANDARD_PHYSICAL.adapterId())) {
             return false;
         }
+        if (WholeMenuPhysicalTargetResolver.isXnetControllerMenu(menu)
+                && (recent.entityInteraction != null || !isControllerBlockClick(player, recent))) return false;
         Level level = player.level();
         boolean[] proofFailed = {false};
         Consumer<Throwable> reporter = failure -> {
@@ -4772,14 +4783,18 @@ public final class UniversalContainerTracker {
             } else {
                 technicalId = canonicalBlockId(player, pos);
             }
-            if (technicalId != null) {
+            // The Controller's physical screen still proves access if its item handler later stops proving custody.
+            var accessBinding = WholeMenuPhysicalTargetResolver.isXnetControllerMenu(menu)
+                    ? PhysicalContainerLocationBinding.capture(level, nativeTarget, opening.ownershipMembers(), samePlayer)
+                    : Optional.of(binding);
+            if (technicalId != null && accessBinding.isPresent()) {
                 String accessLabel = entityBound || usesWhiteOvenBlockLabel(player, pos, technicalId, bound)
                         ? bound.label() : containerAccessDisplayLabel(player, pos, recent.label);
                 var access = ContainerTarget.block(bound.dimensionId(), bound.accessPosition(),
                         accessLabel, bound.backingContextKind(), bound.stableContextKey());
                 NeoForgeContainerAccessAuditBridge.observeOpen(player, menu,
                         ContainerAccessTargetSnapshot.from(access, technicalId, STANDARD_PHYSICAL.adapterId()),
-                        binding.accessGuard());
+                        accessBinding.orElseThrow().accessGuard());
             } else {
                 NeoForgeContainerAccessAuditBridge.unresolvedTarget();
             }
@@ -4861,6 +4876,13 @@ public final class UniversalContainerTracker {
                 || !interaction.uuid().equals(entity.getUUID())) return Optional.empty();
         return WholeMenuPhysicalTargetResolver.resolveOwnedEntity(menu, player.getInventory(), level,
                 entity, MAX_MENU_DESCRIPTORS, reporter);
+    }
+
+    private static boolean isControllerBlockClick(ServerPlayer player, RecentTarget recent) {
+        InputTick input = INPUT_TICKS.get(player.getUUID());
+        return recent.armed && !recent.itemMayOpen && recent.tick != RecentTarget.NO_TICK
+                && recent.tick == currentTick(player) && input != null && input.tick() == recent.tick
+                && input.count() == 1 && recent.blockId != null && !RecentTarget.CLICK_UNREAD.equals(recent.blockId);
     }
 
     private static String interactionLabel(String label) {
@@ -5677,6 +5699,7 @@ public final class UniversalContainerTracker {
                     || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
+                    || (adapter == STANDARD_PHYSICAL && WholeMenuPhysicalTargetResolver.isXnetControllerMenu(menu))
                     || adapterKey(adapter) == AdapterKey.FRAMED_BLOCKS
                     || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
         }

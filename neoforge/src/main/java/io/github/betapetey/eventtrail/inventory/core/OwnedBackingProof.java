@@ -84,6 +84,48 @@ public final class OwnedBackingProof {
             "com.refinedmods.refinedstorage.common.support.containermenu.ResourceSlot",
             "type", Set.of("FILTER", "FILTER_WITH_AMOUNT"));
 
+    static final String XNET_CONTROLLER = "mcjty.xnet.modules.controller.blocks.TileEntityController";
+    static final int XNET_BAYS = 4;
+    private static final String MCJTY_HANDLER = "mcjty.lib.container.GenericItemHandler";
+
+    /**
+     * The Controller holds a builder-backed handler. Its read methods delegate to a single
+     * plain ItemStackHandler, while the builder subclass supplies the placement and update rules.
+     */
+    static Result xnetControllerBays(BlockEntity owner, Object store, Object factory)
+            throws ReflectiveOperationException {
+        if (!XNET_CONTROLLER.equals(owner.getClass().getName()) || !isLive(owner)) {
+            return refused(Refusal.OWNER_NOT_CURRENT);
+        }
+        if (store == null || store != readMachineMenuField(owner.getClass(), "items", owner)) {
+            return refused(Refusal.NO_OWNER_FIELD);
+        }
+        Class<?> type = store.getClass();
+        Class<?> base = type.getSuperclass();
+        if (!(store instanceof IItemHandler handler) || !type.getName().equals(MCJTY_HANDLER + "$Builder$1")
+                || !base.getName().equals(MCJTY_HANDLER)
+                || readMachineMenuField(base, "tileEntity", store) != owner
+                || factory == null || readMachineMenuField(base, "containerFactory", store) != factory
+                || !(readMachineMenuField(base, "stacks", store) instanceof ItemStackHandler stacks)
+                || stacks.getClass() != ItemStackHandler.class
+                || stacks.getSlots() != XNET_BAYS || handler.getSlots() != XNET_BAYS) {
+            return refused(Refusal.UNKNOWN_STORE);
+        }
+        Object contents = readMachineMenuField(ItemStackHandler.class, "stacks", stacks);
+        if (contents == null || contents.getClass() != NonNullList.class) return refused(Refusal.UNKNOWN_STORE);
+        try {
+            register(handler, type, owner);
+            register(stacks, type, owner);
+            register(contents, type, owner);
+        } catch (Rejected refusal) {
+            return refused(refusal.reason);
+        }
+        var leaf = new Leaf(stacks, Kind.HANDLER, XNET_BAYS, owner, contents);
+        var cells = new ArrayList<Cell>(XNET_BAYS);
+        for (int index = 0; index < XNET_BAYS; index++) cells.add(new Cell(leaf, index));
+        return new Result(cells, null);
+    }
+
     static boolean namesMenu(MachineMenuShape shape, Class<?> menu) {
         return namesMenu(shape, menu.getName());
     }
