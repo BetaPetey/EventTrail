@@ -11,6 +11,7 @@ import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.Level;
@@ -22,10 +23,13 @@ import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
 
 import java.lang.StackWalker.StackFrame;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.function.Consumer;
 
 /** The exact server double menu. FramedBlocks remains an optional, runtime-only integration. */
 public final class FramedChestMenuAdapter implements MenuTransactionAdapter {
@@ -38,6 +42,8 @@ public final class FramedChestMenuAdapter implements MenuTransactionAdapter {
     private static final int HALF_SIZE = 27;
     private static final int DOUBLE_SIZE = 2 * HALF_SIZE;
     private static final int PLAYER_SIZE = 36;
+    private static final MethodType NATIVE_OPEN = MethodType.methodType(OptionalInt.class, MenuProvider.class);
+    private static final MethodType NEOFORGE_OPEN = NATIVE_OPEN.appendParameterTypes(Consumer.class);
     private static final StackWalker OPEN_STACK = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
     @Override
@@ -188,11 +194,22 @@ public final class FramedChestMenuAdapter implements MenuTransactionAdapter {
         // actual open from another handler opening a menu after that event in the same tick.
         List<StackFrame> frames = OPEN_STACK.walk(stack -> stack.dropWhile(frame ->
                 !frame.getMethodName().equals("openMenu")
-                        || !ServerPlayer.class.isAssignableFrom(frame.getDeclaringClass())).limit(4).toList());
-        return frames.size() == 4
-                && method(frames.get(1), STORAGE, "open")
-                && method(frames.get(2), CHEST, "open")
-                && method(frames.get(3), BLOCK, "useWithoutItem");
+                        || !ServerPlayer.class.isAssignableFrom(frame.getDeclaringClass())).limit(5).toList());
+        // NeoForge emits Open inside the overload that carries the extra-data writer. Accept that frame only
+        // when it was reached immediately through ServerPlayer's native one-argument entry point. The walk keeps a
+        // five-frame prefix of the stack, so a size of 5 means at least five frames remain, as the old size of 4
+        // meant at least four; the check is a prefix check with exact adjacency. The adapter id is pinned to
+        // framedblocks-10.6.3, whose open calls the one-argument form: read its open chain again when the id moves.
+        int entry = frames.size() == 5
+                && frames.get(0).getDeclaringClass() == ServerPlayer.class
+                && frames.get(0).getMethodType().equals(NEOFORGE_OPEN)
+                && frames.get(1).getDeclaringClass() == ServerPlayer.class
+                && frames.get(1).getMethodName().equals("openMenu") ? 1 : 0;
+        return frames.size() >= entry + 4
+                && frames.get(entry).getMethodType().equals(NATIVE_OPEN)
+                && method(frames.get(entry + 1), STORAGE, "open")
+                && method(frames.get(entry + 2), CHEST, "open")
+                && method(frames.get(entry + 3), BLOCK, "useWithoutItem");
     }
 
     private static boolean method(StackFrame frame, String owner, String name) {
