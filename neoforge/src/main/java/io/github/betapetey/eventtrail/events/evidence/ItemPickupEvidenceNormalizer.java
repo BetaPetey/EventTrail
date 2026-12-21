@@ -9,6 +9,8 @@ import io.github.betapetey.eventtrail.events.item.ItemAuditPayload;
 import io.github.betapetey.eventtrail.events.item.ItemAuditPayloadCodec;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.EventTrailNbtUtil;
+import io.github.betapetey.eventtrail.util.EventTrailText;
+import io.github.betapetey.eventtrail.util.EventTrailTextBounds;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
@@ -18,19 +20,37 @@ import java.util.function.Function;
 
 /** Maps committed accountable-possession evidence into EventTrail's existing row format. */
 public final class ItemPickupEvidenceNormalizer {
+    private static final String PICKARANG_MEANS = " via Pickarang (quark:pickarang)";
+
     private ItemPickupEvidenceNormalizer() {
     }
 
     public static AuditRecord toAuditRecord(
             CommittedItemPickupEvidence evidence,
             boolean captureFullMetadata) {
-        return toAuditRecord(evidence, captureFullMetadata, DisplayNameResolver::stackDisplayName);
+        return toAuditRecord(evidence, captureFullMetadata, false);
+    }
+
+    /** Adds named presentation for a verified Quark handoff without changing the picked-up subject or evidence. */
+    public static AuditRecord toAuditRecord(
+            CommittedItemPickupEvidence evidence,
+            boolean captureFullMetadata,
+            boolean viaPickarang) {
+        return toAuditRecord(evidence, captureFullMetadata, DisplayNameResolver::stackDisplayName, viaPickarang);
     }
 
     static AuditRecord toAuditRecord(
             CommittedItemPickupEvidence evidence,
             boolean captureFullMetadata,
             Function<ItemStack, String> displayNameResolver) {
+        return toAuditRecord(evidence, captureFullMetadata, displayNameResolver, false);
+    }
+
+    private static AuditRecord toAuditRecord(
+            CommittedItemPickupEvidence evidence,
+            boolean captureFullMetadata,
+            Function<ItemStack, String> displayNameResolver,
+            boolean viaPickarang) {
         Objects.requireNonNull(evidence, "evidence");
         Objects.requireNonNull(displayNameResolver, "displayNameResolver");
         ItemStack stack = evidence.stack();
@@ -49,14 +69,19 @@ public final class ItemPickupEvidenceNormalizer {
         if (displayName == null || displayName.isBlank()) {
             displayName = DisplayNameResolver.unresolvedItemDisplay(itemId.toString());
         }
+        String presentation = stack.getCount() + "x " + displayName;
+        if (viaPickarang) {
+            presentation = EventTrailText.boundWithEllipsis(presentation,
+                    EventTrailTextBounds.MAX_AUDIT_DESCRIPTION_CHARS - PICKARANG_MEANS.length()) + PICKARANG_MEANS;
+        }
         ItemAuditPayload payload = ItemAuditPayload.captured(
                 ItemAuditPayload.Outcome.PICKUP,
                 itemId,
                 stack.getCount(),
-                stack.getCount() + "x " + displayName,
+                presentation,
                 actor.actorKind() == ActorProvenance.ActorKind.SYNTHETIC_PLAYER,
                 stackNbt);
-        String presentation = payload.presentationIdentity();
+        presentation = payload.presentationIdentity();
         return AuditRecord.captureAt(
                 evidence.timestamp(),
                 AuditAction.ITEM_PICKUP,

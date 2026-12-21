@@ -11,12 +11,14 @@ import io.github.betapetey.eventtrail.events.evidence.ItemPickupEvidenceVerifier
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
 import net.neoforged.neoforge.event.entity.player.ItemEntityPickupEvent;
 import net.neoforged.neoforge.items.IItemHandler;
 import org.apache.logging.log4j.LogManager;
@@ -46,6 +48,8 @@ public final class NeoForgeItemPickupAuditBridge {
             new RateLimitedDiagnosticGate(60_000L);
     private static final Boundary INACTIVE = new Boundary(null);
     private static final ThreadLocal<PrePickup> PICKUP_PRE = new ThreadLocal<>();
+    private static final ResourceLocation QUARK_PICKARANG = ResourceLocation.parse("quark:pickarang");
+    private static final ThreadLocal<PickarangReturn> PICKARANG_RETURN = new ThreadLocal<>();
     /**
      * FU-417: item entities a command tossed through a player's own drop (vanilla /give's overflow). Weak, so a mark
      * never keeps an item alive; each value refers back to its exact key, because Entity.equals compares entity
@@ -95,6 +99,43 @@ public final class NeoForgeItemPickupAuditBridge {
         return tossedByCommand && target != null && target.equals(picker);
     }
 
+    /** Observes only Quark's native call to ItemEntity.playerTouch. It cannot supply a pickup actor or receipt. */
+    public static void observeQuarkReturn(
+            ItemEntity entity, Player picker, Level projectileLevel, ResourceLocation projectileType,
+            Runnable touch) {
+        PickarangReturn previous = PICKARANG_RETURN.get();
+        PickarangReturn current = null;
+        if (QUARK_PICKARANG.equals(projectileType) && picker instanceof ServerPlayer player
+                && projectileLevel instanceof ServerLevel level && !player.isRemoved()
+                && livePickup(entity, player, level)) {
+            current = new PickarangReturn(entity, player, level);
+        }
+        if (previous == null && current == null) {
+            touch.run();
+            return;
+        }
+        PICKARANG_RETURN.set(current);
+        try {
+            touch.run();
+        } finally {
+            restorePickarangReturn(previous);
+        }
+    }
+
+    private static void restorePickarangReturn(PickarangReturn previous) {
+        if (previous == null) PICKARANG_RETURN.remove();
+        else PICKARANG_RETURN.set(previous);
+    }
+
+    private static PickarangReturn claimPickarangReturn(ItemEntity entity, ServerPlayer player, ServerLevel level) {
+        PickarangReturn current = PICKARANG_RETURN.get();
+        if (current == null || current.entity != entity || current.player != player || current.level != level
+                || current.commandCheck == null || current.claimed || player.isRemoved()) return null;
+        // The same handoff cannot decorate a second insertion, even if its receiver and picker are identical.
+        current.claimed = true;
+        return current.commandCheck.getAsBoolean() ? null : current;
+    }
+
     /** Captures immutable post-Pre input and exact accountable possession count. */
     public static Boundary begin(
             ItemEntity itemEntity,
@@ -130,6 +171,7 @@ public final class NeoForgeItemPickupAuditBridge {
                     itemEntity.blockPosition(),
                     original,
                     exactPossessionCount(inventory, original),
+                    claimPickarangReturn(itemEntity, player, level),
                     isCommandDelivery(
                             commandTossed(itemEntity), itemEntity.getTarget(), player.getUUID())));
         } catch (RuntimeException | LinkageError failure) {
@@ -201,7 +243,8 @@ public final class NeoForgeItemPickupAuditBridge {
                             after)
                     .map(evidence -> ItemPickupEvidenceNormalizer.toAuditRecord(
                             evidence,
-                            EventTrailManager.getInstance().canAcceptAuditWrite()))
+                            EventTrailManager.getInstance().canAcceptAuditWrite(),
+                            pending.pickarangReturn != null && pending.pickarangReturn.stillApplies()))
                     .ifPresent(entry -> EventTrailManager.getInstance().log(entry));
         } catch (RuntimeException | LinkageError failure) {
             logFailure("verify item-pickup possession", failure);
@@ -214,6 +257,34 @@ public final class NeoForgeItemPickupAuditBridge {
      * restoring the ground stack cannot lend evidence to this pickup.
      */
     public static ItemEntityPickupEvent.Pre observePickupPre(
+            ItemEntity entity, Player player, BooleanSupplier duringCommand,
+            Supplier<ItemEntityPickupEvent.Pre> dispatch) {
+        PickarangReturn current = PICKARANG_RETURN.get();
+        if (current == null) return dispatchPickupPre(entity, player, duringCommand, dispatch);
+
+        boolean matches = current.entity == entity && current.player == player;
+        boolean firstMatchingPre = matches && !current.sawMatchingPre;
+        if (matches) {
+            current.sawMatchingPre = true;
+            // A second matching dispatch makes the identity of the native insertion ambiguous.
+            current.commandCheck = null;
+        }
+        // A listener can touch the same entity reentrantly. It must never see the outer native handoff.
+        PICKARANG_RETURN.remove();
+        ItemEntityPickupEvent.Pre event;
+        try {
+            event = dispatchPickupPre(entity, player, duringCommand, dispatch);
+        } finally {
+            restorePickarangReturn(current);
+        }
+        if (firstMatchingPre && event != null && event.getItemEntity() == entity && event.getPlayer() == player
+                && !duringCommand.getAsBoolean()) {
+            current.commandCheck = duringCommand;
+        }
+        return event;
+    }
+
+    private static ItemEntityPickupEvent.Pre dispatchPickupPre(
             ItemEntity entity, Player player, BooleanSupplier duringCommand,
             Supplier<ItemEntityPickupEvent.Pre> dispatch) {
         PrePickup previous = PICKUP_PRE.get();
@@ -651,6 +722,26 @@ public final class NeoForgeItemPickupAuditBridge {
         }
     }
 
+    private static final class PickarangReturn {
+        private final ItemEntity entity;
+        private final ServerPlayer player;
+        private final ServerLevel level;
+        private BooleanSupplier commandCheck;
+        private boolean sawMatchingPre;
+        private boolean claimed;
+
+        private PickarangReturn(ItemEntity entity, ServerPlayer player, ServerLevel level) {
+            this.entity = entity;
+            this.player = player;
+            this.level = level;
+        }
+
+        private boolean stillApplies() {
+            return PICKARANG_RETURN.get() == this && commandCheck != null
+                    && !player.isRemoved() && !commandCheck.getAsBoolean();
+        }
+    }
+
     private record PendingInsertion(
             long timestamp,
             ItemEntity itemEntity,
@@ -663,6 +754,7 @@ public final class NeoForgeItemPickupAuditBridge {
             net.minecraft.core.BlockPos position,
             ItemStack originalStack,
             long possessionBefore,
+            PickarangReturn pickarangReturn,
             boolean commandDelivery) {
         private PendingInsertion {
             position = position.immutable();
