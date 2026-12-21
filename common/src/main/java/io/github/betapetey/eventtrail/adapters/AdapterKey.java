@@ -192,7 +192,8 @@ public enum AdapterKey {
     DRACONIC_RECEPTACLE(Kind.BRIDGE, "draconicevolution", "Draconic Evolution Dislocator Receptacle"),
     MCJTYLIB_MODULE_INSTALL(Kind.BRIDGE, "mcjtylib", "RFTools module installation"),
     WAYSTONES_MODIFIERS(Kind.MENU, "waystones", "Waystones modifiers"),
-    ACTUALLYADDITIONS(Kind.BRIDGE, "actuallyadditions", "Actually Additions");
+    ACTUALLYADDITIONS(Kind.BRIDGE, "actuallyadditions", "Actually Additions"),
+    FRAMED_BLOCKS(Kind.MENU, "framedblocks", "FramedBlocks");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

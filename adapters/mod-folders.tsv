@@ -83,6 +83,7 @@ io.github.betapetey.eventtrail.inventory.adapters.enderstorage.EnderStorageMenuA
 io.github.betapetey.eventtrail.inventory.adapters.epitaphs.EpitaphsGraveSpec	epitaphs	epitaphs	support
 io.github.betapetey.eventtrail.inventory.adapters.excessiveutilities.BagOfHoldingMenuAdapter	excessiveutilities	excessive_utilities	adapter
 io.github.betapetey.eventtrail.inventory.adapters.foundation.FoundationStorageActions	foundation	foundation,vinery	support
+io.github.betapetey.eventtrail.inventory.adapters.framedblocks.FramedChestMenuAdapter	framedblocks	framedblocks	adapter
 io.github.betapetey.eventtrail.inventory.adapters.functionalstorage.FunctionalStorageDirectActions	functionalstorage	functionalstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraveSpec	gravestone	gravestone	support
 io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraves	gravestone	gravestone	support

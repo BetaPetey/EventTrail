@@ -335,14 +335,26 @@ public final class OptionalMenuAdapterLoader {
                     false,
                     "projecte-",
                     "io.github.betapetey.eventtrail.inventory.adapters.projecte.ProjectEMenuAdapter"),
-            // The table follows the menu keys' declared order (each key file names the key before it): the newest
-            // menu key, WAYSTONES_MODIFIERS, is last.
+            // The table follows the menu keys' declared order.
             new AdapterSpec(
                     AdapterKey.WAYSTONES_MODIFIERS,
                     "waystones", "Waystones modifiers", "21.1.46", Map.of("balm", "21.0.66"),
                     "Exact Waystones native Manage Modifiers menu backed by the placed Waystone",
                     Set.of("net.blay09.mods.waystones.menu.WaystoneModifierMenu"), false,
-                    "waystones-", "io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystoneModifierMenuAdapter"));
+                    "waystones-", "io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystoneModifierMenuAdapter"),
+            new AdapterSpec(
+                    AdapterKey.FRAMED_BLOCKS,
+                    "framedblocks",
+                    "FramedBlocks",
+                    "10.6.3",
+                    Map.of(),
+                    "FramedBlocks 10.6.3 double Framed Chest, with both live native inventories and the clicked half proven",
+                    // Single and double stores share this menu. While the key is on, the adapter answers NO_MATCH for
+                    // a single one, which stays generic; while it is off, the menu is blocked, as for every adapter.
+                    Set.of("xfacthd.framedblocks.common.menu.FramedStorageMenu"),
+                    false,
+                    "framedblocks-",
+                    "io.github.betapetey.eventtrail.inventory.adapters.framedblocks.FramedChestMenuAdapter"));
     /** GF-ADAPTERSPECS: the specifications above, checked at class load (own keys, exact non-overlapping ids). */
     private static final SpecTable PRODUCTION = SpecTable.production(SPECS);
     private static volatile Snapshot currentSnapshot = PRODUCTION.absentSnapshot();

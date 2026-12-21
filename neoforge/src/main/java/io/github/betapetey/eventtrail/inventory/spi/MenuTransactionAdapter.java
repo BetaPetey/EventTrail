@@ -93,7 +93,10 @@ public interface MenuTransactionAdapter {
     /**
      * Resolves the physical block actually owned by an exact handler-backed
      * menu. EventTrail compares this with the consumed interaction target so a
-     * stale nearby click can never supply audit attribution.
+     * stale nearby click can never supply audit attribution. An adapter that
+     * needs the clicked member of a compound must bind the scoped block use in
+     * the context to the native open. Its backing description must then
+     * continue to prove that member and every physical cell.
      */
     default Optional<MenuPhysicalBlockTarget> resolvePhysicalBlockTarget(
             MenuAdapterContext context) {

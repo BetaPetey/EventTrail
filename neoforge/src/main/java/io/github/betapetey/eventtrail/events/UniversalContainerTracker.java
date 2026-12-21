@@ -125,6 +125,7 @@ import net.neoforged.neoforge.items.wrapper.SidedInvWrapper;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -321,7 +322,11 @@ public final class UniversalContainerTracker {
             tick = RecentTarget.NO_TICK;
             armed = false;
         }
-        rememberTarget(player, event.getLevel().dimension(), event.getPos(), label, tick, blockId, false, armed);
+        // Bind the LOWEST record to this same event's HIGHEST input, even if a handler ran in between.
+        InputTick latest = INPUT_TICKS.get(player.getUUID());
+        InputTick blockInput = latest != null && latest.tick() == tick && latest.isRightClick(event) ? latest : null;
+        rememberTarget(player, event.getLevel().dimension(), event.getPos(), label, tick, blockId, false, armed,
+                blockInput);
     }
 
     /**
@@ -363,7 +368,7 @@ public final class UniversalContainerTracker {
     public static void onUseItemOnBlockFirst(UseItemOnBlockEvent event) {
         if (event.getUsePhase() != UseItemOnBlockEvent.UsePhase.ITEM_AFTER_BLOCK) return;
         // F7: a phase of the click being handled, not another input, so it is not counted.
-        markClickBefore(event::getPlayer, false);
+        markClickBefore(event::getPlayer, false, null);
     }
 
     /**
@@ -684,6 +689,9 @@ public final class UniversalContainerTracker {
             Optional<MenuAccessTarget> authoritativeAccessTarget = Optional.empty();
             Optional<MenuPhysicalBacking> handlerBacking = Optional.empty();
             Optional<ContainerTarget> independentTarget = Optional.empty();
+            MenuAdapterContext physicalContext = family == AdapterKey.FRAMED_BLOCKS
+                    ? framedChestOpenContext(player, menu, clicked)
+                    : new MenuAdapterContext(menu, player, false);
             familyStep = "target";
             if (strategy == ObservationStrategy.ACTION_SCOPED_PHYSICAL
                     && selection.adapter().usesHandlerBackedView()) {
@@ -692,8 +700,7 @@ public final class UniversalContainerTracker {
                         independentTarget = selection.adapter().resolveMenuBackingTarget(
                                 new MenuAdapterContext(menu, player, false));
                     } else {
-                        adapterPhysicalTarget = selection.adapter().resolvePhysicalBlockTarget(
-                                new MenuAdapterContext(menu, player, false));
+                        adapterPhysicalTarget = selection.adapter().resolvePhysicalBlockTarget(physicalContext);
                     }
                 } catch (RuntimeException | LinkageError failure) {
                     adapterFailed(selection.adapter(), SITE_OPEN_TARGET, failure);
@@ -742,15 +749,19 @@ public final class UniversalContainerTracker {
                     && selection.adapter().usesHandlerBackedView()
                     && !selection.adapter().usesIndependentBackingTarget()
                     && matchesResolvedPhysicalTarget(recent, adapterPhysicalTarget)) {
-                MenuAdapterContext context = new MenuAdapterContext(menu, player, false);
                 MenuPhysicalBlockTarget expectedTarget = adapterPhysicalTarget.orElseThrow();
+                // Compound membership supplies the shared identity; the clicked half supplies the audit location.
+                boolean framedChest = family == AdapterKey.FRAMED_BLOCKS;
+                String backingKey = framedChest ? expectedTarget.dimension().location().toString()
+                        : physicalContextKey(player.level().dimension(), recent.pos);
                 handlerBacking = MenuPhysicalBacking.resolve(menu, player.getInventory(),
-                        selection.adapterId() + ":" + physicalContextKey(player.level().dimension(), recent.pos),
+                        selection.adapterId() + ":" + backingKey,
                         () -> {
                             try {
-                                return selection.adapter().resolvePhysicalBlockTarget(context)
+                                if (framedChest) return selection.adapter().describePhysicalBacking(physicalContext);
+                                return selection.adapter().resolvePhysicalBlockTarget(physicalContext)
                                         .filter(expectedTarget::equals)
-                                        .flatMap(ignored -> selection.adapter().describePhysicalBacking(context));
+                                        .flatMap(ignored -> selection.adapter().describePhysicalBacking(physicalContext));
                             } catch (RuntimeException | LinkageError failure) {
                                 adapterFailed(selection.adapter(), SITE_OPEN_BACKING, failure);
                                 return Optional.empty();
@@ -3621,10 +3632,11 @@ public final class UniversalContainerTracker {
     }
 
     private static void rememberTarget(ServerPlayer player, ResourceKey<Level> dimension, BlockPos pos, String label,
-            long tick, String blockId, boolean itemMayOpen, boolean armed) {
+            long tick, String blockId, boolean itemMayOpen, boolean armed, InputTick blockInput) {
         if (!preparePlayerTracking(player)) return;
         RECENT_TARGETS.put(player.getUUID(), new RecentTarget(
-                dimension, pos.immutable(), label, System.currentTimeMillis(), tick, blockId, itemMayOpen, armed));
+                dimension, pos.immutable(), label, System.currentTimeMillis(), tick, blockId, itemMayOpen, armed,
+                null, blockInput));
     }
 
     /** Own-slot "opened" line: the player's remembered click, if any, no longer proves the clicked block's screen. */
@@ -3640,7 +3652,8 @@ public final class UniversalContainerTracker {
      * line and is counted CHECK_FAILED (with that reason's WARN once per server start); an adapter keeps the target.
      */
     private static void markClickBeforeOtherHandlers(PlayerInteractEvent event) {
-        markClickBefore(event::getEntity, true);
+        markClickBefore(event::getEntity, true,
+                event instanceof PlayerInteractEvent.RightClickBlock click ? click : null);
     }
 
     /**
@@ -3648,14 +3661,15 @@ public final class UniversalContainerTracker {
      * block click, either hand, an item use or an entity click); a failed count, like a failed mark, sets the click
      * aside and leaves the count unread.
      */
-    private static void markClickBefore(Supplier<?> clicker, boolean countsAsInput) {
+    private static void markClickBefore(Supplier<?> clicker, boolean countsAsInput,
+            PlayerInteractEvent.RightClickBlock blockClick) {
         ServerPlayer actor = null;
         try {
             if (!(clicker.get() instanceof ServerPlayer player)) return;
             actor = player;
             if (player.level().isClientSide() || !preparePlayerTracking(player)) return;
             markItemUseAfterClick(player);
-            if (countsAsInput) countInput(player);
+            if (countsAsInput) countInput(player, blockClick);
         } catch (VirtualMachineError fatal) {
             throw fatal;
         } catch (Throwable failure) {
@@ -3720,8 +3734,14 @@ public final class UniversalContainerTracker {
 
     /** F7: one more input of this player in the current server tick (a new tick starts the count at one). */
     private static void countInput(ServerPlayer player) {
+        countInput(player, null);
+    }
+
+    private static void countInput(ServerPlayer player, PlayerInteractEvent.RightClickBlock blockClick) {
         long tick = currentTick(player);
-        INPUT_TICKS.compute(player.getUUID(), (id, last) -> last == null ? new InputTick(tick, 1) : last.next(tick));
+        var click = blockClick == null ? null : new WeakReference<>(blockClick);
+        INPUT_TICKS.compute(player.getUUID(), (id, last) ->
+                last == null ? new InputTick(tick, 1, true, click) : last.next(tick, click));
     }
 
     /**
@@ -3744,12 +3764,17 @@ public final class UniversalContainerTracker {
      * F7 (KL-168): the server tick of a player's latest counted input and how many inputs it had, capped at two (only
      * "one" or "more than one" is ever asked). {@link #UNREAD} is a failed count.
      */
-    private record InputTick(long tick, int count) {
-        static final InputTick UNREAD = new InputTick(RecentTarget.NO_TICK, 2);
+    private record InputTick(long tick, int count, boolean readable,
+            WeakReference<PlayerInteractEvent.RightClickBlock> rightClick) {
+        static final InputTick UNREAD = new InputTick(RecentTarget.NO_TICK, 2, false, null);
 
-        InputTick next(long now) {
-            if (tick == RecentTarget.NO_TICK) return new InputTick(now, 2);
-            return now == tick ? new InputTick(tick, 2) : new InputTick(now, 1);
+        InputTick next(long now, WeakReference<PlayerInteractEvent.RightClickBlock> click) {
+            if (tick == RecentTarget.NO_TICK) return new InputTick(now, 2, false, click);
+            return now == tick ? new InputTick(tick, 2, readable, click) : new InputTick(now, 1, true, click);
+        }
+
+        boolean isRightClick(PlayerInteractEvent.RightClickBlock event) {
+            return readable && rightClick != null && rightClick.refersTo(event);
         }
     }
 
@@ -3811,6 +3836,25 @@ public final class UniversalContainerTracker {
             LOGGER.debug("Could not resolve the Mekanism generator's bounding block");
         }
         return clicked;
+    }
+
+    private static MenuAdapterContext framedChestOpenContext(
+            ServerPlayer player, AbstractContainerMenu menu, RecentTarget click) {
+        if (click == null || click.entityInteraction != null || !click.armed || click.itemMayOpen
+                || click.tick == RecentTarget.NO_TICK || currentTick(player) != click.tick
+                || player.isSpectator() || player.containerMenu != menu
+                || !player.level().dimension().equals(click.dimension)
+                || click.blockId == null || RecentTarget.CLICK_UNREAD.equals(click.blockId)
+                || !click.blockId.equals(canonicalBlockId(player, click.pos))) {
+            return new MenuAdapterContext(menu, player, false);
+        }
+        // Each input creates a new record even after the own-slot count reaches its cap.
+        // An earlier input may precede this click, but a later one invalidates its opening evidence.
+        if (click.blockInput == null || INPUT_TICKS.get(player.getUUID()) != click.blockInput) {
+            return new MenuAdapterContext(menu, player, false);
+        }
+        return new MenuAdapterContext(menu, player, false,
+                Optional.of(new MenuPhysicalBlockTarget(click.dimension, click.pos)));
     }
 
     static boolean matchesResolvedPhysicalTarget(
@@ -4751,7 +4795,8 @@ public final class UniversalContainerTracker {
      * proves an own-slot screen.
      */
     record RecentTarget(ResourceKey<Level> dimension, BlockPos pos, String label, long whenMs,
-            long tick, String blockId, boolean itemMayOpen, boolean armed, EntityInteraction entityInteraction) {
+            long tick, String blockId, boolean itemMayOpen, boolean armed, EntityInteraction entityInteraction,
+            InputTick blockInput) {
         static final long NO_TICK = Long.MIN_VALUE;
         static final String CLICK_UNREAD = "?";
 
@@ -4764,9 +4809,14 @@ public final class UniversalContainerTracker {
             this(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, armed, null);
         }
 
+        RecentTarget(ResourceKey<Level> dimension, BlockPos pos, String label, long whenMs,
+                long tick, String blockId, boolean itemMayOpen, boolean armed, EntityInteraction entityInteraction) {
+            this(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, armed, entityInteraction, null);
+        }
+
         RecentTarget afterItemUse() {
             return itemMayOpen ? this : new RecentTarget(
-                    dimension, pos, label, whenMs, tick, blockId, true, armed, entityInteraction);
+                    dimension, pos, label, whenMs, tick, blockId, true, armed, entityInteraction, blockInput);
         }
 
         /** r4 (re-check NIT-A): a click whose mark failed; it never proves a screen (CHECK_FAILED), the target stays. */
@@ -4784,7 +4834,8 @@ public final class UniversalContainerTracker {
                     || !dimension.equals(useDimension) || !pos.equals(usePos)) {
                 return this;
             }
-            return new RecentTarget(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, true);
+            return new RecentTarget(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, true,
+                    entityInteraction, blockInput);
         }
     }
 
@@ -5178,6 +5229,7 @@ public final class UniversalContainerTracker {
                     || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
+                    || adapterKey(adapter) == AdapterKey.FRAMED_BLOCKS
                     || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
         }
 
