@@ -914,8 +914,9 @@ public final class WholeMenuPhysicalTargetResolver {
 
     static Optional<Container> selectDeviceBacking(
             AbstractContainerMenu menu, Container playerInventory, int maximumSlots) {
-        // A malformed scanner layout must not gain custody through the single-container fallback.
-        if (menu == null || isSecurityCraftScannerMenu(menu) || playerInventory == null || maximumSlots < 1
+        // A malformed exact layout cannot gain custody through the single-container fallback.
+        if (menu == null || isSecurityCraftScannerMenu(menu) || DraconicOwnedMachines.isChestMenu(menu)
+                || playerInventory == null || maximumSlots < 1
                 || menu.slots.size() > maximumSlots
                 || menu.slots.size() > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) {
             return Optional.empty();

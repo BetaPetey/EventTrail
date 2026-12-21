@@ -2391,6 +2391,13 @@ public final class UniversalContainerTracker {
                     return;
                 }
 
+                if (session.isDraconiumChest() && !draconiumChestCellsMatchClick(token, after)) {
+                    session.clearUnresolvedActionEvidence();
+                    session.cursorProvenanceLost = true;
+                    RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_OUTSIDE_CLICK_PATH, null);
+                    return;
+                }
+
                 // FU-139: a held backing stack that stayed in its slot is keyed by place, not by its own components
                 // (HeldBackingStacks); every other action, and every session without one, compares the whole captures.
                 // Only this first pass is keyed: the nested pass and the escrow rule below take the whole captures, so a
@@ -3235,6 +3242,50 @@ public final class UniversalContainerTracker {
                 && StandardPhysicalMenuAdapter.MOB_GRINDING_SPAWNER_MENU.equals(session.menu.getClass().getName())
                 && session.ownedSlotRole(1) == InventorySlotRole.MACHINE_FUEL
                 && (CommandEntryCount.count() != token.commandEntriesMark || CommandPresence.inCommand());
+    }
+
+    private static boolean draconiumChestCellsMatchClick(ActionToken token, CapturedActionState after) {
+        // Rearrangement never crosses the custody boundary. Gather and drag use the existing multi-slot path.
+        if (token.before.custody().device().equals(after.custody().device())
+                || token.clickType == ClickType.PICKUP_ALL || token.clickType == ClickType.QUICK_CRAFT) {
+            return true;
+        }
+        var beforeCells = token.before.device().slots();
+        var afterCells = after.device().slots();
+        if (beforeCells.size() != afterCells.size()) return false;
+        if (token.clickType == ClickType.QUICK_MOVE && token.clickedRole == InventorySlotRole.PLAYER) {
+            return draconiumChestShiftDepositMatches(token, beforeCells, afterCells);
+        }
+
+        int selected = DraconicOwnedMachines.chestCustodyPosition(token.clickedSlotIndex);
+        if (selected < 0 || selected >= afterCells.size() || token.clickType == ClickType.CLONE) return false;
+        for (int index = 0; index < beforeCells.size(); index++) {
+            if (index != selected && !beforeCells.get(index).equals(afterCells.get(index))) return false;
+        }
+        return !beforeCells.get(selected).equals(afterCells.get(selected));
+    }
+
+    private static boolean draconiumChestShiftDepositMatches(ActionToken token,
+            List<BoundedMenuInventoryView.CapturedSlot> beforeCells,
+            List<BoundedMenuInventoryView.CapturedSlot> afterCells) {
+        ItemStack source = token.draconiumShiftSource;
+        if (source.isEmpty()) return false;
+        ItemStack left = token.session.menu.getSlot(token.clickedSlotIndex).getItem();
+        if (!left.isEmpty() && !ItemStack.isSameItemSameComponents(source, left)) return false;
+
+        // A quick move can fill several cells, but their gains must account for exactly what the selected
+        // player cell lost. In-device or concurrent withdrawals cannot cancel a separate in-click gain.
+        var movedItem = Optional.of(InventoryItemIdentity.of(source));
+        int received = 0;
+        for (int index = 0; index < beforeCells.size(); index++) {
+            var before = beforeCells.get(index);
+            var after = afterCells.get(index);
+            if (before.equals(after)) continue;
+            if (!after.item().equals(movedItem) || before.item().isPresent() && !before.item().equals(movedItem)
+                    || after.count() <= before.count()) return false;
+            received += after.count() - before.count();
+        }
+        return received == source.getCount() - left.getCount();
     }
 
     private static boolean scannerCellsMatchClick(ServerPlayer player, ActionToken token, CapturedActionState after) {
@@ -5029,6 +5080,7 @@ public final class UniversalContainerTracker {
         private final Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles;
         /** Null unless the click is a take from a declared world-grid output. */
         private final WorldGridCraft.Probe worldGridCraft;
+        private final ItemStack draconiumShiftSource;
         private final ScannerDragState scannerDragState;
         private final ScannerDragReceipt scannerDragReceipt;
         private boolean authoritativeOverflowReported;
@@ -5079,6 +5131,9 @@ public final class UniversalContainerTracker {
             this.beforeAcceptingDepositRoles = Objects.requireNonNull(
                     beforeAcceptingDepositRoles, "beforeAcceptingDepositRoles");
             this.worldGridCraft = worldGridCraft;
+            this.draconiumShiftSource = session.isDraconiumChest()
+                    && clickType == ClickType.QUICK_MOVE && clickedRole == InventorySlotRole.PLAYER
+                    ? session.menu.getSlot(clickedSlotIndex).getItem().copy() : ItemStack.EMPTY;
             this.scannerDragState = clickType == ClickType.QUICK_CRAFT && session.isSecurityCraftScanner()
                     ? ScannerDragState.read(session.menu) : null;
             this.scannerDragReceipt = clickedSlotIndex == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE
@@ -5118,6 +5173,7 @@ public final class UniversalContainerTracker {
             this.stackTransition = Optional.empty();
             this.beforeAcceptingDepositRoles = Map.of();
             this.worldGridCraft = null;
+            this.draconiumShiftSource = ItemStack.EMPTY;
             this.scannerDragState = null;
             this.scannerDragReceipt = null;
             this.commandSensitiveStorage = false;
@@ -5243,6 +5299,11 @@ public final class UniversalContainerTracker {
             return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                     && target.backingContextKind() == BackingContextKind.WORLD_BLOCK
                     && StandardPhysicalMenuAdapter.isCreateSchematicMenu(menu);
+        }
+
+        private boolean isDraconiumChest() {
+            return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                    && DraconicOwnedMachines.isChestMenu(menu);
         }
 
         private boolean isCreatePackagePort() {

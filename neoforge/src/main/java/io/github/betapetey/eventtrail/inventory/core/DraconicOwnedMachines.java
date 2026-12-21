@@ -6,6 +6,7 @@ import net.minecraft.world.Container;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.inventory.TransientCraftingContainer;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.items.SlotItemHandler;
 import net.neoforged.neoforge.items.wrapper.InvWrapper;
@@ -21,7 +22,7 @@ import java.util.Optional;
 import static io.github.betapetey.eventtrail.inventory.core.InventorySlotRole.*;
 import static io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof.readMachineMenuField;
 
-/** Exact constructor and cell layout of the five Draconic Evolution 3.1.4.633 machine menus. */
+/** Exact constructor and cell layouts of supported Draconic Evolution 3.1.4.633 menus. */
 public final class DraconicOwnedMachines {
     private static final String DRACONIC = "com.brandon3055.draconicevolution.";
     private static final String MENU = DRACONIC + "inventory.";
@@ -33,13 +34,7 @@ public final class DraconicOwnedMachines {
         @Override
         protected Boolean computeValue(Class<?> type) {
             if (type.getSuperclass() != SlotItemHandler.class) return false;
-            for (Method method : type.getDeclaredMethods()) {
-                switch (method.getName()) {
-                    case "getItem", "getItemHandler", "getSlotIndex" -> { return false; }
-                    default -> {}
-                }
-            }
-            return true;
+            return hasInheritedSlotReads(type);
         }
     };
 
@@ -51,11 +46,26 @@ public final class DraconicOwnedMachines {
         }
 
         int slots() {
-            return playerSlots + stores.stream().mapToInt(store -> store.roles().size()).sum();
+            // The chest's result slot and its last input projection both expose the reserved result cell.
+            return playerSlots + stores.stream().mapToInt(store -> store.roles().size()).sum() + (this == CHEST ? 1 : 0);
         }
     }
 
+    private static final int CHEST_STORAGE_CELLS = 260;
+    private static final int CRAFTING_INPUT_CELLS = 9;
+    private static final int CHEST_RESULT_ROW = MAIN_AND_BAR + CHEST_STORAGE_CELLS;
+    private static final int CHEST_RESULT_ALIAS_ROW = CHEST_RESULT_ROW + 1 + CRAFTING_INPUT_CELLS;
+    private static final Store CHEST_CRAFTING = new Store("craftingItems",
+            java.util.stream.Stream.concat(Collections.nCopies(CRAFTING_INPUT_CELLS, MACHINE_INPUT).stream(),
+                    java.util.stream.Stream.of(CRAFTING_OUTPUT)).toList());
+    private static final Layout CHEST = new Layout(TILE + "chest.TileDraconiumChest", MAIN_AND_BAR, List.of(
+            new Store("mainInventory", Collections.nCopies(CHEST_STORAGE_CELLS, STORAGE)),
+            CHEST_CRAFTING,
+            new Store("furnaceItems", Collections.nCopies(5, MACHINE_INPUT)),
+            new Store("capacitorInv", List.of(REAL_TOOL))));
+
     private static final Map<String, Layout> LAYOUTS = Map.of(
+            MENU + "DraconiumChestMenu", CHEST,
             MENU + "GrinderMenu", new Layout("TileGrinder", 36, REAL_TOOL, MACHINE_INPUT),
             MENU + "DisenchanterMenu", new Layout("TileDisenchanter", 40,
                     MACHINE_INPUT, MACHINE_INPUT, MACHINE_OUTPUT),
@@ -71,6 +81,19 @@ public final class DraconicOwnedMachines {
 
     public static boolean isListedMenu(AbstractContainerMenu menu) {
         return layout(menu) != null;
+    }
+
+    public static boolean isChestMenu(AbstractContainerMenu menu) {
+        return layout(menu) == CHEST;
+    }
+
+    /** Position in the chest's validated device capture, which omits player rows and both result views. */
+    public static int chestCustodyPosition(int menuIndex) {
+        if (menuIndex < MAIN_AND_BAR || menuIndex == CHEST_RESULT_ROW || menuIndex == CHEST_RESULT_ALIAS_ROW) {
+            return -1;
+        }
+        return menuIndex - MAIN_AND_BAR - (menuIndex > CHEST_RESULT_ROW ? 1 : 0)
+                - (menuIndex > CHEST_RESULT_ALIAS_ROW ? 1 : 0);
     }
 
     private static Layout layout(AbstractContainerMenu menu) {
@@ -102,18 +125,71 @@ public final class DraconicOwnedMachines {
                 return Optional.empty();
             }
             backings.add(new MenuPhysicalBacking.Backing(leaf.identity(), leaf.size(), leaf::read));
+            Container projection = null;
+            if (store == CHEST_CRAFTING) {
+                projection = chestCraftingProjection(menu, inventory, handler, index);
+                if (projection == null) return Optional.empty();
+                declared.add(declareCell(index, menu.slots.get(index), CRAFTING_OUTPUT, leaf, CRAFTING_INPUT_CELLS));
+                index++;
+            }
             for (int cell = 0; cell < leaf.size(); cell++, index++) {
                 Slot slot = menu.slots.get(index);
-                if (!isModularSlot(slot, index) || slot.getSlotIndex() != cell
-                        || ((SlotItemHandler) slot).getItemHandler() != handler) return Optional.empty();
-                int nativeCell = cell;
-                cells.add(new OwnedBackingProof.Cell(leaf, nativeCell));
-                declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, store.roles().get(cell), Optional.of(
-                        new MenuSlotAccess(leaf.identity(), nativeCell, () -> leaf.read(nativeCell)))));
+                if (!isModularSlot(slot, index) || slot.getSlotIndex() != cell) return Optional.empty();
+                var slotHandler = ((SlotItemHandler) slot).getItemHandler();
+                if (projection == null ? slotHandler != handler : !wraps(slotHandler, projection)) {
+                    return Optional.empty();
+                }
+                cells.add(new OwnedBackingProof.Cell(leaf, cell));
+                declared.add(declareCell(index, slot, store.roles().get(cell), leaf, cell));
             }
         }
         var description = new MenuPhysicalBacking.Description(owner, backings, declared, true);
         return Optional.of(new WholeMenuPhysicalTargetResolver.OwnedMenu(description, cells));
+    }
+
+    private static MenuPhysicalBacking.DeclaredSlot declareCell(int index, Slot slot, InventorySlotRole role,
+            OwnedBackingProof.Leaf leaf, int cell) {
+        return new MenuPhysicalBacking.DeclaredSlot(index, slot, role,
+                Optional.of(new MenuSlotAccess(leaf.identity(), cell, () -> leaf.read(cell))));
+    }
+
+    private static Container chestCraftingProjection(AbstractContainerMenu menu, Inventory inventory,
+            Object handler, int resultIndex) throws ReflectiveOperationException {
+        Class<?> menuType = menu.getClass();
+        Object crafting = readMachineMenuField(menuType, "craftInventory", menu);
+        Object result = readMachineMenuField(menuType, "resultInventory", menu);
+        if (!(crafting instanceof TransientCraftingContainer grid) || !(result instanceof Container preview)) {
+            return null;
+        }
+        Class<?> gridType = grid.getClass();
+        Class<?> previewType = preview.getClass();
+        if (!gridType.getName().equals(MENU + "CraftingInventoryWrapper")
+                || gridType.getSuperclass() != TransientCraftingContainer.class
+                || gridType.getMethod("getWidth").getDeclaringClass() != TransientCraftingContainer.class
+                || gridType.getMethod("getHeight").getDeclaringClass() != TransientCraftingContainer.class
+                || grid.getWidth() != 3 || grid.getHeight() != 3
+                || readMachineMenuField(gridType, "container", grid) != menu
+                || readMachineMenuField(gridType, "wrapped", grid) != handler
+                || grid.getContainerSize() != CRAFTING_INPUT_CELLS + 1
+                || !previewType.getName().equals(MENU + "DraconiumChestMenu$ResultContainerWrapper")
+                || previewType.getSuperclass() != Object.class
+                || readMachineMenuField(previewType, "stackHandler", preview) != handler
+                || !Integer.valueOf(CRAFTING_INPUT_CELLS).equals(readMachineMenuField(previewType, "slot", preview))
+                || preview.getContainerSize() != 1) {
+            return null;
+        }
+
+        Slot slot = menu.slots.get(resultIndex);
+        if (!(slot instanceof SlotItemHandler output) || slot.index != resultIndex
+                || readMachineMenuField(menuType, "craftResultSlot", menu) != output) return null;
+        Class<?> slotType = slot.getClass();
+        Class<?> parent = slotType.getSuperclass();
+        return slotType.getName().equals(MENU + "ModularResultSlot")
+                && parent.getName().equals(MODULAR_SLOT) && NATIVE_SLOT_READS.get(parent)
+                && hasInheritedSlotReads(slotType) && output.getSlotIndex() == 0
+                && wraps(output.getItemHandler(), preview)
+                && readMachineMenuField(slotType, "craftSlots", output) == grid
+                && readMachineMenuField(slotType, "player", output) == inventory.player ? grid : null;
     }
 
     private static boolean boundTo(AbstractContainerMenu menu, Inventory inventory, BlockEntity owner)
@@ -138,17 +214,32 @@ public final class DraconicOwnedMachines {
 
     private static boolean isOpeningPlayerSlot(Layout layout, Slot slot, Inventory inventory, int index) {
         if (index < 0 || index >= layout.playerSlots() || !isModularSlot(slot, index)) return false;
-        var handler = ((SlotItemHandler) slot).getItemHandler();
-        if (handler == null || handler.getClass() != InvWrapper.class
-                || ((InvWrapper) handler).getInv() != inventory) return false;
+        if (!wraps(((SlotItemHandler) slot).getItemHandler(), inventory)) return false;
         int cell;
-        if (index < MAIN_AND_BAR) {
+        if (layout == CHEST) {
+            // The chest adds its hotbar before its main inventory.
+            cell = index;
+        } else if (index < MAIN_AND_BAR) {
             cell = (index + 9) % MAIN_AND_BAR;
         } else {
             // Add armor in head-to-feet order, then the offhand where present.
             cell = index == 40 ? 40 : 39 - (index - MAIN_AND_BAR);
         }
         return slot.getSlotIndex() == cell;
+    }
+
+    private static boolean wraps(Object handler, Container container) {
+        return handler != null && handler.getClass() == InvWrapper.class && ((InvWrapper) handler).getInv() == container;
+    }
+
+    private static boolean hasInheritedSlotReads(Class<?> type) {
+        for (Method method : type.getDeclaredMethods()) {
+            switch (method.getName()) {
+                case "getItem", "getItemHandler", "getSlotIndex" -> { return false; }
+                default -> {}
+            }
+        }
+        return true;
     }
 
     private static boolean isModularSlot(Slot slot, int index) {
