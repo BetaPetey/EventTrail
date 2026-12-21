@@ -243,6 +243,10 @@ public final class WholeMenuPhysicalTargetResolver {
             Optional<OwnedMenu> described;
             if (isCreatePackagePortMenu(menu)) {
                 described = describePackagePort(menu, playerInventory, owner, level, position);
+            } else if (StandardPhysicalMenuAdapter.isCreateSchematicMenu(menu)) {
+                if (!isOwnedCreateSchematic(menu, playerInventory, owner, level, position)) return Optional.empty();
+                described = describeOwned(menu, playerInventory, owner, OwnedBackingProof.blockProof(owner, failureReporter),
+                        null, null, null, false);
             } else if (DraconicOwnedMachines.isListedMenu(menu)) {
                 if (owner.getBlockState().getBlock() != level.getBlockState(position).getBlock()) {
                     return Optional.empty();
@@ -419,6 +423,56 @@ public final class WholeMenuPhysicalTargetResolver {
             }
         }
         return null;
+    }
+
+    /** Checks the Create menu binding before the generic proof projects its current owner-held cells. */
+    private static boolean isOwnedCreateSchematic(AbstractContainerMenu menu, Inventory inventory,
+            BlockEntity owner, Level level, BlockPos pos) throws ReflectiveOperationException {
+        String menuName = menu.getClass().getName();
+        boolean cannon = StandardPhysicalMenuAdapter.CREATE_SCHEMATICANNON_MENU.equals(menuName);
+        int deviceCells = cannon ? 5 : 2;
+        int playerCells = 36;
+        String blockPath = cannon ? "schematicannon" : "schematic_table";
+        var expectedId = ResourceLocation.fromNamespaceAndPath("create", blockPath);
+        String typeName = menuName.substring(0, menuName.length() - "Menu".length());
+        String ownerName = typeName + "BlockEntity";
+        var liveBlock = level.getBlockState(pos).getBlock();
+        if (menu.slots.size() != deviceCells + playerCells || inventory.player.containerMenu != menu
+                || !owner.getClass().getName().equals(ownerName) || owner.getBlockState().getBlock() != liveBlock
+                || !expectedId.equals(BuiltInRegistries.BLOCK.getKey(liveBlock))
+                || !expectedId.equals(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(owner.getType()))) return false;
+
+        Class<?> menuBase = menu.getClass().getSuperclass();
+        if (!menuBase.getName().equals("com.simibubi.create.foundation.gui.menu.MenuBase")
+                || OwnedBackingProof.readMachineMenuField(menuBase, "contentHolder", menu) != owner
+                || OwnedBackingProof.readMachineMenuField(menuBase, "player", menu) != inventory.player
+                || OwnedBackingProof.readMachineMenuField(menuBase, "playerInventory", menu) != inventory) return false;
+
+        Object store = OwnedBackingProof.readMachineMenuField(owner.getClass(), "inventory", owner);
+        String handlerName = cannon ? typeName + "Inventory" : ownerName + "$SchematicTableInventory";
+        if (!(store instanceof ItemStackHandler handler) || !store.getClass().getName().equals(handlerName)
+                || store.getClass().getSuperclass() != ItemStackHandler.class
+                || OwnedBackingProof.readMachineMenuField(store.getClass(), cannon ? "blockEntity" : "this$0", store)
+                        != owner) return false;
+
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot == null || slot.index != i) return false;
+            if (i < deviceCells) {
+                if (!(slot instanceof SlotItemHandler itemSlot)
+                        || (cannon ? slot.getClass() != SlotItemHandler.class
+                                : !slot.getClass().getName().equals(menuName + "$" + (i + 1))
+                                        || slot.getClass().getSuperclass() != SlotItemHandler.class)
+                        || !nativeSlotAccess(slot, false) || itemSlot.getItemHandler() != handler
+                        || slot.getSlotIndex() != i) return false;
+            } else {
+                int playerCell = (i - deviceCells + 9) % playerCells;
+                if (slot.getClass() != Slot.class || slot.container != inventory || slot.getSlotIndex() != playerCell) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static Optional<OwnedMenu> describePackagePort(AbstractContainerMenu menu, Inventory inventory,

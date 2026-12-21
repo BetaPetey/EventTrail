@@ -5225,12 +5225,18 @@ public final class UniversalContainerTracker {
         }
 
         private boolean guardsPhysicalMenuCommandCredit() {
-            return isCreatePackagePort() || isCataclysmMinistrosity() || isSecurityCraftScanner()
+            return isCreatePackagePort() || isCreateSchematic() || isCataclysmMinistrosity() || isSecurityCraftScanner()
                     || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
                     || adapterKey(adapter) == AdapterKey.FRAMED_BLOCKS
                     || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
+        }
+
+        private boolean isCreateSchematic() {
+            return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                    && target.backingContextKind() == BackingContextKind.WORLD_BLOCK
+                    && StandardPhysicalMenuAdapter.isCreateSchematicMenu(menu);
         }
 
         private boolean isCreatePackagePort() {

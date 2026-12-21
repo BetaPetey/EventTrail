@@ -19,6 +19,10 @@ import net.neoforged.neoforge.items.SlotItemHandler;
 /** Final bounded fallback for ordinary physical menu actions. */
 public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter {
     public static final String MOB_GRINDING_SPAWNER_MENU = "mob_grinding_utils.inventory.server.ContainerMGUSpawner";
+    public static final String CREATE_SCHEMATICANNON_MENU =
+            "com.simibubi.create.content.schematics.cannon.SchematicannonMenu";
+    public static final String CREATE_SCHEMATIC_TABLE_MENU =
+            "com.simibubi.create.content.schematics.table.SchematicTableMenu";
 
     @Override
     public String adapterId() {
@@ -82,7 +86,23 @@ public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter
         return MOB_GRINDING_SPAWNER_MENU.equals(menuName);
     }
 
+    public static boolean isCreateSchematicMenu(AbstractContainerMenu menu) {
+        if (menu == null) return false;
+        String name = menu.getClass().getName();
+        return CREATE_SCHEMATICANNON_MENU.equals(name) || CREATE_SCHEMATIC_TABLE_MENU.equals(name);
+    }
+
     public static InventorySlotRole classifyOwnedSlot(AbstractContainerMenu menu, Slot slot, boolean proven) {
+        if (slot == null) return InventorySlotRole.UNKNOWN;
+        // Create's real inputs do not accept the fallback's Stone probe.
+        if (proven && isCreateSchematicMenu(menu) && slot instanceof SlotItemHandler
+                && slot.index >= 0 && slot.index < menu.slots.size() && menu.getSlot(slot.index) == slot) {
+            int cell = slot.getSlotIndex();
+            boolean cannon = CREATE_SCHEMATICANNON_MENU.equals(menu.getClass().getName());
+            if (cell == slot.index && (cannon ? cell == 0 || cell == 2 || cell == 4 : cell == 0)) {
+                return InventorySlotRole.MACHINE_INPUT;
+            }
+        }
         // The exact menu name is tested before any slot lookup, so no other menu's slot methods run here.
         if (proven && menu != null && isMobGrindingSpawnerMenu(menu.getClass().getName())
                 && slot instanceof SlotItemHandler handlerSlot
