@@ -6,6 +6,7 @@ import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.MenuInventoryLimits;
 import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
@@ -45,6 +46,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -185,7 +187,8 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     }
 
     /**
-     * Captures portable access for the native Immersive Engineering routes and Reliquary's Mob Charm Belt.
+     * Captures portable access for every proven screen of an item in either hand. The native Immersive Engineering
+     * routes and Reliquary's Mob Charm Belt also have to match their named item, slots and cell count.
      * The transaction backing separately retains the exact store, stack and slot bindings for both access boundaries.
      */
     public Optional<HeldAccess> captureHeldAccess(MenuAdapterContext context) {
@@ -196,16 +199,16 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                 default -> null;
             };
             boolean belt = isReliquaryBeltMenu(context.menu());
-            if (route == null && !belt) return Optional.empty();
 
             Proof proof = prove(context);
             if (proof == null) return Optional.empty();
             ItemStack stack = proof.stack();
             String itemId = BuiltInRegistries.ITEM.getResourceKey(stack.getItem())
                     .map(ResourceKey::location).map(Object::toString).orElse(null);
+            if (itemId == null) return Optional.empty();
             if (belt) {
                 if (!BELT_ITEM.toString().equals(itemId)) return Optional.empty();
-            } else {
+            } else if (route != null) {
                 if (route == NativeAccess.SPEEDLOADER && NativeAccess.REVOLVER.itemId().equals(itemId)) {
                     route = NativeAccess.REVOLVER;
                 }
@@ -223,7 +226,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                     && inventory.getItem(heldSlot) == stack && context.menu().stillValid(player);
             if (!guard.getAsBoolean()) return Optional.empty();
 
-            return Optional.of(new HeldAccess(new MenuAccessTarget(heldTarget(player, proof), itemId, true), guard));
+            return Optional.of(new HeldAccess(new MenuAccessTarget(heldTarget(player, proof), itemId, true), guard, proof));
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
             return Optional.empty();
@@ -238,7 +241,56 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                 BackingContextKind.ITEM_BOUND, "eventtrail:held-item:" + player.getUUID() + ":" + proof.heldSlot());
     }
 
-    public record HeldAccess(MenuAccessTarget target, BooleanSupplier nativeGuard) {}
+    /**
+     * One visit to the screen of an item in a hand. The visit can also end because the item used itself up, as Force
+     * Craft's Spoils Bag does on the tick after its last item was taken: at the last look it was there with every shown
+     * cell empty, and now it is gone. A click that lifts or throws the item empties the opened stack too, so the look
+     * after each click finds it gone and that visit is not such a one.
+     */
+    public static final class HeldAccess {
+        private final MenuAccessTarget target;
+        private final BooleanSupplier nativeGuard;
+        private final Proof proof;
+        private boolean spent;
+        /** The emptied item as the last look found it. Read only once it has used itself up. */
+        private InventoryItemIdentity spentItem;
+        private int spentCount;
+
+        private HeldAccess(MenuAccessTarget target, BooleanSupplier nativeGuard, Proof proof) {
+            this.target = target;
+            this.nativeGuard = nativeGuard;
+            this.proof = proof;
+            look();
+        }
+
+        public MenuAccessTarget target() { return target; }
+        public BooleanSupplier nativeGuard() { return nativeGuard; }
+
+        /** Called at the opening and after each of the opener's clicks. */
+        public void look() {
+            spent = false;
+            try {
+                if (proof.stack().isEmpty()) return;
+                for (int cell = 0; cell < proof.size(); cell++) {
+                    if (!proof.reader().apply(cell).isEmpty()) return;
+                }
+                spentItem = InventoryItemIdentity.of(proof.stack());
+                spentCount = proof.stack().getCount();
+                spent = true;
+            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                warnOnce(failure.getClass().getSimpleName());
+            }
+        }
+
+        public boolean usedItselfUp() { return spent && proof.stack().isEmpty(); }
+
+        /** What the player's inventory held at the last click, less the item that has used itself up since. */
+        public Map<InventoryItemIdentity, Long> withoutTheUsedUpItem(Map<InventoryItemIdentity, Long> totals) {
+            var rest = new HashMap<>(totals);
+            rest.merge(spentItem, (long) -spentCount, Long::sum);
+            return rest;
+        }
+    }
 
     /** The Revolver's store has 21 cells (javap, pinned Immersive Engineering 12.4.2-194); its menu shows a leading part. */
     private static final int REVOLVER_STORE_CELLS = 21;

@@ -3,8 +3,11 @@ package io.github.betapetey.eventtrail.mixin;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import io.github.betapetey.eventtrail.events.evidence.CommittedEntityDeathEvidence;
 import io.github.betapetey.eventtrail.events.evidence.EntityDeathAuditSession;
 import io.github.betapetey.eventtrail.events.platform.EntityRemovalKills;
+import io.github.betapetey.eventtrail.events.platform.HeldDeath;
+import io.github.betapetey.eventtrail.events.platform.ItemFinish;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeEntityDeathAuditBridge;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.LivingEntity;
@@ -14,9 +17,12 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
-/** Records non-player living deaths only after the exact die operation commits. */
+/**
+ * Records non-player living deaths only after the exact die operation commits. A die operation that begins with health
+ * left and ends so is held on the mob instead ({@link HeldDeath}).
+ */
 @Mixin(LivingEntity.class)
-abstract class LivingEntityDeathMixin {
+abstract class LivingEntityDeathMixin implements HeldDeath.Carrier {
     @Shadow
     protected boolean dead;
 
@@ -26,6 +32,14 @@ abstract class LivingEntityDeathMixin {
 
     @Unique
     private DamageSource eventtrail$activeDeathSource;
+
+    /** Whether the active die operation began with health left. */
+    @Unique
+    private boolean eventtrail$activeDeathHealthLeft;
+
+    /** An accepted death that left this mob some health, until its removal; never saved or copied. */
+    @Unique
+    private HeldDeath eventtrail$heldDeath;
 
     @WrapMethod(
             method = "die(Lnet/minecraft/world/damagesource/DamageSource;)V",
@@ -39,8 +53,14 @@ abstract class LivingEntityDeathMixin {
         // GF-ENTITYREMOVAL: a die() entered inside a player's attack or interaction frame is the death path's, so a
         // removal of the same entity in that frame writes no second row (One Killer). Never throws.
         EntityRemovalKills.dieEntered(self);
+        ItemFinish.gameDieEntered(self);
         EntityDeathAuditSession active = this.eventtrail$activeDeathAudit;
-        if (active != null) {
+        // Inside a die operation that began with health left, a death at 0 health is the ordinary one: it is recorded as
+        // usual below, and the outer operation then keeps no evidence of its own.
+        boolean ordinaryInsideEarly = active != null
+                && this.eventtrail$activeDeathHealthLeft
+                && self.getHealth() <= 0.0F;
+        if (active != null && !ordinaryInsideEarly) {
             // A nested death of the same live object cannot be separated into
             // trustworthy physical operations. Preserve gameplay but fail both
             // audit candidates closed.
@@ -57,18 +77,23 @@ abstract class LivingEntityDeathMixin {
             return;
         }
 
-        boolean wasDead = this.dead;
+        // A mob whose earlier accepted death left it some health and was never written is not recorded yet: this death is.
+        boolean wasDead = this.dead && !HeldDeath.outstanding(self);
         if (wasDead
                 || self.isRemoved()
-                || self.getHealth() > 0.0F
                 || !NeoForgeEntityDeathAuditBridge.canBegin(self)) {
             original.call(source);
             return;
         }
+        // The ordinary death takes over from the early one around it: never a row from both. A nested die() that records
+        // nothing (above) leaves the early one's evidence alone.
+        if (active != null) active.abort();
 
         EntityDeathAuditSession session = new EntityDeathAuditSession(self.getUUID());
         this.eventtrail$activeDeathAudit = session;
         this.eventtrail$activeDeathSource = source;
+        boolean healthLeft = self.getHealth() > 0.0F;
+        this.eventtrail$activeDeathHealthLeft = healthLeft;
         boolean completedNormally = false;
         try {
             original.call(source);
@@ -79,12 +104,20 @@ abstract class LivingEntityDeathMixin {
             if (!completedNormally) {
                 session.abort();
             } else {
+                boolean healthGone = self.getHealth() <= 0.0F;
                 boolean committed = !wasDead
                         && this.dead
-                        && self.getHealth() <= 0.0F
+                        && (healthGone || healthLeft)
                         && self.getPose() == Pose.DYING;
-                session.complete(self.getUUID(), committed)
-                        .ifPresent(NeoForgeEntityDeathAuditBridge::persist);
+                CommittedEntityDeathEvidence evidence =
+                        session.complete(self.getUUID(), committed).orElse(null);
+                if (evidence != null && healthGone) {
+                    HeldDeath.drop(self);
+                    NeoForgeEntityDeathAuditBridge.persist(evidence);
+                } else {
+                    // Health left: only the mob's own removal inside the same act proves this death.
+                    HeldDeath.hold(self, source, evidence);
+                }
             }
         }
     }
@@ -113,5 +146,20 @@ abstract class LivingEntityDeathMixin {
                     .ifPresent(session::accept);
         }
         return canceled;
+    }
+
+    @Override
+    public boolean eventtrail$dyingWithHealthLeft() {
+        return this.eventtrail$activeDeathAudit != null && this.eventtrail$activeDeathHealthLeft;
+    }
+
+    @Override
+    public HeldDeath eventtrail$heldDeath() {
+        return this.eventtrail$heldDeath;
+    }
+
+    @Override
+    public void eventtrail$setHeldDeath(HeldDeath held) {
+        this.eventtrail$heldDeath = held;
     }
 }

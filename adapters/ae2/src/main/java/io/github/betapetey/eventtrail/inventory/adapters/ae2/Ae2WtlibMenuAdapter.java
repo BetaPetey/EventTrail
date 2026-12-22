@@ -12,7 +12,9 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuAccessTarget;
 import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
 
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -82,6 +84,11 @@ public final class Ae2WtlibMenuAdapter implements MenuTransactionAdapter {
                     : Optional.empty();
         }
         return Ae2MenuAdapter.resolveProvenTarget(context, LABEL);
+    }
+
+    @Override
+    public Map<Object, Long> containedFluids(ItemStack container) {
+        return Ae2MenuAdapter.fluidsIn(container);
     }
 
     @Override

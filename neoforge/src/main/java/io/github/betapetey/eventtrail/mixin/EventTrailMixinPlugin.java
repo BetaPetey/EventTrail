@@ -66,6 +66,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "FramedSourceHurtMixin",
             "InventoryAddMixin",
             "ItemEntityMixin",
+            "ItemFrameTakeWitnessMixin",
             "ItemStackConsumeMixin",
             "LastHitProofMixin",
             "LaunchEvidenceCarrierMixin",

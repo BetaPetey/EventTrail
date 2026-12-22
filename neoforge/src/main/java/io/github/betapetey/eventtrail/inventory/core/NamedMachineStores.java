@@ -114,6 +114,7 @@ public final class NamedMachineStores {
                     EIO_ACCESS, InventorySlotRole.CRAFTING_OUTPUT)
     ), List.of(
             new PlainCell(CUCUMBER_STORE, InventorySlotRole.STORAGE),
+            new PlainCell(EnderIoConduitStore.STORE, InventorySlotRole.STORAGE),
             new PlainCell(MA + "api.machine.MachineUpgradeItemStackHandler", InventorySlotRole.REAL_UPGRADE)));
 
     private final List<Store> stores;
@@ -162,6 +163,12 @@ public final class NamedMachineStores {
                             || OwnedBackingProof.readMachineMenuField(type, store.ownerField(), handler) == owner);
         }
         return false;
+    }
+
+    /** Whether a store class leaves every read and write to {@link ItemStackHandler}. */
+    static boolean keepsNeoForgeAccess(Class<?> type) {
+        return declaresOnly(type, ItemStackHandler.class, STORE_READS, Set.of())
+                && declaresOnly(type, ItemStackHandler.class, STORE_WRITES, Set.of());
     }
 
     /** The role of a listed slot, or null when the slot is not listed or no longer matches its entry. */

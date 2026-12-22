@@ -148,6 +148,8 @@ final class PlayerActionScopeFrame {
     private int touchesMasked;
     private int dropCellsNotKept;
     private int outsideTicket;
+    /** supplementaries#12: the top of the straight-down line an impact's own call is working along, or null. */
+    private BlockPos lineTop;
     /** GF-SCOPE-TICKET: the positions counted in {@link #outsideTicket} (each once; bounded by MAX_TOUCHES). */
     private final Set<Key> outsideTicketSeen = new HashSet<>();
     /** GF-SCOPE-TICKET: a mod's later-tick ticket work running inside this scope, refused (never shares a scope). */
@@ -350,13 +352,28 @@ final class PlayerActionScopeFrame {
     }
 
     /**
+     * supplementaries#12: from now on an IMPACT frame also keeps first touches straight below {@code top}, however far
+     * down (null: no longer). Returns the line it replaces.
+     */
+    BlockPos lineDownFrom(BlockPos top) {
+        BlockPos previous = lineTop;
+        if (kind == PlayerActionScopeRules.Kind.IMPACT) lineTop = top == null ? null : top.immutable();
+        return previous;
+    }
+
+    /**
      * GF-SCOPE-TICKET: the position is in the origin's own level (identity) and within the later-tick reach of the
      * origin on every axis ({@link LaterTickPlacements#MAX_REACH}); for a fixed sequence's frame (D3), it is one of
-     * the sequence's spots (each within that reach).
+     * the sequence's spots (each within that reach). While an impact works along a line ({@link #lineDownFrom}), the
+     * positions on it count too.
      */
     boolean nearTicketOrigin(Key key) {
         if (clicked == null || clickedLevel == null || key.level() != clickedLevel) return false;
         BlockPos position = key.position();
+        if (lineTop != null && position.getX() == lineTop.getX() && position.getZ() == lineTop.getZ()
+                && position.getY() <= lineTop.getY()) {
+            return true;
+        }
         if (spots != null) return position != null && spots.contains(position);
         int reach = LaterTickPlacements.MAX_REACH;
         return Math.abs(position.getX() - clicked.getX()) <= reach

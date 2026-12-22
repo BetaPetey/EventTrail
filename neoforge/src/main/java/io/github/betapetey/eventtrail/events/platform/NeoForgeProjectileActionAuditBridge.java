@@ -1,5 +1,6 @@
 package io.github.betapetey.eventtrail.events.platform;
 
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.projectile.Projectile;
@@ -71,6 +72,8 @@ public final class NeoForgeProjectileActionAuditBridge {
         }
         // Any unproven reassignment invalidates earlier action evidence.
         carrier.eventtrail$setActionLauncherId(launcherId);
+        // A new owner (a deflection) is judged by the rules above again.
+        carrier.eventtrail$setRealShooterId(null);
         // GF-LAUNCH: so does it for the launch mark (a deflection, a mod's later owner change).
         if (launcherId == null) NeoForgeLaunchEvidence.clear(projectile);
     }
@@ -103,6 +106,20 @@ public final class NeoForgeProjectileActionAuditBridge {
         }
         // GF-LAUNCH rule 2: a projectile child added during that player's proven projectile's own tick.
         return projectile instanceof Projectile && NeoForgeLaunchEvidence.markedBy(projectile, playerId);
+    }
+
+    /** Whether {@code projectile}'s owner is known not to be proof of who fired it, so the owner is not named. */
+    static boolean ownerIsNoShooter(Entity projectile) {
+        return projectile instanceof ProjectileActionEvidenceCarrier carrier
+                && carrier.eventtrail$getRealShooterId() != null;
+    }
+
+    /** The online, listed player proven to have fired {@code projectile} although its owner is another, or null. */
+    static ServerPlayer realShooter(Entity projectile) {
+        if (!(projectile instanceof ProjectileActionEvidenceCarrier carrier)) return null;
+        UUID shooterId = carrier.eventtrail$getRealShooterId();
+        if (shooterId == null || !(projectile.level() instanceof ServerLevel level)) return null;
+        return level.getServer().getPlayerList().getPlayer(shooterId);
     }
 
     public static final class Boundary implements AutoCloseable {

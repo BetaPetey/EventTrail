@@ -127,6 +127,22 @@ public final class DisplayNameResolver {
         return normalized.isBlank() ? null : EventTrailTextBounds.boundText(normalized, EventTrailTextBounds.MAX_DISPLAY_TEXT_CHARS);
     }
 
+    /**
+     * False when any part of a name is a translation key without text here, so that the name would show the raw key.
+     */
+    public static boolean hasText(Component name) {
+        if (name.getContents() instanceof TranslatableContents translatable) {
+            if (translatable.getFallback() == null && !Language.getInstance().has(translatable.getKey())) return false;
+            for (Object argument : translatable.getArgs()) {
+                if (argument instanceof Component component && !hasText(component)) return false;
+            }
+        }
+        for (Component sibling : name.getSiblings()) {
+            if (!hasText(sibling)) return false;
+        }
+        return true;
+    }
+
     public static String blockDisplayName(Block block) {
         if (block == null) return null;
 
@@ -223,6 +239,24 @@ public final class DisplayNameResolver {
             readable.append(child);
         }
         return readable;
+    }
+
+    /** An entity type's game name from its stored id, or the marked "Unresolved entity (id)" form. Never throws. */
+    public static String entityTypeDisplayName(String typeId) {
+        ResourceLocation id = typeId == null ? null : ResourceLocation.tryParse(typeId);
+        if (id != null) {
+            String key = "entity." + id.getNamespace() + "." + id.getPath().replace('/', '.');
+            String translated = translation(id.getNamespace(), key);
+            if (usable(translated, key)) return translated;
+            try {
+                var type = BuiltInRegistries.ENTITY_TYPE.getOptional(id);
+                if (type.isPresent()) {
+                    String name = normalizeDisplayText(type.get().getDescription().getString());
+                    if (usable(name, type.get().getDescriptionId())) return name;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return unresolvedDisplay("entity", String.valueOf(typeId));
     }
 
     /**

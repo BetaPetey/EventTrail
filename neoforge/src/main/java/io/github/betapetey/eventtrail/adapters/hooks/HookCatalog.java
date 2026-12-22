@@ -447,6 +447,15 @@ public final class HookCatalog {
                 "supplementaries.SupplementariesQuiverPickupMixin",
                 "supplementaries.SupplementariesBombPickupMixin",
                 "supplementaries.SupplementariesSlingshotPickupMixin");
+        one(rows, SUPPLEMENTARIES,
+                "supplementaries.SupplementariesCannonClickMixin",
+                "supplementaries.SupplementariesCannonIgnitionMixin",
+                "supplementaries.SupplementariesCannonLaunchMixin",
+                "supplementaries.SupplementariesCannonballExplosionMixin");
+        one(rows, SUPPLEMENTARIES,
+                "supplementaries.SupplementariesBrickImpactMixin",
+                "supplementaries.SupplementariesRopeArrowContinuationMixin",
+                "supplementaries.SupplementariesSlingshotImpactMixin");
         // Plonk: the placed items deposit on the player's own place-item key (row plonk#1).
         one(rows, PLONK, "plonk.PlonkPlaceItemMixin");
         // Transfer Labels: the label removal by the player's own left-click (row transfer_labels#2).
@@ -457,8 +466,10 @@ public final class HookCatalog {
         one(rows, AdapterKey.QUARK, "quark.QuarkShulkerPackingMixin");
         one(rows, AdapterKey.QUARK, "quark.QuarkPickarangReturnMixin");
         one(rows, AdapterKey.QUARK, "quark.QuarkSimpleHarvestMixin");
+        one(rows, AdapterKey.QUARK, "quark.QuarkSeedPouchPlantingMixin");
         // Twilight Forest: the Uncrafting Table result's shift-click spill.
         one(rows, TWILIGHT_FOREST, "twilightforest.TwilightUncraftingResultSpillMixin");
+        one(rows, TWILIGHT_FOREST, "twilightforest.TwilightLifedrainFinishMixin");
         one(rows, AdapterKey.WAYSTONES, "waystones.WaystonesWarpPlateMixin");
         one(rows, AdapterKey.WAYSTONES_MODIFIERS, "waystones.WaystoneModifierPacketMixin");
         // Farmer's Delight: the Stove's native food placement (row farmersdelight#3).

@@ -41,16 +41,20 @@ import mekanism.common.inventory.slot.SecurityInventorySlot;
 import mekanism.common.inventory.slot.UpgradeInventorySlot;
 import mekanism.common.inventory.slot.chemical.ChemicalInventorySlot;
 import mekanism.common.lib.inventory.HashedItem;
+import mekanism.common.lib.multiblock.MultiblockData;
 import mekanism.common.registries.MekanismDataComponents;
 import mekanism.common.tile.TileEntityBoundingBlock;
 import mekanism.common.tile.machine.TileEntityDigitalMiner;
 import mekanism.common.tile.machine.TileEntityEnrichmentChamber;
 import mekanism.common.tile.machine.TileEntityEnergizedSmelter;
 import mekanism.common.tile.machine.TileEntityCrusher;
+import mekanism.common.tile.prefab.TileEntityMultiblock;
+import mekanism.common.tile.prefab.TileEntityStructuralMultiblock;
 import mekanism.common.tile.qio.TileEntityQIODriveArray;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.player.Inventory;
@@ -92,7 +96,7 @@ import java.util.function.Supplier;
  * It also covers builder main menus for the Personal Chest, Personal Barrel, Dynamic Tank,
  * Dynamic Valve, Induction Casing, Induction Port and Thermal Evaporation Controller, with
  * STORAGE for the two personal stores' plain NORMAL cells. The six standalone Mekanism Generators
- * main screens use their owned energy, fuel and upgrade cells.
+ * main screens use their owned energy, fuel and upgrade cells. The Fusion Reactor's screen is not tracked yet.
  *
  * <p>This class deliberately lives behind EventTrail's optional-adapter loader.
  * No neutral EventTrail class has a static reference to Mekanism. Other
@@ -127,7 +131,13 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     private static final String QIO_DRIVE_ARRAY_TILE = "mekanism.common.tile.qio.TileEntityQIODriveArray";
     private static final String INDUCTION_CASING_TILE = "mekanism.common.tile.multiblock.TileEntityInductionCasing";
     private static final String INDUCTION_PORT_TILE = "mekanism.common.tile.multiblock.TileEntityInductionPort";
+    private static final String DYNAMIC_TANK_TILE = "mekanism.common.tile.multiblock.TileEntityDynamicTank";
+    private static final String DYNAMIC_VALVE_TILE = "mekanism.common.tile.multiblock.TileEntityDynamicValve";
+    private static final String STRUCTURAL_GLASS_TILE = "mekanism.common.tile.multiblock.TileEntityStructuralGlass";
     private static final int DRIVE_CELLS = 12;
+    private static final String FUSION_CONTROLLER_TILE =
+            "mekanism.generators.common.tile.fusion.TileEntityFusionReactorController";
+    private static final String FUSION_FUEL_CELL = "mekanism.generators.common.slot.ReactorInventorySlot";
 
     private static final String ROBIT_MENU_PACKAGE = "mekanism.common.inventory.container.entity.robit.";
     private static final String OPEN_MENU_DESCRIPTOR =
@@ -135,6 +145,9 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     private static final StackWalker OPEN_CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
     /** Matched by name, as the tiles above: a build without it only leaves the way back between screens unlogged. */
     private static final String TILE_BUTTON_PACKET = "mekanism.common.network.to_server.button.PacketTileButtonPress";
+    /** The Fusion Reactor's heat, fuel and stats tabs; the way back from them is Mekanism's own back button. */
+    private static final String GENERATORS_TILE_BUTTON_PACKET =
+            "mekanism.generators.common.network.to_server.PacketGeneratorsTileButtonPress";
 
     private enum RobitScreen {
         MAIN, INVENTORY, SMELTING, CRAFTING, REPAIR
@@ -408,6 +421,8 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                     ((TileEntityQIODriveArray) tile).getDriveSlots(), false);
             return description.isPresent() ? description : shapeFailed();
         }
+        if (hasName(tile.getClass(), FUSION_CONTROLLER_TILE)
+                && !controlsFormedFusionReactor((TileEntityMultiblock<?>) tile)) return shapeFailed();
         List<IInventorySlot> owned = new ArrayList<>();
         if (tile.supportsUpgrades()) {
             if (tile.getComponent() == null) return shapeFailed();
@@ -471,7 +486,7 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                     return Optional.empty();
                 }
                 InventorySlotRole role = driveArray ? InventorySlotRole.STORAGE
-                        : classifyInventorySlot(digitalMiner, personalStorage, inventorySlot);
+                        : classifyInventorySlot(owner, digitalMiner, personalStorage, inventorySlot);
                 slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, role,
                         Optional.of(new MenuSlotAccess(cell, 0, cell::getStack))));
             } else {
@@ -529,7 +544,16 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
 
     static InventorySlotRole classifyInventorySlot(
             MenuAdapterContext context, InventoryContainerSlot slot) {
-        return classifyInventorySlot(isDigitalMinerMenu(context), isPersonalStorageMenu(context), slot);
+        Object tile = context != null && context.menu() instanceof MekanismTileContainer<?> menu
+                ? menu.getTileEntity() : null;
+        return classifyInventorySlot(tile, isDigitalMinerMenu(context), isPersonalStorageMenu(context), slot);
+    }
+
+    private static InventorySlotRole classifyInventorySlot(
+            Object tile, boolean digitalMinerMenu, boolean personalStorageMenu, InventoryContainerSlot slot) {
+        InventorySlotRole role = classifyInventorySlot(digitalMinerMenu, personalStorageMenu, slot);
+        return role == InventorySlotRole.MACHINE_OUTPUT && isTankLowerCell(tile, slot.getInventorySlot())
+                ? InventorySlotRole.REAL_FLUID_CONTAINER : role;
     }
 
     static InventorySlotRole classifyInventorySlot(
@@ -591,7 +615,8 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
             return InventorySlotRole.CONFIGURATION;
         }
         if (EnergyInventorySlot.class.isAssignableFrom(backingType)
-                || FuelInventorySlot.class.isAssignableFrom(backingType)) {
+                || FuelInventorySlot.class.isAssignableFrom(backingType)
+                || hasName(backingType, FUSION_FUEL_CELL)) {
             return InventorySlotRole.MACHINE_FUEL;
         }
         if (FluidInventorySlot.class.isAssignableFrom(backingType)
@@ -802,6 +827,47 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 InventoryItemIdentity.of(received)));
     }
 
+    /**
+     * Whether the block at {@code glass} is Mekanism's structural glass in the wall of the Induction Matrix or Dynamic Tank
+     * that the casing at {@code machine} controls now. Glass can stand in the walls of two structures at once, and it can
+     * still name an older structure of the same casing; so it has to hold the very structure that the casing has now.
+     */
+    public static boolean isStructuralGlassOf(Level level, BlockPos glass, BlockPos machine) {
+        return level.getBlockEntity(glass) instanceof TileEntityStructuralMultiblock wall
+                && hasName(wall.getClass(), STRUCTURAL_GLASS_TILE)
+                && level.getBlockEntity(machine) instanceof TileEntityMultiblock<?> controller
+                && isMatrixOrTank(controller) && formedContents(controller) != null
+                && controller.getStructure().getController() == controller
+                && wall.getStructureMap().values().stream().anyMatch(held -> held == controller.getStructure());
+    }
+
+    /** An Induction Matrix or a Dynamic Tank: a casing, port or valve of it, by exact name. */
+    public static boolean isMatrixOrTank(BlockEntity tile) {
+        return hasName(tile.getClass(), INDUCTION_CASING_TILE) || hasName(tile.getClass(), INDUCTION_PORT_TILE)
+                || isTank(tile);
+    }
+
+    private static boolean isTank(Object tile) {
+        return tile != null && (hasName(tile.getClass(), DYNAMIC_TANK_TILE) || hasName(tile.getClass(), DYNAMIC_VALVE_TILE));
+    }
+
+    /** The contents of the formed structure that {@code tile} is part of now, or null: unformed, a tile has others. */
+    private static MultiblockData formedContents(TileEntityMultiblock<?> tile) {
+        MultiblockData contents = tile.getStructure().getMultiblockData();
+        return contents == tile.getMultiblock() ? contents : null;
+    }
+
+    /**
+     * Whether {@code cell} is the lower one of the two cells of the formed Dynamic Tank that {@code tile} is part of now. A
+     * player takes a container out of it, as out of any output cell, and also puts one in, to be emptied into the tank.
+     */
+    private static boolean isTankLowerCell(Object tile, IInventorySlot cell) {
+        MultiblockData tank = isTank(tile) ? formedContents((TileEntityMultiblock<?>) tile) : null;
+        if (tank == null) return false;
+        List<IInventorySlot> cells = tank.getInventorySlots(null);
+        return cells.size() == 2 && cells.get(1) == cell;
+    }
+
     public static boolean isLiveDigitalMinerForward(ServerLevel level, BlockPos helperPos, BlockEntity helper,
             BlockPos ownerPos, BlockEntity owner) {
         return helper instanceof TileEntityBoundingBlock part && owner instanceof TileEntityDigitalMiner
@@ -820,12 +886,16 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
 
     /**
      * Whether {@code menu} is a screen that Mekanism's own button packet is just opening for one of the machines with such
-     * screens: the settings of a Digital Miner, the frequency of a QIO Drive Array, the stats of an Induction Matrix, or
-     * the way back. The packet's handler must be the direct caller of the server's open, as for the Robit's tabs.
+     * screens: the settings of a Digital Miner, the frequency of a QIO Drive Array, the stats of an Induction Matrix, a
+     * tab of a Fusion Reactor, or the way back. The packet's handler must be the direct caller of the server's open, as
+     * for the Robit's tabs. Mekanism Generators' packet counts for the Fusion Reactor only, and a reactor's screen only when
+     * {@code from}, the screen that was left, shows the very same controller.
      */
-    public static boolean isOwnButtonScreen(AbstractContainerMenu menu) {
-        BlockEntity machine = menu instanceof MekanismTileContainer<?> screen ? screen.getTileEntity() : null;
-        if (machine == null || !(machine instanceof TileEntityDigitalMiner)
+    public static boolean isOwnButtonScreen(AbstractContainerMenu from, AbstractContainerMenu menu) {
+        BlockEntity machine = machineOf(menu);
+        boolean reactor = machine != null && hasName(machine.getClass(), FUSION_CONTROLLER_TILE);
+        if (machine == null || reactor && machineOf(from) != machine) return false;
+        if (!reactor && !(machine instanceof TileEntityDigitalMiner)
                 && !hasName(machine.getClass(), QIO_DRIVE_ARRAY_TILE)
                 && !hasName(machine.getClass(), INDUCTION_CASING_TILE)
                 && !hasName(machine.getClass(), INDUCTION_PORT_TILE)) return false;
@@ -833,10 +903,26 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                         || !frame.getMethodName().equals("openMenu")
                         || !frame.getDescriptor().equals(OPEN_MENU_DESCRIPTOR))
                 .skip(1).findFirst()
-                .filter(frame -> TILE_BUTTON_PACKET.equals(frame.getDeclaringClass().getName())
+                .filter(frame -> (TILE_BUTTON_PACKET.equals(frame.getDeclaringClass().getName())
+                                || reactor && GENERATORS_TILE_BUTTON_PACKET.equals(frame.getDeclaringClass().getName()))
                         && frame.getMethodName().equals("handle")
                         && frame.getDescriptor().equals("(Lnet/neoforged/neoforge/network/handling/IPayloadContext;)V"))
                 .isPresent());
+    }
+
+    private static BlockEntity machineOf(AbstractContainerMenu menu) {
+        return menu instanceof MekanismTileContainer<?> screen ? screen.getTileEntity() : null;
+    }
+
+    /**
+     * Whether {@code controller} controls a formed Fusion Reactor now, with that reactor's fuel cell as its only cell. It is
+     * asked at the open and again at every click, so a reactor that was taken apart in between counts no more.
+     */
+    private static boolean controlsFormedFusionReactor(TileEntityMultiblock<?> controller) {
+        MultiblockData reactor = formedContents(controller);
+        if (reactor == null || controller.getStructure().getController() != controller) return false;
+        List<IInventorySlot> cells = reactor.getInventorySlots(null);
+        return cells.size() == 1 && hasName(cells.getFirst().getClass(), FUSION_FUEL_CELL);
     }
 
     private static boolean isDigitalMinerMenu(MenuAdapterContext context) {
@@ -864,8 +950,8 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
         return switch (tileType.getName()) {
             case PERSONAL_CHEST_TILE,
                     PERSONAL_BARREL_TILE,
-                    "mekanism.common.tile.multiblock.TileEntityDynamicTank",
-                    "mekanism.common.tile.multiblock.TileEntityDynamicValve",
+                    DYNAMIC_TANK_TILE,
+                    DYNAMIC_VALVE_TILE,
                     INDUCTION_CASING_TILE,
                     INDUCTION_PORT_TILE,
                     "mekanism.common.tile.multiblock.TileEntityThermalEvaporationController" -> true;

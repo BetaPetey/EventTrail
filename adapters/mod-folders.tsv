@@ -28,6 +28,8 @@ io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	inte
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartReader	integrated	integrateddynamics	part-reader
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartSlots	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.platform.McjtylibModuleInstallActions	mcjtylib	mcjtylib	support
+io.github.betapetey.eventtrail.events.platform.SupplementariesCannonAuditBridge	supplementaries	supplementaries	support
+io.github.betapetey.eventtrail.events.platform.SupplementariesLitCannon	supplementaries	supplementaries	support
 io.github.betapetey.eventtrail.events.platform.SupplementariesPickupAuditBridge	supplementaries	supplementaries	support
 io.github.betapetey.eventtrail.events.reliquifiedtwilightforest.ReliquifiedSlotClickProof	reliquifiedtwilightforest	reliquified_twilight_forest	support
 io.github.betapetey.eventtrail.events.snowrealmagic.SnowRealMagicCoveredBreak	snowrealmagic	snowrealmagic	support
@@ -129,6 +131,7 @@ io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageOpe
 io.github.betapetey.eventtrail.inventory.adapters.pocketstorage.PocketStorageOperations	pocketstorage	pocketstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.projecte.ProjectEMenuAdapter	projecte	projecte	adapter
 io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkHeldShulkerMenuAdapter	quark	quark	adapter
+io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkSeedPouchPlantingActions	quark	quark	support
 io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkSmartTransferActions	quark	quark	support
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageMenuAdapter	refinedstorage	refinedstorage	adapter
 io.github.betapetey.eventtrail.inventory.adapters.refinedstorage.RefinedStorageMobileMenuAccess	refinedstorage	refinedstorage	support
@@ -355,6 +358,7 @@ io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageItemMixin	pocket
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStorageMenuMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.pocketstorage.PocketStoragePacketMixin	pocketstorage	pocketstorage	mixin
 io.github.betapetey.eventtrail.mixin.quark.QuarkPickarangReturnMixin	quark	quark	mixin
+io.github.betapetey.eventtrail.mixin.quark.QuarkSeedPouchPlantingMixin	quark	quark	mixin
 io.github.betapetey.eventtrail.mixin.quark.QuarkShulkerPackingMixin	quark	quark	mixin
 io.github.betapetey.eventtrail.mixin.quark.QuarkSimpleHarvestMixin	quark	quark	mixin
 io.github.betapetey.eventtrail.mixin.quark.QuarkSmartTransferMixin	quark	quark	mixin
@@ -377,12 +381,20 @@ io.github.betapetey.eventtrail.mixin.storagenetwork.StorageNetworkDrawerMixin	st
 io.github.betapetey.eventtrail.mixin.storageracks.StorageRacksClickMixin	storageracks	storageracks	mixin
 io.github.betapetey.eventtrail.mixin.storageracks.StorageRacksControllerInventoryMixin	storageracks	storageracks	mixin
 io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesBombPickupMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesBrickImpactMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesCannonClickMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesCannonIgnitionMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesCannonLaunchMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesCannonballExplosionMixin	supplementaries	supplementaries	mixin
 io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesQuiverPickupMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesRopeArrowContinuationMixin	supplementaries	supplementaries	mixin
+io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesSlingshotImpactMixin	supplementaries	supplementaries	mixin
 io.github.betapetey.eventtrail.mixin.supplementaries.SupplementariesSlingshotPickupMixin	supplementaries	supplementaries	mixin
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsLabelBlockMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsPlayerPacketMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.transferlabels.TransferLabelsStorageMixin	transferlabels	transfer_labels	mixin
 io.github.betapetey.eventtrail.mixin.translocators.TranslocatorsCraftingGridMixin	translocators	translocators	mixin
+io.github.betapetey.eventtrail.mixin.twilightforest.TwilightLifedrainFinishMixin	twilightforest	twilightforest	mixin
 io.github.betapetey.eventtrail.mixin.twilightforest.TwilightUncraftingResultSpillMixin	twilightforest	twilightforest	mixin
 io.github.betapetey.eventtrail.mixin.waystones.WaystoneModifierPacketMixin	waystones	waystones	mixin
 io.github.betapetey.eventtrail.mixin.waystones.WaystonesWarpPlateMixin	waystones	waystones	mixin

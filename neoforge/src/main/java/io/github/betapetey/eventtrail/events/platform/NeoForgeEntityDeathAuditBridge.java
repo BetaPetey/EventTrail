@@ -137,7 +137,8 @@ public final class NeoForgeEntityDeathAuditBridge {
             LivingEntity victim,
             DamageSource source) {
         if (source == null || !canBegin(victim) || victim.getHealth() > 0.0F) {
-            return Optional.empty();
+            // The one exception: a death with health left that is only held until the mob is removed (HeldDeath).
+            if (source == null || !canBegin(victim) || !HeldDeath.diesWithHealthLeft(victim)) return Optional.empty();
         }
         // FU-416 (Owner 12:12 AM 12-06): a player killed by /kill writes no row; every other death keeps its row.
         if (skipsKillCommandDeath(victim instanceof Player,
@@ -196,6 +197,7 @@ public final class NeoForgeEntityDeathAuditBridge {
                     causingUnavailable,
                     source,
                     damageTypeId);
+            if (mechanismId == null) mechanismId = removedEntityBlastCause(victim, source, direct, attribution);
             // Kill-weapon fix: a held item only for a direct player hitter whose weapon read threw (resolveWeapon).
             weapon = resolveWeapon(
                     weapon,
@@ -261,6 +263,20 @@ public final class NeoForgeEntityDeathAuditBridge {
         }
     }
 
+    /**
+     * Draconic #11 G (Owner OD-20261221-2131.1, "with the crystal's blast shown as the cause"): the type of the entity a
+     * player's own hit removed and whose blast then killed {@code victim} (the same proof as the credit: that blast's own
+     * damage source). Such a blast has no source entity, so without this the row could not say what exploded. Null for
+     * every other death. Package-private for the behaviour tests.
+     */
+    static ResourceLocation removedEntityBlastCause(
+            LivingEntity victim, DamageSource source, Entity direct, EntityKillAttribution attribution) {
+        if (direct != null || attribution == null
+                || attribution.provenance() != EntityKillAttribution.ProvenanceKind.TNT_IGNITER) return null;
+        Entity removed = EntityRemovalKills.attackBlastCause(victim, source);
+        return removed == null ? null : entityTypeId(removed);
+    }
+
     /** Persists only immutable evidence returned by a successfully closed session. */
     public static void persist(CommittedEntityDeathEvidence evidence) {
         if (evidence == null) return;
@@ -322,6 +338,10 @@ public final class NeoForgeEntityDeathAuditBridge {
         if (attribution != null
                 && attribution.provenance() == EntityKillAttribution.ProvenanceKind.RETALIATION) {
             return new DeathRowParts(attribution, null, null, ItemStack.EMPTY, false);
+        }
+        // A cannonball's owner is whoever steered the cannon: the row names the one who fired it, or nobody.
+        if (NeoForgeProjectileActionAuditBridge.ownerIsNoShooter(direct)) {
+            return new DeathRowParts(attribution, directIdentity, null, weapon, weaponUnavailable);
         }
         boolean refusedFrame = RetaliationScope.withheldUnderRefusedFrame(attribution)
                 || FramedSources.withheld(attribution);
@@ -448,6 +468,13 @@ public final class NeoForgeEntityDeathAuditBridge {
                     directUnavailable, causingUnavailable, source), causingUnavailable ? null : causing);
             if (ownFinishingBlow(own, lethalHit.get())) return own;
             return lethalHit.get();
+        }
+        // A cannonball lit by one player while another steered: the direct hit is the first one's, never the owner's.
+        ServerPlayer realShooter = directUnavailable
+                ? null : NeoForgeProjectileActionAuditBridge.realShooter(direct);
+        if (realShooter != null) {
+            return EntityKillAttribution.accountable(EntityKillAttribution.ProvenanceKind.PLAYER_PROJECTILE,
+                    playerActor(realShooter, ActorProvenance.Causality.IMMEDIATE_SECONDARY));
         }
         // FU-288, kill credit B (GF-ACTEDPROOF without rule K): a direct-player credit stands only inside that player's
         // own click, key press, attack, action scope or marked ability hit. Last, so every rule above keeps its answer.

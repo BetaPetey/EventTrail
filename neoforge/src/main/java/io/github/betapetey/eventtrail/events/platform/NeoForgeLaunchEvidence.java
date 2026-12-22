@@ -90,9 +90,10 @@ import java.util.concurrent.atomic.LongAdder;
  *
  * <p>Attack removal (Owner 10:37 PM 12-19, Draconic #11 G): a null-source explosion set off, with no bracket open, inside
  * a real player's own open packet-bound attack frame whose target this attack removed and that explodes exactly at the
- * removed target's position (a Draconic Guardian Crystal broken by a melee hit) names him on its block rows only
- * ({@link #attackRemovalExplosionActor}); a kill in that blast names nobody. Never inside a command, a hit-back, a
- * masked launch or while another explosion removes blocks.</p>
+ * removed target's position (a Draconic Guardian Crystal broken by a melee hit) names him on its block rows
+ * ({@link #attackRemovalExplosionActor}), and its damage to the entities of that blast, read at its detonate in the same
+ * frame, is his kill (TNT_IGNITER, {@link #entitylessCredit}). Never inside a command, a hit-back, a masked launch or
+ * while another explosion removes blocks.</p>
  *
  * <p>No kill credit ever comes from Minecraft's kill credit (p2gf-13 F3). Every hook-facing method catches
  * {@link Throwable}, counts it and answers "not proven", so the game's call always runs.</p>
@@ -390,14 +391,19 @@ public final class NeoForgeLaunchEvidence {
      * explosion whose provenance rule 4 resolved to the launcher at its detonate in this bracket (E7 b, build plan
      * :4773), while the bracket is unsuspended and no other explosion removes blocks. All PLAYER_PROJECTILE, to the
      * online launcher. Damage on any later tick (burning, wither) is outside every bracket and never credited (P2-K6).
-     * The hit-back mask is not asked here: the victim's own being-hurt entry is open during its own death. Never throws.
+     * The hit-back mask is not asked here: the victim's own being-hurt entry is open during its own death. With no
+     * bracket open, the very damage source of the blast an attack removal set off in this thread's open attack frame
+     * ({@link #onDetonate}), to an entity of that blast, is that player's kill, TNT_IGNITER (an explosive kill, as a
+     * marked non-projectile's explosion is). Never throws.
      */
     static Optional<Credit> entitylessCredit(LivingEntity victim, DamageSource source) {
-        if (OPEN.get() == 0 || victim == null || source == null) return Optional.empty();
+        if (victim == null || source == null) return Optional.empty();
+        if (OPEN.get() == 0 && !EntityRemovalKills.attackFrameOpen()) return Optional.empty();
         try {
             if (CommandCreditGuard.active()) return Optional.empty();
-            Bracket bracket = innermost();
-            if (bracket == null || bracket.level != victim.level()) return Optional.empty();
+            Bracket bracket = OPEN.get() == 0 ? null : innermost();
+            if (bracket == null) return attackBlastCredit(victim, source);
+            if (bracket.level != victim.level()) return Optional.empty();
             boolean credited = switch (bracket.kind) {
                 case STRIKE -> bracket.struck == victim && source.is(DamageTypes.LIGHTNING_BOLT);
                 case TICK -> !bracket.disturbed() && (bracket.hit(victim)
@@ -495,6 +501,63 @@ public final class NeoForgeLaunchEvidence {
     }
 
     /**
+     * The attack-removal kill read of {@link #entitylessCredit}: the own damage source of the blast kept in this
+     * thread's open attack frame, outside every command, to an entity of that blast, while no other explosion removes
+     * blocks in the victim's level; the frame's player online, listed and real. Another explosion's damage to the same
+     * entity names nobody. TNT_IGNITER. Never throws (the caller catches).
+     */
+    private static Optional<Credit> attackBlastCredit(LivingEntity victim, DamageSource source) {
+        if (!source.is(DamageTypeTags.IS_EXPLOSION) || CommandPresence.inCommand()) return Optional.empty();
+        ServerPlayer player = EntityRemovalKills.attackBlastPlayer(victim, source);
+        if (player == null || !realPlayer(player) || onlinePlayer(player.server, player.getUUID()) != player) {
+            return Optional.empty();
+        }
+        if (ExplosionRemovalAudit.removingBlocksNow(victim.level())) return Optional.empty();
+        return Optional.of(new Credit(player, EntityKillAttribution.ProvenanceKind.TNT_IGNITER));
+    }
+
+    /**
+     * 9141, an item frame hit by {@code projectile}: the player who shot or threw it, or null. Only inside that very
+     * projectile's own unsuspended tick bracket (so its launch is proven to an online, real, listed player) after it hit
+     * {@code target}; never inside a command, a hit-back, a masked launch or while an explosion removes blocks. That
+     * player may be in another dimension by now: the proof is the launch. Never throws.
+     */
+    static ServerPlayer shooterAt(Projectile projectile, Entity target) {
+        if (OPEN.get() == 0 || projectile == null || target == null) return null;
+        try {
+            if (CommandPresence.inCommand() || RetaliationScope.hitBackOpen()) return null;
+            Bracket bracket = innermost();
+            if (bracket == null || bracket.kind != Bracket.Kind.TICK || bracket.entity != projectile
+                    || !bracket.proves() || !bracket.hit(target) || bracket.level != target.level()) {
+                return null;
+            }
+            ServerPlayer player = onlinePlayer(bracket.level.getServer(), bracket.launcherId);
+            if (player == null || PlayerActionScopes.masksLaunch(player.getUUID())) return null;
+            return ExplosionRemovalAudit.removingBlocksNow(bracket.level) ? null : player;
+        } catch (Throwable failure) {
+            report("shot", failure);
+            return null;
+        }
+    }
+
+    /**
+     * Whether {@code projectile} names a real player at all: its launch mark, its packet-proven launcher or its owner.
+     * Only to count a hit that no proof credits (a dispenser's and a skeleton's name nobody). Never throws.
+     */
+    static boolean namesAPlayer(Projectile projectile) {
+        try {
+            if (projectile == null) return false;
+            if (projectile instanceof LaunchEvidenceCarrier carrier && carrier.eventtrail$launchPlayerId() != null) return true;
+            if (projectile instanceof ProjectileActionEvidenceCarrier carrier
+                    && carrier.eventtrail$getActionLauncherId() != null) return true;
+            return projectile.getOwner() instanceof ServerPlayer owner && !NeoForgePlayerProvenance.isSynthetic(owner);
+        } catch (Throwable failure) {
+            report("shot", failure);
+            return false;
+        }
+    }
+
+    /**
      * G-LAUNCH-SCOPES: the player of this thread's own open use-tick or payload scope, when no packet context is stored on
      * this thread at all (an invalidated one never falls back), no bracket is open, and no command, hit-back or other
      * explosion removing blocks in {@code level} is running. He is real and listed, not removed, on his own server thread
@@ -536,13 +599,21 @@ public final class NeoForgeLaunchEvidence {
     /**
      * E7 b (build plan :4773): at a vanilla explosion's detonate (inside {@code Explosion#explode}, before its damage)
      * inside a tick bracket, keeps the affected entities when the explosion has no source entity and its provenance
-     * (rule 4) resolves to the launcher; otherwise keeps none. Each detonate in the bracket replaces the last.
+     * (rule 4) resolves to the launcher; otherwise keeps none. Each detonate in the bracket replaces the last. With no
+     * bracket open, the same for this thread's open attack frame ({@link #attackDetonate}).
      */
     static void onDetonate(ExplosionEvent.Detonate event) {
-        if (OPEN.get() == 0) return;
+        if (OPEN.get() == 0) {
+            if (EntityRemovalKills.attackFrameOpen()) attackDetonate(event);
+            return;
+        }
         try {
             Bracket bracket = innermost();
-            if (bracket == null || bracket.kind != Bracket.Kind.TICK) return;
+            if (bracket == null) {
+                if (EntityRemovalKills.attackFrameOpen()) attackDetonate(event);
+                return;
+            }
+            if (bracket.kind != Bracket.Kind.TICK) return;
             bracket.blast = null;
             Explosion explosion = event.getExplosion();
             if (explosion == null || event.getLevel() != bracket.level || !bracket.proves()
@@ -559,6 +630,41 @@ public final class NeoForgeLaunchEvidence {
         } catch (Throwable failure) {
             report("detonate", failure);
         }
+    }
+
+    /**
+     * Attack removal (Draconic #11 G), at a detonate with no bracket open inside this thread's open attack frame: keeps
+     * the affected entities and the explosion's own damage source in the frame when the explosion has no source entity
+     * and both the attack-removal rule and the explosion's whole provenance (its block rows' actor) name the frame's
+     * player; otherwise, or when that damage source cannot be read, clears the frame's blast. Each detonate in the
+     * frame replaces the last. Never throws.
+     */
+    private static void attackDetonate(ExplosionEvent.Detonate event) {
+        ServerPlayer kept = null;
+        List<Entity> affected = null;
+        DamageSource damage = null;
+        try {
+            Explosion explosion = event.getExplosion();
+            Level level = event.getLevel();
+            if ((Object) explosion instanceof ExplosionDamageCarrier own && explosion.getDirectSourceEntity() == null
+                    && explosion.getIndirectSourceEntity() == null) {
+                ServerPlayer player = attackRemovalExplosionActor(level, explosion);
+                if (player != null) {
+                    Optional<ActorProvenance> actor = NeoForgeExplosionActorProvenance.resolve(level, explosion);
+                    if (actor.isPresent() && actor.get().actorKind() == ActorProvenance.ActorKind.PLAYER
+                            && player.getUUID().equals(actor.get().playerId())) {
+                        kept = player;
+                        affected = event.getAffectedEntities();
+                        damage = own.eventtrail$blastDamage();
+                    }
+                }
+            }
+        } catch (Throwable failure) {
+            report("detonate", failure);
+            kept = null;
+            affected = null;
+        }
+        EntityRemovalKills.keepAttackBlast(kept, affected, damage);
     }
 
     /** The online, listed, real player of {@code entity}'s mark (E4, E5 explosions), or null. Never throws. */
@@ -850,6 +956,16 @@ public final class NeoForgeLaunchEvidence {
                     && world.hasChunkAt(at) && world.getBlockEntity(at) == entity
                     && onlinePlayer(server, playerId) != null;
         }
+    }
+
+    /**
+     * Whether {@code projectile}'s own tick is the innermost bracket of this thread and still proves: nothing suspends
+     * it, and a projectile that lay still when the tick began has not moved since.
+     */
+    static boolean inOwnProvenTick(Projectile projectile) {
+        if (OPEN.get() == 0 || projectile == null) return false;
+        Bracket bracket = innermost();
+        return bracket != null && bracket.entity == projectile && bracket.proves();
     }
 
     /** One open bracket: a proven projectile's tick or a marked bolt's strike. */

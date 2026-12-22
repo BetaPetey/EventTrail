@@ -19,7 +19,8 @@ import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Unique;
 
 /**
- * Captures only positive AE2 item quantities after a committed call. AE2's
+ * Captures only positive AE2 item quantities after a committed call, and the
+ * fluid poured between the storage and the player's held container. AE2's
  * storage call runs exactly once through {@link HookGuard}, whatever
  * EventTrail's recording does.
  */
@@ -87,12 +88,18 @@ abstract class Ae2StorageHelperMixin {
             Actionable mode,
             long committed,
             TransactionDirection direction) {
-        if (mode != Actionable.MODULATE
-                || committed <= 0L
-                || !(key instanceof AEItemKey itemKey)
-                || source == null) {
+        if (key == null || source == null) return;
+        if (!(key instanceof AEItemKey itemKey)) {
+            // AE2 asks the storage before it changes the held container, so a trial call (0) counts as the start.
+            long moved = mode != Actionable.MODULATE ? 0L : committed;
+            source.player()
+                    .filter(ServerPlayer.class::isInstance)
+                    .map(ServerPlayer.class::cast)
+                    .ifPresent(player -> UniversalContainerTracker.recordAuthoritativePour(
+                            player, key, direction, moved));
             return;
         }
+        if (mode != Actionable.MODULATE || committed <= 0L) return;
         source.player()
                 .filter(ServerPlayer.class::isInstance)
                 .map(ServerPlayer.class::cast)

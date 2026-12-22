@@ -138,6 +138,11 @@ public final class WholeMenuPhysicalTargetResolver {
     private static final int FRIDGE_CELLS = 27;
     private static final String KITCHEN = OwnedBackingProof.KITCHEN;
 
+    private static final String RS_SUPPORT = "com.refinedmods.refinedstorage.common.support.";
+    private static final int INTERFACE_UPGRADE = 2 * OwnedBackingProof.INTERFACE_EXPORT_CELLS;
+    private static final int INTERFACE_PLAYER_START = INTERFACE_UPGRADE + 1;
+    private static final int MAIN_INVENTORY_SIZE = 36;
+
     private WholeMenuPhysicalTargetResolver() {}
 
     /** The shared GenericContainer class carries no authority without XNet's registered menu type. */
@@ -161,6 +166,10 @@ public final class WholeMenuPhysicalTargetResolver {
                 && owner instanceof BlockEntity && owner.getClass().getName().equals(OwnedBackingProof.MCJTY_INFUSER_OWNER);
     }
 
+    public static boolean isRefinedStorageInterfaceMenu(AbstractContainerMenu menu) {
+        return menu != null && menu.getClass().getName().equals(OwnedBackingProof.INTERFACE_MENU);
+    }
+
     public static boolean isCookingPotMenu(AbstractContainerMenu menu) {
         return menu != null && menu.getClass().getName().equals(COOKING_POT_MENU);
     }
@@ -176,7 +185,8 @@ public final class WholeMenuPhysicalTargetResolver {
     public static boolean isCookingForBlockheadsMenu(AbstractContainerMenu menu) {
         if (menu == null) return false;
         return switch (menu.getClass().getName()) {
-            case KITCHEN + "menu.CounterMenu", KITCHEN + "menu.FridgeMenu", KITCHEN + "menu.OvenMenu" -> true;
+            case KITCHEN + "menu.CounterMenu", KITCHEN + "menu.FridgeMenu", KITCHEN + "menu.OvenMenu",
+                    KITCHEN + "menu.FruitBasketMenu", KITCHEN + "menu.SpiceRackMenu" -> true;
             default -> false;
         };
     }
@@ -339,6 +349,8 @@ public final class WholeMenuPhysicalTargetResolver {
                 described = describeScanner(menu, playerInventory, owner, level, position);
             } else if (isMcJtyInfuserMenu(menu, owner)) {
                 described = describeMcJtyInfuser(menu, playerInventory, owner, level, position);
+            } else if (RefinedStorageAutocrafterManager.isMenu(menu)) {
+                described = RefinedStorageAutocrafterManager.describe(menu, playerInventory, owner);
             } else {
             boolean poweredFramingSaw = menu.getClass().getName().equals(POWERED_SAW_MENU);
             if (poweredFramingSaw && (level.isClientSide()
@@ -346,9 +358,13 @@ public final class WholeMenuPhysicalTargetResolver {
                 boolean cookingPot = isCookingPotMenu(menu);
                 if (cookingPot && !isOwnedCookingPot(menu, playerInventory, owner)) return Optional.empty();
                 boolean namedMachineMenu = OwnedBackingProof.namesMenu(shape, menu.getClass());
+                boolean interfaceMenu = isRefinedStorageInterfaceMenu(menu);
+                if (interfaceMenu && (!namedMachineMenu || !isOwnedRefinedStorageInterface(menu, playerInventory, owner))) {
+                    return Optional.empty();
+                }
                 boolean modules = SecurityCraftOwnedScreens.isModuleMenu(menu);
                 var proof = modules ? OwnedBackingProof.securityCraftModuleProof(owner, failureReporter)
-                        : namedMachineMenu ? OwnedBackingProof.machineMenuProof(owner, shape, failureReporter)
+                        : namedMachineMenu ? OwnedBackingProof.machineMenuProof(owner, shape, failureReporter, interfaceMenu)
                         : OwnedBackingProof.blockProof(owner, failureReporter);
                 boolean securityCraft = SecurityCraftOwnedScreens.isNativeRoute(menu);
                 described = describeOwned(menu, playerInventory, owner, proof, null, null,
@@ -578,6 +594,8 @@ public final class WholeMenuPhysicalTargetResolver {
             case "Counter" -> "tileCounter";
             case "Fridge" -> "tileFridge";
             case "Oven" -> "oven";
+            case "FruitBasket" -> "fruitBasket";
+            case "SpiceRack" -> "spiceRack";
             default -> throw new IllegalStateException(menuKind);
         };
         if (OwnedBackingProof.readMachineMenuField(menuType, ownerField, menu) != owner) return Optional.empty();
@@ -708,6 +726,54 @@ public final class WholeMenuPhysicalTargetResolver {
         if (index < 7) return InventorySlotRole.MACHINE_OUTPUT;
         if (index < 16) return InventorySlotRole.MACHINE_BUFFER;
         return InventorySlotRole.REAL_TOOL;
+    }
+
+    private static boolean isOwnedRefinedStorageInterface(AbstractContainerMenu menu, Inventory inventory,
+            BlockEntity owner) throws ReflectiveOperationException {
+        Class<?> ownerType = owner.getClass();
+        Class<?> menuBase = menu.getClass().getSuperclass();
+        if (!ownerType.getName().equals(OwnedBackingProof.INTERFACE_OWNER)
+                || menu.slots.size() != INTERFACE_PLAYER_START + MAIN_INVENTORY_SIZE
+                || !menuBase.getName().equals(RS_SUPPORT + "containermenu.AbstractResourceContainerMenu")
+                || OwnedBackingProof.readMachineMenuField(menuBase, "player", menu) != inventory.player) return false;
+
+        Object filters = OwnedBackingProof.readMachineMenuField(ownerType, "filter", owner);
+        if (filters == null || !filters.getClass().getName().equals(RS_SUPPORT + "FilterWithFuzzyMode")) return false;
+        Object filterCells = OwnedBackingProof.readMachineMenuField(filters.getClass(), "filterContainer", filters);
+        Object exportCells = OwnedBackingProof.readMachineMenuField(ownerType, "exportedResources", owner);
+        Object itemView = OwnedBackingProof.readMachineMenuField(ownerType, "exportedResourcesAsContainer", owner);
+        Object upgrades = OwnedBackingProof.readMachineMenuField(ownerType, "upgradeContainer", owner);
+        if (filterCells == null || exportCells == null || itemView == null || upgrades == null) return false;
+        for (int i = 0; i < OwnedBackingProof.INTERFACE_EXPORT_CELLS; i++) {
+            Slot filter = menu.slots.get(i);
+            Slot export = menu.slots.get(i + OwnedBackingProof.INTERFACE_EXPORT_CELLS);
+            if (!isInterfaceResourceSlot(filter, filterCells, i, "FILTER_WITH_AMOUNT")
+                    || !isInterfaceResourceSlot(export, exportCells, i, "CONTAINER")
+                    || export.container != itemView) return false;
+        }
+        Slot upgrade = menu.slots.get(INTERFACE_UPGRADE);
+        if (upgrade == null || upgrade.container != upgrades || upgrade.getContainerSlot() != 0
+                || !upgrade.getClass().getName().equals("com.refinedmods.refinedstorage.common.upgrade.UpgradeSlot")) {
+            return false;
+        }
+        for (int i = 0; i < MAIN_INVENTORY_SIZE; i++) {
+            Slot slot = menu.slots.get(INTERFACE_PLAYER_START + i);
+            if (slot == null || slot.container != inventory
+                    || !slot.getClass().getName().equals(RS_SUPPORT + "PlayerInventorySlot")
+                    || slot.getContainerSlot() != (i + 9) % MAIN_INVENTORY_SIZE) return false;
+        }
+        return true;
+    }
+
+    private static boolean isInterfaceResourceSlot(Slot slot, Object resourceCells, int cell, String type)
+            throws ReflectiveOperationException {
+        var shape = OwnedBackingProof.REFINED_STORAGE_MACHINE_MENUS;
+        if (slot == null || !slot.getClass().getName().equals(shape.ghostSlot()) || slot.getContainerSlot() != cell
+                || OwnedBackingProof.readMachineMenuField(slot.getClass(), "resourceContainer", slot) != resourceCells) {
+            return false;
+        }
+        Object actualType = OwnedBackingProof.readMachineMenuField(slot.getClass(), shape.ghostTypeField(), slot);
+        return actualType instanceof Enum<?> slotType && slotType.name().equals(type);
     }
 
     private static Optional<OwnedMenu> describePackagePort(AbstractContainerMenu menu, Inventory inventory,
@@ -859,6 +925,8 @@ public final class WholeMenuPhysicalTargetResolver {
                         .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
                                 ContainerTarget.entityKey(uuid), BackingContextKind.ENTITY_BOUND, owned));
             }
+            // The Cannon Boat's screen is not tracked yet.
+            if (isSupplementariesCannonMenu(menu)) return Optional.empty();
             Container store;
             if (entity instanceof ContainerEntity container) {
                 // Reading a vehicle's pending loot can generate its inventory.
@@ -1010,12 +1078,48 @@ public final class WholeMenuPhysicalTargetResolver {
                 cart, List.of(backing), declared, true), proof.cells(), null, false, true));
     }
 
+    public static boolean isSupplementariesCannonMenu(AbstractContainerMenu menu) {
+        return menu.getClass().getName().equals(OwnedBackingProof.SUPPLEMENTARIES_CANNON_MENU);
+    }
+
+    private static Optional<OwnedMenu> describeCannonBoat(AbstractContainerMenu menu, Inventory inventory,
+            Entity boat) throws ReflectiveOperationException {
+        if (!(inventory.player instanceof ServerPlayer opener) || opener.isSpectator()
+                || opener.containerMenu != menu || menu.slots.size() != 38) return Optional.empty();
+        var leaf = OwnedBackingProof.cannonBoatLeaf(boat, menu);
+        if (leaf == null) return Optional.empty();
+
+        var declared = new ArrayList<MenuPhysicalBacking.DeclaredSlot>(menu.slots.size());
+        for (int index = 0; index < menu.slots.size(); index++) {
+            Slot slot = menu.slots.get(index);
+            if (slot == null || slot.index != index) return Optional.empty();
+            if (index < 2) {
+                if (!slot.getClass().getName().equals(OwnedBackingProof.SUPPLEMENTARIES_CANNON_SLOT)
+                        || slot.container != leaf.identity() || slot.getContainerSlot() != index
+                        || !nativeSlotAccess(slot, false)) return Optional.empty();
+                int cell = index;
+                var role = index == 0 ? InventorySlotRole.MACHINE_FUEL : InventorySlotRole.MACHINE_INPUT;
+                declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, role,
+                        Optional.of(new MenuSlotAccess(leaf.identity(), cell, () -> leaf.read(cell)))));
+            } else {
+                int playerCell = (index - 2 + 9) % 36;
+                if (slot.getClass() != Slot.class || slot.container != inventory
+                        || slot.getContainerSlot() != playerCell) return Optional.empty();
+                declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.PLAYER,
+                        Optional.empty()));
+            }
+        }
+        var backing = new MenuPhysicalBacking.Backing(leaf.identity(), leaf.size(), leaf::read);
+        return Optional.of(new OwnedMenu(new MenuPhysicalBacking.Description(boat, List.of(backing), declared, true),
+                List.of(new OwnedBackingProof.Cell(leaf, 0), new OwnedBackingProof.Cell(leaf, 1))));
+    }
+
     private static boolean boundedMenu(AbstractContainerMenu menu, Inventory inventory, int maximumSlots) {
         return menu != null && inventory != null && maximumSlots > 0 && !menu.slots.isEmpty()
                 && menu.slots.size() <= maximumSlots && menu.slots.size() <= MenuInventoryLimits.MAX_MENU_DESCRIPTORS;
     }
 
-    private static String blockKey(Level level, BlockPos pos) {
+    static String blockKey(Level level, BlockPos pos) {
         return level.dimension().location() + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ();
     }
 
@@ -1131,6 +1235,7 @@ public final class WholeMenuPhysicalTargetResolver {
                     || !SecurityCraftOwnedScreens.matchesLensOwner(menu, owner)) return Optional.empty();
         }
         boolean horseEquipment = bodyArmor != null;
+        boolean interfaceMenu = shape != null && isRefinedStorageInterfaceMenu(menu);
         if (horseEquipment && (menu.slots.size() < 2
                 || !isVanillaHorseSaddleSlot(menu.slots.get(0), horseInventory)
                 || !isVanillaHorseArmorSlot(menu.slots.get(1), menu, bodyArmor))) {
@@ -1191,7 +1296,10 @@ public final class WholeMenuPhysicalTargetResolver {
                         index, slot, InventorySlotRole.GHOST_FILTER, Optional.empty()));
                 continue;
             }
-            if (namedGhost || (cookingPot && result.cells().size() != COOKING_POT_FIRST_PLAYER_SLOT)) {
+            boolean interfaceExport = interfaceMenu && namedGhost && index >= OwnedBackingProof.INTERFACE_EXPORT_CELLS
+                    && index < INTERFACE_UPGRADE;
+            if ((namedGhost && !interfaceExport)
+                    || (cookingPot && result.cells().size() != COOKING_POT_FIRST_PLAYER_SLOT)) {
                 return Optional.empty();
             }
             if (windows.put(store, true) == null) {
@@ -1227,6 +1335,7 @@ public final class WholeMenuPhysicalTargetResolver {
             var role = poweredFramingSaw
                     ? (nativeIndex == POWERED_SAW_OUTPUT ? InventorySlotRole.MACHINE_OUTPUT : InventorySlotRole.STORAGE)
             : cookingPot ? cookingPotRole(index) : namedRole != null ? namedRole
+                    : interfaceExport ? InventorySlotRole.STORAGE
                     : shape == null ? securityCraftRole : shape.slotRoles().get(slot.getClass().getName());
             if (role == null) {
                 role = horseEquipment && index < 2
@@ -1345,7 +1454,7 @@ public final class WholeMenuPhysicalTargetResolver {
         };
     }
 
-    private static boolean nativeSlotAccess(Slot slot, boolean cookingPotResult) {
+    static boolean nativeSlotAccess(Slot slot, boolean cookingPotResult) {
         Class<?> base = slot instanceof SlotItemHandler ? SlotItemHandler.class : Slot.class;
         for (Class<?> at = slot.getClass(); at != base; at = at.getSuperclass()) {
             for (var method : at.getDeclaredMethods()) {

@@ -26,6 +26,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
+import net.minecraft.world.entity.decoration.GlowItemFrame;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
@@ -79,8 +80,18 @@ import java.util.function.Predicate;
  * <p>When an infinite-materials interaction leaves some movement out of the inventory change, the same exact
  * balance uses the changes recorded by the game's skip hooks. The per-mod reader guard still applies.</p>
  *
- * <p>This watch handles interaction. An item that falls to the ground and the contents of a destroyed entity
- * are outside its balance.</p>
+ * <p>9141, the attack side of an exact vanilla item frame (ItemFrame or GlowItemFrame, {@link #FRAME_TAKE_ENTITIES}):
+ * Alice punches map #12 out of a frame. That take is decided by the frame's own change alone, never by what enters an
+ * inventory (Owner 12-08 frame rule): {@link #beginFrameTake} binds the frame when Alice's own admitted attack opens,
+ * {@link FrameTakeWitness} witnesses the frame's own clear, and {@link #finishFrameTake} writes ONE withdrawal of the
+ * witnessed stack after the identity guards ({@link #attackWorldGuards}). No inventory total, cursor content, scope
+ * evidence or holder reading is read on that route. It is the one route here that also admits an adventure player
+ * (vanilla lets them punch an item out; Owner 12-09): {@link #admitsMode(GameType, boolean)}. A player's own proven
+ * arrow, trident, snowball or egg that knocks the item out is the same one take, credited to that player wherever they
+ * are by then ({@link FrameTakeWitness#enterShot}): only the frame's own guards are asked.</p>
+ *
+ * <p>Not here: any other attack (an item knocked off a stand that stays up) and a modded frame. The interaction watch
+ * does not balance an item that falls to the ground or the contents of a destroyed entity.</p>
  *
  * <p>Never throws: every EventTrail failure is caught as a {@link Throwable}, counted and logged under its own rate
  * gate, so the game's call is never affected.</p>
@@ -113,6 +124,18 @@ public final class EntityStoreActions {
         UNBALANCED,
         POLICY,
         NOT_ADMITTED,
+        /** 9141: a frame take with no sealed witness for its watch (none, replayed or another watch's). */
+        NO_WITNESS,
+        /** 9141: a sealed witness with no item identity or a count below one. */
+        BAD_WITNESS,
+        /** 9141: a frame take at an entity whose exact class is not in {@link #FRAME_TAKE_ENTITIES}. */
+        NOT_A_FRAME,
+        /** 9141: a command ran inside the punch, so the clear may be the command's; also reported as a gap. */
+        COMMAND,
+        /** 9141: a projectile that names a player took the item, and nothing proves the launch; reported as a gap. */
+        UNPROVEN_SHOT,
+        /** 9141: a real player's hit that is not their own attack packet took the item; reported as a gap. */
+        UNPROVEN_PUNCH,
         FAILED
     }
 
@@ -121,6 +144,13 @@ public final class EntityStoreActions {
     static {
         for (Refusal refusal : Refusal.values()) COUNTS.put(refusal, new LongAdder());
     }
+
+    /**
+     * 9141: the exact classes whose punch-out take the frame witness proves. GlowItemFrame extends ItemFrame with no
+     * dropItem or setItem of its own (ItemFrameTakeWitnessMixinContractTest checks it); any other subclass (a modded
+     * frame) gets no take until its own adapter.
+     */
+    static final Set<Class<?>> FRAME_TAKE_ENTITIES = Set.of(ItemFrame.class, GlowItemFrame.class);
 
     /**
      * FU-338: why a creative watch's entity-side proof gave no row, by {@link CreativeStoreMoves} outcome;
@@ -169,9 +199,17 @@ public final class EntityStoreActions {
 
     /** Begin's guards in order (pure over the view); null when all pass. */
     static BeginRefusal beginGuards(BeginView view) {
+        return beginGuards(view, false);
+    }
+
+    /**
+     * Begin's guards in order (pure over the view); null when all pass. {@code frameTake} (9141, the punch-out of an
+     * exact vanilla frame) also admits an adventure player, as {@link #admitsMode(GameType, boolean)} says.
+     */
+    static BeginRefusal beginGuards(BeginView view, boolean frameTake) {
         if (view.targetIsPlayer()) return BeginRefusal.PLAYER_TARGET;
         if (!view.sameLevel()) return BeginRefusal.NOT_IN_LEVEL;
-        if (!CreativeStoreMoves.admitsMode(view.mode())) return BeginRefusal.GAME_MODE;
+        if (!admitsMode(view.mode(), frameTake)) return BeginRefusal.GAME_MODE;
         if (!view.chunkLoaded()) return BeginRefusal.NOT_LOADED;
         if (!view.targetPresent()) return BeginRefusal.NOT_PRESENT;
         if (!view.holder()) return BeginRefusal.NOT_A_HOLDER;
@@ -242,13 +280,54 @@ public final class EntityStoreActions {
      * begin (a switch between survival and creative, or to any other mode, inside the action refuses).
      */
     static Refusal worldGuards(Expected expected, WorldView now) {
-        if (now.playerRemoved() || now.playerLevel() != expected.level()) return Refusal.PLAYER_CHANGED;
-        GameType mode = now.mode();
-        if (mode != expected.mode() || !CreativeStoreMoves.admitsMode(mode)
-                || now.inventory() != expected.inventory()) return Refusal.PLAYER_CHANGED;
+        Refusal player = playerGuards(expected, now, false);
+        if (player != null) return player;
         if (now.menu() != expected.menu() || !ItemStack.matches(expected.cursor(), now.carried())) {
             return Refusal.MENU_CHANGED;
         }
+        return entityGuards(expected, now);
+    }
+
+    /**
+     * 9141: the frame take's world guards in order (pure over the view); null when all pass. The identity guards of
+     * {@link #worldGuards} only (the same {@link #playerGuards} and {@link #entityGuards}): they compare objects, never
+     * contents, so what Alice carries on her cursor never decides, widens or cancels a take (the cursor is never
+     * asked).
+     */
+    static Refusal attackWorldGuards(Expected expected, WorldView now) {
+        Refusal player = playerGuards(expected, now, true);
+        if (player != null) return player;
+        if (now.menu() != expected.menu()) return Refusal.MENU_CHANGED;
+        return entityGuards(expected, now);
+    }
+
+    /** 9141: a shot's world guards: the shooter is still a player of the server, and the frame's own identity guards. */
+    static Refusal shotWorldGuards(Expected expected, WorldView now) {
+        if (now.playerRemoved()) return Refusal.PLAYER_CHANGED;
+        return entityGuards(expected, now);
+    }
+
+    /**
+     * The game modes a watch admits: survival and creative ({@link CreativeStoreMoves#admitsMode}); the frame take
+     * ({@code frameTake}, 9141) also adventure, because vanilla 1.21.1 lets an adventure player punch an item out of a
+     * frame (ItemFrame.hurt, BlockAttachedEntity.skipAttackInteraction: no game-mode check), and the Owner decided to
+     * log it (12-09). Spectator is never admitted, and every other route keeps survival and creative only.
+     */
+    static boolean admitsMode(GameType mode, boolean frameTake) {
+        return CreativeStoreMoves.admitsMode(mode) || (frameTake && mode == GameType.ADVENTURE);
+    }
+
+    /** The player half of the world guards: still there, in the level, the mode of begin and the same inventory. */
+    private static Refusal playerGuards(Expected expected, WorldView now, boolean frameTake) {
+        if (now.playerRemoved() || now.playerLevel() != expected.level()) return Refusal.PLAYER_CHANGED;
+        GameType mode = now.mode();
+        if (mode != expected.mode() || !admitsMode(mode, frameTake)
+                || now.inventory() != expected.inventory()) return Refusal.PLAYER_CHANGED;
+        return null;
+    }
+
+    /** The entity half of the world guards: still there, in the level, and the level's own entity. */
+    private static Refusal entityGuards(Expected expected, WorldView now) {
         if (now.entityGone() || now.entityLevel() != expected.level() || now.levelEntity() != expected.entity()) {
             return Refusal.ENTITY_CHANGED;
         }
@@ -399,6 +478,56 @@ public final class EntityStoreActions {
         @Override public Object levelEntity() { return watch.level.getEntity(watch.entity.getUUID()); }
     }
 
+    /**
+     * 9141: one punch at an exact vanilla frame: the identities and the binding read when Alice's own attack opened,
+     * and nothing else (no inventory total, no held stack, no holder reading).
+     */
+    static final class FrameWatch {
+        final ServerPlayer player;
+        final ServerLevel level;
+        final ItemFrame entity;
+        final Expected expected;
+        final PhysicalContainerLocationBinding location;
+        /** The player's projectile, not the player's own punch. */
+        final boolean shot;
+        final long when = System.currentTimeMillis();
+        final long commandAtBegin = CommandEntryCount.count();
+        boolean ended;
+
+        FrameWatch(ServerPlayer player, ServerLevel level, GameType mode, ItemFrame entity, Inventory inventory,
+                   AbstractContainerMenu menu, PhysicalContainerLocationBinding location, boolean shot) {
+            this.player = player;
+            this.level = level;
+            this.entity = entity;
+            // The cursor is never compared on this route (attackWorldGuards): EMPTY stands for "not read".
+            this.expected = new Expected(level, mode, inventory, menu, ItemStack.EMPTY, entity);
+            this.location = location;
+            this.shot = shot;
+        }
+    }
+
+    /** The frame take's world view of the watched player, level and frame now. */
+    private record LiveFrameWorld(FrameWatch watch) implements WorldView {
+        @Override public boolean playerRemoved() { return watch.player.isRemoved(); }
+
+        @Override public Object playerLevel() { return watch.player.level(); }
+
+        @Override public GameType mode() { return watch.player.gameMode.getGameModeForPlayer(); }
+
+        @Override public Object inventory() { return watch.player.getInventory(); }
+
+        @Override public Object menu() { return watch.player.containerMenu; }
+
+        /** Never asked on this route ({@link #attackWorldGuards}); a call would fail the take closed. */
+        @Override public ItemStack carried() { throw new UnsupportedOperationException("cursor not read"); }
+
+        @Override public boolean entityGone() { return watch.entity.isRemoved() || !watch.entity.isAlive(); }
+
+        @Override public Object entityLevel() { return watch.entity.level(); }
+
+        @Override public Object levelEntity() { return watch.level.getEntity(watch.entity.getUUID()); }
+    }
+
     private EntityStoreActions() {
     }
 
@@ -453,6 +582,53 @@ public final class EntityStoreActions {
             return null;
         } catch (Throwable failure) {
             failed("begin", failure);
+            return null;
+        }
+    }
+
+    /**
+     * 9141: binds an exact vanilla frame when Alice's own admitted attack on it opens (called only from
+     * {@link FrameTakeWitness#enter}), or null when a begin guard refuses. Begin's guards (survival, adventure or
+     * creative: vanilla lets an adventure player punch the item out, and the Owner decided to log it; see
+     * {@link #admitsMode(GameType, boolean)}), the stationary audit location and the entity binding, as {@link #begin}
+     * reads them, and nothing else. For a {@code shot} (called only from {@link FrameTakeWitness#enterShot}) the player
+     * may be anywhere and in any mode by now, so only the frame is asked: in a loaded chunk and the level's own. Never
+     * throws.
+     */
+    static FrameWatch beginFrameTake(ServerPlayer player, ItemFrame frame, boolean shot) {
+        try {
+            if (player == null || frame == null || !FRAME_TAKE_ENTITIES.contains(frame.getClass())) return null;
+            ServerLevel level = shot ? (ServerLevel) frame.level() : player.serverLevel();
+            LiveBegin view = new LiveBegin(player, level, frame);
+            if (shot ? !view.chunkLoaded() || !view.targetPresent() : beginGuards(view, true) != null) return null;
+            GameType mode = player.gameMode.getGameModeForPlayer(); // not spectator, kept for the close
+            BlockPos position = frame.blockPosition().immutable();
+            Optional<AuditBlockLocations.Frame> located = AuditBlockLocations.capture(level, position);
+            if (located.isEmpty()) {
+                count(Refusal.NO_LOCATION);
+                return null;
+            }
+            if (located.get().moving()) {
+                count(Refusal.MOVING);
+                return null;
+            }
+            UUID uuid = frame.getUUID();
+            ContainerTarget nativeTarget = ContainerTarget.entity(level.dimension().location().toString(), position,
+                    ContainerTarget.entityLabel(frame.getName().getString()), uuid);
+            BooleanSupplier guard = EntityBackingGuard.capture(nativeTarget, level, frame,
+                    UniversalContainerTracker::runtimeGeneration, () -> true,
+                    () -> !player.isRemoved() && (shot || player.isAlive() && player.level() == level), () -> true,
+                    failure -> warn("entity guard", failure));
+            Optional<PhysicalContainerLocationBinding> location =
+                    PhysicalContainerLocationBinding.captureEntity(level, nativeTarget, guard);
+            if (location.isEmpty()) {
+                count(Refusal.NO_LOCATION);
+                return null;
+            }
+            return new FrameWatch(player, level, mode, frame, player.getInventory(), player.containerMenu,
+                    location.get(), shot);
+        } catch (Throwable failure) {
+            failed("frame take begin", failure);
             return null;
         }
     }
@@ -513,7 +689,83 @@ public final class EntityStoreActions {
         if (balanced == null) return Refusal.UNBALANCED;
         List<PhysicalInventoryActionCorrelator.Transfer> transfers = balanced;
         if (transfers.isEmpty()) return Refusal.NO_CHANGE;
-        Optional<ContainerTarget> target = watch.location.currentTarget();
+        return writeRows(player, watch.when, watch.location, transfers);
+    }
+
+    /**
+     * 9141: closes a frame take's watch once and writes its one take when the sealed witness and every guard pass.
+     * Called only from {@link FrameTakeWitness#exit}. Never throws.
+     */
+    static Refusal finishFrameTake(FrameWatch watch, FrameTakeWitness.Sealed witness) {
+        if (watch == null || watch.ended) return null;
+        watch.ended = true;
+        Refusal refusal;
+        try {
+            refusal = recordFrameTake(watch, witness);
+        } catch (Throwable failure) {
+            warn("frame take", failure); // counted once, below
+            refusal = Refusal.FAILED;
+        }
+        count(refusal);
+        return refusal;
+    }
+
+    /**
+     * 9141: a frame was emptied by a projectile that names a player, with no proof of its launch, or by a real player's
+     * hit that is not their own attack packet (a mod's own packet): a gap, no row.
+     */
+    static void unprovenFrameTake(boolean shot) {
+        try {
+            count(shot ? Refusal.UNPROVEN_SHOT : Refusal.UNPROVEN_PUNCH);
+            UniversalContainerTracker.reportUnattributableAction(null, shot
+                    ? "Item frame emptied by an unproven shot" : "Item frame emptied by an unproven punch");
+        } catch (Throwable failure) {
+            warn("unproven frame take", failure);
+        }
+    }
+
+    /**
+     * 9141: the watched frame was emptied, but not by its own clear. A command that ran meanwhile may have written it
+     * empty: a gap, no row. Nothing without a command.
+     */
+    static void commandInFrameTake(FrameWatch watch) {
+        try {
+            if (!CommandPresence.inCommand() && watch.commandAtBegin == CommandEntryCount.count()) return;
+            UniversalContainerTracker.reportUnattributableAction(null, "Item frame emptied during command");
+        } catch (Throwable failure) {
+            warn("command in frame take", failure);
+        }
+    }
+
+    /**
+     * 9141: the one take of a sealed witness, in order: the witness consumed once, its identity and count, the exact
+     * frame class, no command in the punch, the identity guards, then the shared tail (binding, policy, the counted capture gate last). The
+     * witness alone decides the item and the count: no inventory, cursor or holder reading here.
+     */
+    static Refusal recordFrameTake(FrameWatch watch, FrameTakeWitness.Sealed witness) {
+        if (witness == null || !witness.consume(watch)) return Refusal.NO_WITNESS;
+        InventoryItemIdentity item = witness.item();
+        long count = witness.count();
+        if (item == null || count <= 0) return Refusal.BAD_WITNESS;
+        if (!FRAME_TAKE_ENTITIES.contains(watch.entity.getClass())) return Refusal.NOT_A_FRAME;
+        if (CommandPresence.inCommand() || watch.commandAtBegin != CommandEntryCount.count()) {
+            UniversalContainerTracker.reportUnattributableAction(null, "Item frame take during command");
+            return Refusal.COMMAND;
+        }
+        LiveFrameWorld now = new LiveFrameWorld(watch);
+        Refusal world = watch.shot ? shotWorldGuards(watch.expected, now) : attackWorldGuards(watch.expected, now);
+        if (world != null) return world;
+        return writeRows(watch.player, watch.when, watch.location,
+                List.of(new PhysicalInventoryActionCorrelator.Transfer(TransactionDirection.WITHDRAWAL, item, count)));
+    }
+
+    /**
+     * The tail both routes share, in order: the binding still holds, the recording policy per direction, the counted
+     * capture gate last, then one session and the rows handed once.
+     */
+    private static Refusal writeRows(ServerPlayer player, long when, PhysicalContainerLocationBinding location,
+                                     List<PhysicalInventoryActionCorrelator.Transfer> transfers) {
+        Optional<ContainerTarget> target = location.currentTarget();
         if (target.isEmpty()) return Refusal.NO_LOCATION;
         if (!DirectStoreActions.anyEnabled(transfers, ContainerTransactionRecordingPolicy::enabled)) {
             return Refusal.POLICY;
@@ -525,7 +777,7 @@ public final class EntityStoreActions {
         ContainerTarget where = target.get();
         String name = player.getGameProfile().getName();
         boolean handed = ActionRecordBatch.collect(manager::tryLogAll, batch -> {
-            for (InventoryTransactionEvidence row : rows(watch.when, player.getUUID(), name, session, transfers,
+            for (InventoryTransactionEvidence row : rows(when, player.getUUID(), name, session, transfers,
                     where, ContainerTransactionRecordingPolicy::enabled)) {
                 batch.addAll(InventoryTransactionNormalizer.toAuditRecords(row, manager.canAcceptAuditWrite()));
             }

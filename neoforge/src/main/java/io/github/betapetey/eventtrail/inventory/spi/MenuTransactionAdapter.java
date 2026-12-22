@@ -6,8 +6,10 @@ import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -72,6 +74,18 @@ public interface MenuTransactionAdapter {
             MenuAdapterContext context, int clickedSlot, ClickType clickType) {
         return Optional.empty();
     }
+
+    /**
+     * The player's own inventory slot of a carried container whose cells this screen also shows beside the machine, or
+     * -1. What it holds in its CONTAINER component is then counted as the player's, not as part of that one item.
+     */
+    default int shownPlayerContainerSlot(MenuAdapterContext context) { return -1; }
+
+    /** What the machine's cells hold besides items (fluids), summed per kind under the mod's own keys. */
+    default Map<Object, Long> heldFluids(MenuAdapterContext context) { return Map.of(); }
+
+    /** What one carried container holds, under the keys of {@link #heldFluids}, as the mod reads it to pour. */
+    default Map<Object, Long> containedFluids(ItemStack container) { return Map.of(); }
 
     enum PreviousCustody { DEVICE, PLAYER, CURSOR }
 

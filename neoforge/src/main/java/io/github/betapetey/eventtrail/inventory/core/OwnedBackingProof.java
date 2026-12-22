@@ -7,6 +7,7 @@ import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 
 /** Bounded, server-thread-only evidence that a slot exposes an owner's own item cells. */
 public final class OwnedBackingProof {
@@ -63,6 +65,15 @@ public final class OwnedBackingProof {
             "mcjty.rftoolsbase.modules.infuser.blocks.MachineInfuserTileEntity";
     private static final ReferenceQueue<Object> COLLECTED_STORES = new ReferenceQueue<>();
 
+    private static final String REFINED_STORAGE = "com.refinedmods.refinedstorage.common.";
+    static final String INTERFACE_MENU = REFINED_STORAGE + "iface.InterfaceContainerMenu";
+    static final String INTERFACE_OWNER = REFINED_STORAGE + "iface.InterfaceBlockEntity";
+    static final int INTERFACE_EXPORT_CELLS = 9;
+    private static final String RESOURCE_CONTAINER = REFINED_STORAGE + "support.resource.ResourceContainerImpl";
+    private static final String EXPORTED_RESOURCES = REFINED_STORAGE + "iface.ExportedResourcesContainer";
+    private static final String EXPORT_ITEM_VIEW = RESOURCE_CONTAINER + "$1";
+    private static final String ITEM_RESOURCE = REFINED_STORAGE + "support.resource.ItemResource";
+
     record MachineMenuShape(Set<String> menus, Set<String> leaves, Map<String, InventorySlotRole> slotRoles,
             String ghostSlot, String ghostTypeField, Set<String> ghostTypes) {}
 
@@ -77,7 +88,8 @@ public final class OwnedBackingProof {
                     "com.refinedmods.refinedstorage.common.networking.WirelessTransmitterContainerMenu",
                     "com.refinedmods.refinedstorage.common.autocrafting.autocrafter.AutocrafterContainerMenu",
                     "com.refinedmods.refinedstorage.common.security.SecurityManagerContainerMenu",
-                    "com.refinedmods.refinedstorage.common.networking.NetworkTransmitterContainerMenu"),
+                    "com.refinedmods.refinedstorage.common.networking.NetworkTransmitterContainerMenu",
+                    INTERFACE_MENU),
             Set.of(
                     "com.refinedmods.refinedstorage.common.storage.DiskInventory",
                     "com.refinedmods.refinedstorage.common.upgrade.UpgradeContainer",
@@ -150,6 +162,33 @@ public final class OwnedBackingProof {
 
     private OwnedBackingProof() {}
 
+    static final String SUPPLEMENTARIES_CANNON_MENU =
+            "net.mehvahdjukaar.supplementaries.common.inventories.CannonContainerMenu";
+    static final String SUPPLEMENTARIES_CANNON_SLOT =
+            "net.mehvahdjukaar.supplementaries.common.inventories.DelegatingSlot";
+
+    /**
+     * The Cannon Boat exposes the same two-cell list through its retained tile; the reverse frame
+     * distinguishes the detached delegate from a placed tile or the detached tile of another boat.
+     */
+    static Leaf cannonBoatLeaf(Entity owner, AbstractContainerMenu menu) throws ReflectiveOperationException {
+        String classes = "net.mehvahdjukaar.supplementaries.common.";
+        if (!owner.getClass().getName().equals(classes + "entities.CannonBoatEntity")
+                || !(owner instanceof ContainerEntity vehicle) || vehicle.getLootTable() != null) return null;
+        Object delegate = readMachineMenuField(owner.getClass(), "cannon", owner);
+        if (!(delegate instanceof Container cannon)
+                || !delegate.getClass().getName().equals(classes + "block.tiles.CannonBlockTile")
+                || readMachineMenuField(menu.getClass(), "cannon", menu) != delegate) return null;
+        Object frame = readMachineMenuField(delegate.getClass(), "referenceFrame", delegate);
+        if (frame == null || !frame.getClass().getName().equals(classes + "block.cannon.BoatReferenceFrame")
+                || readMachineMenuField(frame.getClass(), "boat", frame) != owner) return null;
+
+        NonNullList<ItemStack> contents = vehicle.getItemStacks();
+        if (contents == null || contents.size() != 2 || cannon.getContainerSize() != 2
+                || cannon.getItem(0) != contents.get(0) || cannon.getItem(1) != contents.get(1)) return null;
+        return new Leaf(cannon, Kind.CONTAINER, 2, owner, contents);
+    }
+
     public enum Kind { HANDLER, CONTAINER }
 
     public enum Refusal {
@@ -157,8 +196,14 @@ public final class OwnedBackingProof {
         LIMIT, SHARED_LEAF, READ_FAILED
     }
 
-    public record Leaf(Object identity, Kind kind, int size, Object owner, Object contentsIdentity) {
+    public record Leaf(Object identity, Kind kind, int size, Object owner, Object contentsIdentity,
+                       IntFunction<ItemStack> itemReader) {
+        public Leaf(Object identity, Kind kind, int size, Object owner, Object contentsIdentity) {
+            this(identity, kind, size, owner, contentsIdentity, null);
+        }
+
         public ItemStack read(int cell) {
+            if (itemReader != null) return itemReader.apply(cell);
             return kind == Kind.HANDLER ? ((IItemHandler) identity).getStackInSlot(cell)
                     : ((Container) identity).getItem(cell);
         }
@@ -174,8 +219,8 @@ public final class OwnedBackingProof {
     }
 
     public static Result prove(BlockEntity owner, Object store, Consumer<Throwable> failureReporter) {
-        return new Inspection(owner, failureReporter, null, null, Field::get, null, false, kitchenOwner(owner))
-                .prove(store);
+        return new Inspection(owner, failureReporter, null, null, Field::get, null, false, false,
+                kitchenOwner(owner)).prove(store);
     }
 
     static String kitchenOwner(BlockEntity owner) {
@@ -185,6 +230,8 @@ public final class OwnedBackingProof {
             case KITCHEN + "block.entity.CabinetBlockEntity" -> "Cabinet";
             case KITCHEN + "block.entity.FridgeBlockEntity" -> "Fridge";
             case KITCHEN + "block.entity.OvenBlockEntity" -> "Oven";
+            case KITCHEN + "block.entity.FruitBasketBlockEntity" -> "FruitBasket";
+            case KITCHEN + "block.entity.SpiceRackBlockEntity" -> "SpiceRack";
             default -> null;
         };
     }
@@ -220,15 +267,20 @@ public final class OwnedBackingProof {
     }
 
     static Inspection blockProof(BlockEntity owner, Consumer<Throwable> reporter, OwnerFieldReader reader) {
-        return new Inspection(owner, reporter, null, null, reader, null, false);
+        return new Inspection(owner, reporter, null, null, reader, null, false, false);
     }
 
     static Inspection machineMenuProof(BlockEntity owner, MachineMenuShape shape, Consumer<Throwable> reporter) {
-        return new Inspection(owner, reporter, null, null, Field::get, shape, false);
+        return machineMenuProof(owner, shape, reporter, false);
+    }
+
+    static Inspection machineMenuProof(BlockEntity owner, MachineMenuShape shape, Consumer<Throwable> reporter,
+            boolean interfaceMenu) {
+        return new Inspection(owner, reporter, null, null, Field::get, shape, false, interfaceMenu);
     }
 
     static Inspection securityCraftModuleProof(BlockEntity owner, Consumer<Throwable> reporter) {
-        return new Inspection(owner, reporter, null, null, Field::get, null, true);
+        return new Inspection(owner, reporter, null, null, Field::get, null, true, false);
     }
 
     /**
@@ -433,7 +485,7 @@ public final class OwnedBackingProof {
 
     static Inspection entityProof(Object owner, Container container, Container bodyArmor,
             Consumer<Throwable> reporter) {
-        return new Inspection(owner, reporter, container, bodyArmor, Field::get, null, false);
+        return new Inspection(owner, reporter, container, bodyArmor, Field::get, null, false, false);
     }
 
     static final int CRATE_CART_CELLS = 27;
@@ -481,6 +533,7 @@ public final class OwnedBackingProof {
         private final MachineMenuShape machineShape;
         private final boolean securityCraftModules;
         private final String kitchen;
+        private final boolean interfaceMenu;
         private final Map<Object, Boolean> held = new IdentityHashMap<>();
         private final Map<Object, Result> checked = new IdentityHashMap<>();
         private final Map<Object, List<Cell>> windows = new IdentityHashMap<>();
@@ -489,13 +542,15 @@ public final class OwnedBackingProof {
         private Refusal invalid;
 
         private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer, Container bodyArmor,
-                OwnerFieldReader fieldReader, MachineMenuShape machineShape, boolean securityCraftModules) {
-            this(owner, reporter, entityContainer, bodyArmor, fieldReader, machineShape, securityCraftModules, null);
+                OwnerFieldReader fieldReader, MachineMenuShape machineShape, boolean securityCraftModules,
+                boolean interfaceMenu) {
+            this(owner, reporter, entityContainer, bodyArmor, fieldReader, machineShape, securityCraftModules,
+                    interfaceMenu, null);
         }
 
         private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer, Container bodyArmor,
                 OwnerFieldReader fieldReader, MachineMenuShape machineShape, boolean securityCraftModules,
-                String kitchen) {
+                boolean interfaceMenu, String kitchen) {
             this.owner = owner;
             this.kitchen = kitchen;
             this.reporter = reporter;
@@ -504,6 +559,7 @@ public final class OwnedBackingProof {
             this.fieldReader = fieldReader;
             this.machineShape = machineShape;
             this.securityCraftModules = securityCraftModules;
+            this.interfaceMenu = interfaceMenu;
         }
 
         Result prove(Object store) {
@@ -626,12 +682,18 @@ public final class OwnedBackingProof {
             int size;
             Object contents;
             boolean moduleStore = securityCraftModules && SecurityCraftOwnedScreens.knownModuleStore(value, owner);
-            if (!moduleStore && !held.containsKey(value)) throw new Rejected(Refusal.NO_OWNER_FIELD);
+            boolean conduitStore = machineShape == null && EnderIoConduitStore.isKeptBy(value, owner);
+            if (!moduleStore && !conduitStore && !held.containsKey(value)) throw new Rejected(Refusal.NO_OWNER_FIELD);
             if (value == bodyArmor) {
                 if (!(owner instanceof AbstractHorse horse) || horse.getBodyArmorAccess() != bodyArmor
                         || bodyArmor.getContainerSize() != 1) throw new Rejected(Refusal.UNKNOWN_STORE);
                 // This container reads the horse's BODY equipment cell directly.
                 return new Leaf(value, Kind.CONTAINER, 1, owner, value);
+            }
+            if (interfaceMenu && value.getClass().getName().equals(EXPORT_ITEM_VIEW)) {
+                var leaf = interfaceExportLeaf((BlockEntity) owner, value);
+                registerLeaf(leaf);
+                return leaf;
             }
             if (moduleStore) {
                 kind = Kind.HANDLER;
@@ -661,7 +723,8 @@ public final class OwnedBackingProof {
                 size = ((NonNullList<?>) contents).size();
                 boolean validSize = switch (kitchen) {
                     case "Oven" -> size == 20;
-                    case "Fridge" -> size == 27;
+                    case "Fridge", "FruitBasket" -> size == 27;
+                    case "SpiceRack" -> size == 9;
                     default -> size == 27 || size == 54;
                 };
                 if (!validSize) throw new Rejected(Refusal.INVALID_WINDOW);
@@ -673,7 +736,7 @@ public final class OwnedBackingProof {
                 size = handler.getSlots();
                 contents = readField(ItemStackHandler.class, "stacks", handler);
             } else if (machineShape == null && owner instanceof BlockEntity && value instanceof ItemStackHandler named
-                    && NamedMachineStores.KNOWN.namesStore(named, owner)) {
+                    && (conduitStore || NamedMachineStores.KNOWN.namesStore(named, owner))) {
                 kind = Kind.HANDLER;
                 size = named.getSlots();
                 contents = readField(ItemStackHandler.class, "stacks", named);
@@ -699,17 +762,69 @@ public final class OwnedBackingProof {
             // The plain implementations read this exact list. A subclass can forward to a different inventory.
             if (contents == null || contents.getClass() != NonNullList.class) throw new Rejected(Refusal.UNKNOWN_STORE);
             if (size < 1 || size > MAX_CELLS) throw new Rejected(Refusal.LIMIT);
+            var leaf = new Leaf(value, kind, size, owner, contents);
+            registerLeaf(leaf);
+            return leaf;
+        }
+
+        private void registerLeaf(Leaf leaf) throws Rejected {
+            Object value = leaf.identity();
+            Object contents = leaf.contentsIdentity();
             Object previous = leavesByContents.putIfAbsent(contents, value);
             if (previous != null && previous != value) throw new Rejected(Refusal.SHARED_LEAF);
             if (owner instanceof BlockEntity block) {
                 register(value, value.getClass(), block);
                 if (contents != value) register(contents, value.getClass(), block);
             }
-            return new Leaf(value, kind, size, owner, contents);
         }
     }
 
-    private static boolean hasInheritedMachineContainerReads(Class<?> type) {
+    private static Leaf interfaceExportLeaf(BlockEntity owner, Object value)
+            throws ReflectiveOperationException, Rejected {
+        Class<?> ownerType = owner.getClass();
+        Class<?> viewType = value.getClass();
+        Class<?> adapterType = viewType.getSuperclass();
+        if (!ownerType.getName().equals(INTERFACE_OWNER)
+                || readField(ownerType, "exportedResourcesAsContainer", owner) != value
+                || !adapterType.getName().equals(REFINED_STORAGE + "support.resource.AbstractResourceContainerContainerAdapter")
+                || !(value instanceof Container view)) throw new Rejected(Refusal.UNKNOWN_STORE);
+        Object exported = readField(ownerType, "exportedResources", owner);
+        if (exported == null || !exported.getClass().getName().equals(EXPORTED_RESOURCES)
+                || readField(viewType, "this$0", view) != exported
+                || readField(adapterType, "container", view) != exported) throw new Rejected(Refusal.UNKNOWN_STORE);
+        Class<?> resourceContainer = exported.getClass().getSuperclass();
+        if (!resourceContainer.getName().equals(RESOURCE_CONTAINER)
+                || !(readField(resourceContainer, "slots", exported) instanceof Object[] slots)
+                || slots.length != INTERFACE_EXPORT_CELLS || slots.length != view.getContainerSize()) {
+            throw new Rejected(Refusal.UNKNOWN_STORE);
+        }
+        Class<?> amountType = slots.getClass().getComponentType();
+        if (!amountType.getName().equals("com.refinedmods.refinedstorage.api.resource.ResourceAmount")) {
+            throw new Rejected(Refusal.UNKNOWN_STORE);
+        }
+        Method resource = amountType.getMethod("resource");
+        Method amount = amountType.getMethod("amount");
+        return new Leaf(view, Kind.CONTAINER, slots.length, owner, slots,
+                index -> readInterfaceExportItem(slots[index], resource, amount));
+    }
+
+    private static ItemStack readInterfaceExportItem(Object entry, Method resource, Method amount) {
+        if (entry == null) return ItemStack.EMPTY;
+        try {
+            Object key = resource.invoke(entry);
+            // The native view's ItemStack is a mutable cache. Project only a stored ItemResource and its amount.
+            if (key == null || !key.getClass().getName().equals(ITEM_RESOURCE)) return ItemStack.EMPTY;
+            long count = (long) amount.invoke(entry);
+            if (count < 1 || count > Integer.MAX_VALUE) {
+                throw new IllegalStateException("Interface item amount is outside the ItemStack range");
+            }
+            return (ItemStack) key.getClass().getMethod("toItemStack", long.class).invoke(key, count);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Could not read the Interface item cell", failure);
+        }
+    }
+
+    static boolean hasInheritedMachineContainerReads(Class<?> type) {
         for (Class<?> at = type; at != SimpleContainer.class; at = at.getSuperclass()) {
             for (Method method : at.getDeclaredMethods()) {
                 if (!Modifier.isStatic(method.getModifiers()) && MACHINE_CONTAINER_READS.contains(method.getName())) {
@@ -761,7 +876,7 @@ public final class OwnedBackingProof {
         }
     }
 
-    private static boolean isLive(BlockEntity owner) {
+    static boolean isLive(BlockEntity owner) {
         Level level = owner.getLevel();
         return level != null && !owner.isRemoved() && level.hasChunkAt(owner.getBlockPos())
                 && level.getBlockEntity(owner.getBlockPos()) == owner;

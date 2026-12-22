@@ -25,6 +25,7 @@
     "FramedSourceHurtMixin",
     "InventoryAddMixin",
     "ItemEntityMixin",
+    "ItemFrameTakeWitnessMixin",
     "IronsEngineCreditMixin",
     "ItemStackConsumeMixin",
     "LastHitProofMixin",

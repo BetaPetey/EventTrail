@@ -2,10 +2,12 @@ package io.github.betapetey.eventtrail.inventory.adapters.waystones;
 
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
+import io.github.betapetey.eventtrail.inventory.spi.MenuAccessTarget;
 import io.github.betapetey.eventtrail.inventory.spi.MenuAdapterContext;
 import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBacking;
 import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
@@ -31,12 +33,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
+import java.util.function.BooleanSupplier;
 
 public final class WaystoneModifierMenuAdapter implements MenuTransactionAdapter {
     public static final String ID = "waystones-21.1.46-modifiers";
     private static final String MOD = "net.blay09.mods.waystones.";
-    private static final String OWNER = MOD + "block.entity.WaystoneBlockEntity";
-    private static final String BASE = OWNER + "Base";
+    private static final String WAYSTONE_OWNER = MOD + "block.entity.WaystoneBlockEntity";
+    private static final String PLATE_OWNER = MOD + "block.entity.WarpPlateBlockEntity";
+    private static final String BASE = WAYSTONE_OWNER + "Base";
+    private static final String WAYSTONE_BLOCK = MOD + "block.WaystoneBlock";
+    private static final String PLATE_BLOCK = MOD + "block.WarpPlateBlock";
     private static final String MENU = MOD + "menu.WaystoneModifierMenu";
     private static final String MODIFIER_SLOT = MOD + "menu.WaystoneModifierSlot";
     private static final String PROVIDER = BASE + "$3";
@@ -74,6 +80,7 @@ public final class WaystoneModifierMenuAdapter implements MenuTransactionAdapter
     @Override public boolean exact() { return true; }
     @Override public boolean usesHandlerBackedView() { return true; }
     @Override public boolean usesIndependentBackingTarget() { return true; }
+    @Override public boolean usesCapturedAccessAuthority() { return true; }
     @Override public ObservationStrategy observationStrategy() { return ObservationStrategy.ACTION_SCOPED_PHYSICAL; }
 
     @Override
@@ -108,13 +115,24 @@ public final class WaystoneModifierMenuAdapter implements MenuTransactionAdapter
     }
 
     @Override
+    public Optional<MenuAccessTarget> resolveContainerAccessTarget(MenuAdapterContext context) {
+        return current(context).map(binding -> new MenuAccessTarget(binding.target(),
+                BuiltInRegistries.BLOCK.getKey(binding.opening.block).toString()));
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureAccessGuard(MenuAdapterContext context) {
+        return current(context).map(binding -> () -> !CommandPresence.inCommand() && binding.current());
+    }
+
+    @Override
     public Optional<MenuPhysicalBacking.Description> describePhysicalBacking(MenuAdapterContext context) {
         return current(context).flatMap(binding -> {
             Container store = binding.opening.store;
             var slots = slots(context, store);
             return slots == null ? Optional.empty() : Optional.of(new MenuPhysicalBacking.Description(binding,
                     List.of(new MenuPhysicalBacking.Backing(store, DEVICE_SLOTS, store::getItem)),
-                    slots, false, List.of(binding.opening.owner)));
+                    slots, true, List.of(binding.opening.owner)));
         });
     }
 
@@ -166,6 +184,13 @@ public final class WaystoneModifierMenuAdapter implements MenuTransactionAdapter
             }
         }
         return slots;
+    }
+
+    private static boolean exactPlacedPair(BlockEntity owner, Block block) {
+        String ownerType = owner.getClass().getName();
+        String blockType = block.getClass().getName();
+        return (WAYSTONE_OWNER.equals(ownerType) && WAYSTONE_BLOCK.equals(blockType))
+                || (PLATE_OWNER.equals(ownerType) && PLATE_BLOCK.equals(blockType));
     }
 
     private static boolean currentServerActor(ServerPlayer player, ServerLevel level) {
@@ -231,7 +256,7 @@ public final class WaystoneModifierMenuAdapter implements MenuTransactionAdapter
                     || !player.isAlive() || !currentServerActor(player, player.serverLevel())) return null;
             Class<?> type = provider.getClass();
             if (!(field(type, "this$0", BASE).get(provider) instanceof BlockEntity owner)
-                    || !OWNER.equals(owner.getClass().getName())) return null;
+                    || !exactPlacedPair(owner, owner.getBlockState().getBlock())) return null;
             Class<?> base = owner.getClass().getSuperclass();
             if (!BASE.equals(base.getName())) return null;
             Field container = field(base, "container", CONTAINER);
@@ -251,7 +276,6 @@ public final class WaystoneModifierMenuAdapter implements MenuTransactionAdapter
                     || !level.hasChunkAt(pos) || owner.getLevel() != level || owner.isRemoved()
                     || level.getBlockEntity(pos) != owner || level.getBlockState(pos).getBlock() != block
                     || owner.getBlockState().getBlock() != block
-                    || !block.getClass().getName().equals(MOD + "block.WaystoneBlock")
                     || !BuiltInRegistries.BLOCK.getKey(block).getNamespace().equals("waystones")
                     || player.distanceToSqr(pos.getCenter()) > 64 || container.get(owner) != store
                     || store.getContainerSize() != DEVICE_SLOTS || !store.stillValid(player)

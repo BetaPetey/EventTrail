@@ -16,6 +16,7 @@ import io.github.betapetey.eventtrail.events.evidence.ExplosionSplitLimits;
 import io.github.betapetey.eventtrail.events.evidence.PlayerBreakAuditSession.MekanismBreak;
 import io.github.betapetey.eventtrail.events.evidence.ScopeBlockEvidenceNormalizer;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkSeedPouchPlantingActions;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -60,10 +61,13 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import io.github.betapetey.eventtrail.events.block.CanonicalBlockStateSnapshot;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ItemContainerContents;
+import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -215,6 +219,9 @@ public final class PlayerActionScopes {
         QuarkPacking quarkPacking;
         QuarkHarvestClick quarkHarvestClick;
         PlayerActionScopeFrame.Key quarkReset;
+        InteractionHand useOnHand;
+        UseOnContext quarkPlantingContext;
+        QuarkSeedPouchPlantingActions quarkPlanting;
         long frameActionCommandCount;
         boolean frameActionInCommand;
         boolean frameDestroyPacket;
@@ -403,12 +410,105 @@ public final class PlayerActionScopes {
         try {
             BlockPos clicked = packet.getHitResult().getBlockPos();
             Scope scope = open(PlayerActionScopeRules.Kind.USE_ON, player, clicked, packet.getHand(), null);
+            if (scope instanceof Open open) open.useOnHand = packet.getHand();
             watchDirectStore(scope, clicked, packet.getHand());
             return scope;
         } catch (Throwable failure) {
             report("open", failure);
             return NOOP;
         }
+    }
+
+
+    /** Brackets the original held stack's mutation, before Quark borrows the hand for its seed copy. */
+    public static InteractionResult observeQuarkPlantingUse(UseOnContext context,
+                                                            Supplier<InteractionResult> original) {
+        // Planting from a Seed Pouch is not tracked yet: only Quark's own call runs, and the click logs what it did before.
+        boolean tracked = false;
+        Open open = active();
+        if (!tracked || open == null || open.frame.kind != PlayerActionScopeRules.Kind.USE_ON) return original.get();
+        if (open.quarkPlantingContext != null) {
+            UseOnContext outer = open.quarkPlantingContext;
+            open.quarkPlantingContext = null;
+            open.frame.suspend();
+            try {
+                return original.get();
+            } finally {
+                open.frame.resume();
+                open.quarkPlantingContext = outer;
+            }
+        }
+        ItemStack pouch = context.getItemInHand();
+        if (open.quarkPlanting != null || open.useOnHand != context.getHand()
+                || !open.frame.isClicked(new PlayerActionScopeFrame.Key(context.getLevel(), context.getClickedPos()))
+                || !quarkPlantingActor(open, context) || open.player.getItemInHand(context.getHand()) != pouch) {
+            return original.get();
+        }
+        var before = QuarkSeedPouchPlantingActions.Contents.read(pouch);
+        if (before == null || before.count() == 0) return original.get();
+        var planting = new QuarkSeedPouchPlantingActions(context.getLevel(), pouch, before,
+                PlayerActionScopeFrame.MAX_TOUCHES);
+        open.quarkPlanting = planting;
+        open.quarkPlantingContext = context;
+        boolean returned = false;
+        try {
+            InteractionResult result = original.get();
+            returned = true;
+            planting.finishUse(open.player.getItemInHand(context.getHand()),
+                    QuarkSeedPouchPlantingActions.Contents.read(pouch));
+            return result;
+        } finally {
+            open.quarkPlantingContext = null;
+            if (!returned) planting.abortUse();
+        }
+    }
+
+    public static void observeQuarkPlantingSeed(UseOnContext context, ItemStack representative) {
+        Open open = active();
+        if (open != null && open.quarkPlantingContext == context
+                && QuarkSeedPouchPlantingActions.isSeed(representative)) open.quarkPlanting.seedRead(representative);
+    }
+
+    public static void observeQuarkPlantingChestDebit(UseOnContext context, int count) {
+        Open open = active();
+        if (open != null && open.quarkPlantingContext == context) open.quarkPlanting.chestDebit(count);
+    }
+
+    /** Only the real-player native call arrives here, with Quark's offset context and the borrowed seed hand. */
+    public static InteractionResult observeQuarkPlantingAttempt(Item item, UseOnContext context,
+                                                                Supplier<InteractionResult> original) {
+        Open open = active();
+        ItemStack seed = context.getItemInHand();
+        if (open == null || open.quarkPlantingContext == null || !(item instanceof BlockItem blockItem)
+                || context.getPlayer() != open.player || context.getLevel() != open.frame.clickedLevel
+                || context.getHand() != open.useOnHand || open.player.getItemInHand(context.getHand()) != seed
+                || !open.quarkPlanting.hasSeed()) return original.get();
+        var planting = open.quarkPlanting;
+        BlockPos target = new BlockPlaceContext(context).getClickedPos();
+        var attempt = planting.beginAttempt(target,
+                planting.usesSeed(seed) && quarkPlantingActor(open, context), CommandEntryCount.count());
+        if (attempt == null) {
+            open.frame.suspend();
+            try {
+                return original.get();
+            } finally {
+                open.frame.resume();
+            }
+        }
+        InteractionResult result = null;
+        try {
+            result = original.get();
+            return result;
+        } finally {
+            planting.endAttempt(attempt, result, open.player.getAbilities().instabuild,
+                    quarkPlantingActor(open, context), CommandEntryCount.count());
+        }
+    }
+
+    private static boolean quarkPlantingActor(Open open, UseOnContext context) {
+        return context.getPlayer() == open.player && context.getLevel() == open.frame.clickedLevel
+                && open.player.level() == context.getLevel() && !open.frame.foreign() && !open.frame.suspended()
+                && !CommandPresence.inCommand() && !externallyMasked(context.getLevel());
     }
 
     @FunctionalInterface
@@ -460,6 +560,26 @@ public final class PlayerActionScopes {
         } finally {
             if (offered) pedestal.endAdd(accepted);
         }
+    }
+
+    /** The game's call of BlockState.attack. */
+    @FunctionalInterface
+    public interface BlockAttack {
+        void attack(BlockState state, Level level, BlockPos position, Player actor);
+    }
+
+    /** Notes that the clicked block's own attack begins, then makes the game's call: always, once, unchanged. */
+    public static void observeBlockAttack(BlockState state, Level level, BlockPos position, Player actor,
+            BlockAttack original) {
+        try {
+            Open open = active();
+            if (open != null && open.directStore != null) {
+                DirectStoreActions.enterBlockAttack(open.directStore, level, position, actor);
+            }
+        } catch (Throwable failure) {
+            report("block attack start", failure);
+        }
+        original.attack(state, level, position, actor);
     }
 
     /** Observes native custody around the server game mode's exact call in the packet's own use scope. */
@@ -1535,26 +1655,65 @@ public final class PlayerActionScopes {
                     || blockHit.getType() != HitResult.Type.BLOCK) {
                 return NOOP;
             }
-            UUID[] launcher = new UUID[1];
-            ServerPlayer[] player = new ServerPlayer[1];
-            Impact impact = impact(
+            return openImpact(projectile, blockHit.getBlockPos(),
                     () -> result instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK,
-                    CommandCreditGuard::active,
                     NeoForgeLaunchEvidence::bracketOpen,
-                    () -> (launcher[0] = NeoForgeLaunchEvidence.launcherOf(projectile)) != null,
-                    () -> projectile instanceof LaunchEvidenceCarrier carrier && carrier.eventtrail$launchDepth() == 0,
-                    () -> ((LaunchEvidenceCarrier) projectile).eventtrail$launchRest() == null,
-                    () -> (player[0] = impactPlayer(projectile.level(), launcher[0])) != null,
-                    () -> {
-                        Entity owner = projectile.getOwner();
-                        return owner == null || owner == player[0];
-                    },
-                    () -> projectile.level() == player[0].serverLevel());
-            if (impact != Impact.OPENS) return NOOP;
-            return openImpact(player[0], blockHit.getBlockPos(), impactDetail(projectile.getType()));
+                    () -> ((LaunchEvidenceCarrier) projectile).eventtrail$launchRest() == null);
         } catch (Throwable failure) {
             report("open", failure);
             return NOOP;
+        }
+    }
+
+    /**
+     * supplementaries#12: work a projectile goes on doing at {@code position} after its block hit returned, in the same
+     * tick or a later one (a rope arrow letting its rope down). The same guards as {@link #openImpact}, with one
+     * difference: the projectile may lie still where it struck, but only its own tick proves it, and not once it has
+     * been moved from there ({@link NeoForgeLaunchEvidence#inOwnProvenTick}). The caller knows the work belongs to the
+     * shot; no other code may use this for a projectile at rest. Never throws.
+     */
+    public static Scope openAfterImpact(Projectile projectile, BlockPos position) {
+        if (projectile == null || position == null) return NOOP;
+        try {
+            return openImpact(projectile, position, () -> true,
+                    () -> NeoForgeLaunchEvidence.inOwnProvenTick(projectile), () -> true);
+        } catch (Throwable failure) {
+            report("open", failure);
+            return NOOP;
+        }
+    }
+
+    private static Scope openImpact(Projectile projectile, BlockPos position, BooleanSupplier blockHit,
+                                    BooleanSupplier bracket, BooleanSupplier moving) {
+        UUID[] launcher = new UUID[1];
+        ServerPlayer[] player = new ServerPlayer[1];
+        Impact impact = impact(blockHit, CommandCreditGuard::active, bracket,
+                () -> (launcher[0] = NeoForgeLaunchEvidence.launcherOf(projectile)) != null,
+                () -> projectile instanceof LaunchEvidenceCarrier carrier && carrier.eventtrail$launchDepth() == 0,
+                moving,
+                () -> (player[0] = impactPlayer(projectile.level(), launcher[0])) != null,
+                () -> {
+                    Entity owner = projectile.getOwner();
+                    return owner == null || owner == player[0];
+                },
+                () -> projectile.level() == player[0].serverLevel());
+        if (impact != Impact.OPENS) return NOOP;
+        return openImpact(player[0], position, impactDetail(projectile.getType()));
+    }
+
+    /**
+     * supplementaries#12: runs one call that works straight down from {@code top}. A rope can hang far below the block
+     * that was hit, so while the call runs an open impact scope also keeps the changes on that line in its own level;
+     * every other change keeps the ordinary reach. Outside an impact scope nothing is different.
+     */
+    public static boolean alongLineDown(BlockPos top, BooleanSupplier original) {
+        Open open = active();
+        if (open == null) return original.getAsBoolean();
+        BlockPos previous = open.frame.lineDownFrom(top);
+        try {
+            return original.getAsBoolean();
+        } finally {
+            open.frame.lineDownFrom(previous);
         }
     }
 
@@ -2363,6 +2522,11 @@ public final class PlayerActionScopes {
             Open open = ACTIVE.get();
             if (open == null || open.closed) return;
             if (!(level instanceof ServerLevel) || position == null) return;
+            if (open.quarkPlanting != null) {
+                open.quarkPlanting.beforeWrite(level, position, level.getBlockState(position), newState,
+                        open.frame.foreign() || open.frame.suspended() || externallyMasked(level),
+                        open.frame.foreign() || CommandCreditGuard.active());
+            }
             PlayerActionScopeFrame.Key key = new PlayerActionScopeFrame.Key(level, position);
             if (key.equals(open.quarkReset)) {
                 if ((open.frame.foreign() || open.frame.suspended() || externallyMasked(level))
@@ -2539,6 +2703,15 @@ public final class PlayerActionScopes {
     /** Whether a scope is open on this thread (graves design r6, 4.1: the sneak frame arms only when none is). */
     static boolean scopeOpenOnThread() {
         return active() != null;
+    }
+
+    /**
+     * The one object of the action scope open on this thread, or null when none is: two reads that give the same object
+     * were made inside the same action ({@link HeldDeath}). A nested action of the same player joins the outermost scope,
+     * so it gives that one's object. It proves no player by itself. Read only.
+     */
+    static Object openScopeIdentity() {
+        return active();
     }
 
     /**
@@ -2726,6 +2899,7 @@ public final class PlayerActionScopes {
     }
 
     static void onEntityJoin(EntityJoinLevelEvent event) {
+        if (event.getEntity() instanceof LivingEntity living) ItemFinish.livingJoined(living, event.getLevel());
         Open open = active();
         if (open == null) return;
         try {
@@ -3007,13 +3181,14 @@ public final class PlayerActionScopes {
                         + " counted, not recorded", plan.liquidLevel());
             }
         }
-        if (plan.rows().isEmpty() && open.taken.isEmpty()) return clickedRow;
+        if (plan.rows().isEmpty() && open.taken.isEmpty() && open.quarkPlanting == null) return clickedRow;
         if (!EventTrailManager.getInstance().admitCapture()) return clickedRow;
 
         long now = System.currentTimeMillis();
         // Review-01 MINOR-9: one group per planned position (a harvest's break and place rows together) and per
         // withdrawal, so the row cap keeps or drops each group whole.
         List<List<AuditRecord>> groups = new ArrayList<>();
+        Set<BlockPos> quarkPlaces = open.quarkPlanting == null ? Set.of() : new HashSet<>();
         List<PlayerActionScopeGains.Vanished> vanished = new ArrayList<>();
         PlayerActionScopeGains.Grant packed = null;
         List<PlayerActionScopeGains.Grant> packedStacks = List.of();
@@ -3024,6 +3199,7 @@ public final class PlayerActionScopes {
             PlayerActionScopeFrame.Touch touch = planned.touch();
             if (touch.minerSide && planned.outcome() == PlayerActionScopeRules.Outcome.BREAK) continue;
             if (placedMinerSide(planned)) continue;
+            if (quarkPlantingRefuses(open, touch.key)) continue;
             Optional<AuditLocation> location = location(touch);
             if (location.isEmpty() || !(touch.preimage instanceof BlockAuditPreimage preimage)) {
                 LOCATION_WITHHELD.increment();
@@ -3081,6 +3257,10 @@ public final class PlayerActionScopes {
                         now)));
                 default -> { }
             }
+            if (open.quarkPlanting != null && level == frame.clickedLevel && groups.size() > groupsBefore
+                    && (planned.outcome() == PlayerActionScopeRules.Outcome.PLACE
+                            || planned.outcome() == PlayerActionScopeRules.Outcome.SWAP)
+                    && open.quarkPlanting.committed(position, level::getBlockState)) quarkPlaces.add(position);
             if (rowPositions != null && groups.size() > groupsBefore) {
                 for (AuditRecord row : groups.getLast()) rowPositions.put(row, position);
             }
@@ -3089,6 +3269,7 @@ public final class PlayerActionScopes {
                 ? PlayerActionScopeGains.reservePackedReceipt(gains, packed.sample()) : gains;
         groups.addAll(withdrawals(open, vanished, looseGains, packedStacks, packed, now));
         groups.addAll(directPickups(open, plan, vanished, looseGains, now));
+        if (open.quarkPlanting != null) groups.add(quarkPlantingWithdrawal(open, quarkPlaces, now));
         if (open.infinityDrillBreak && open.ticket == null) {
             publishDrillBreak(groups);
             return clickedRow;
@@ -3305,6 +3486,47 @@ public final class PlayerActionScopes {
         List<ItemStack> stacks = new ArrayList<>();
         for (Object content : contents) if (content instanceof ItemStack stack) stacks.add(stack);
         return stacks;
+    }
+
+    private static boolean quarkPlantingRefuses(Open open, PlayerActionScopeFrame.Key key) {
+        return open.quarkPlanting != null && key.level() == open.frame.clickedLevel
+                && !quarkPlantingRowAllowed(open.quarkPlanting, key.position());
+    }
+
+    static boolean quarkPlantingRowAllowed(QuarkSeedPouchPlantingActions planting, BlockPos position) {
+        return !planting.refuses(position);
+    }
+
+    private static List<AuditRecord> quarkPlantingWithdrawal(Open open, Set<BlockPos> placements, long now) {
+        if (open.quarkPlanting == null || !withdrawalsEnabled() || open.player.level() != open.frame.clickedLevel) {
+            return List.of();
+        }
+        var planting = open.quarkPlanting;
+        var debit = planting.debit(open.player.getItemInHand(open.useOnHand),
+                QuarkSeedPouchPlantingActions.Contents.read(planting.pouch()), open.player.level()::getBlockState,
+                pos -> placements.contains(pos)
+                        || open.frame.owns(new PlayerActionScopeFrame.Key(open.frame.clickedLevel, pos)));
+        if (debit == null) return List.of();
+        long sessionId = NEXT_SESSION.incrementAndGet();
+        if (sessionId <= 0L) return List.of();
+        return quarkPlantingWithdrawal(debit, now, sessionId, open.playerId, open.playerName,
+                open.player.level().dimension().location(), open.frame.clicked, open.useOnHand,
+                DisplayNameResolver.itemContainerLabel(planting.pouch()),
+                EventTrailManager.getInstance().canAcceptAuditWrite());
+    }
+
+    static List<AuditRecord> quarkPlantingWithdrawal(QuarkSeedPouchPlantingActions.Debit debit, long now,
+                                                     long sessionId, UUID playerId, String playerName,
+                                                     ResourceLocation dimension, BlockPos clicked,
+                                                     InteractionHand hand, String label,
+                                                     boolean captureMetadata) {
+        ContainerTarget target = ContainerTarget.block(dimension.toString(), clicked, label,
+                BackingContextKind.ITEM_BOUND, "quark:seed-pouch:" + playerId + ":" + hand.name());
+        InventoryTransactionEvidence evidence = new InventoryTransactionEvidence(now, playerId, playerName,
+                false, sessionId, 1L, TransactionDirection.WITHDRAWAL, InventoryItemIdentity.of(debit.seed()),
+                debit.count(), target, PROVIDER_ID, EvidenceKind.AUTHORITATIVE_MOD_OPERATION,
+                InventorySlotRole.STORAGE);
+        return InventoryTransactionNormalizer.toAuditRecords(evidence, captureMetadata);
     }
 
     /** One group of rows per granted withdrawal (review-01 MINOR-9: the cap keeps or drops each grant whole). */

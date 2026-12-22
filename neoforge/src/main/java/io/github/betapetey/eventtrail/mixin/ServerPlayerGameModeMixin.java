@@ -38,7 +38,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
-/** Observes committed player breaks and Turbine Rotor item use at their native boundaries. */
+/** Observes committed player breaks, a block's own attack and Turbine Rotor item use at their native boundaries. */
 @Mixin(ServerPlayerGameMode.class)
 abstract class ServerPlayerGameModeMixin {
     @Unique
@@ -58,6 +58,23 @@ abstract class ServerPlayerGameModeMixin {
     private AuditBlockLocations.Frame eventtrail$breakFrame;
     @Unique
     private MekanismBreak eventtrail$mekanismBreak;
+
+    /** The one place the game runs a clicked block's own attack, after every left-click listener. */
+    @WrapOperation(
+            method = "handleBlockBreakAction(Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action;"
+                    + "Lnet/minecraft/core/Direction;II)V",
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/world/level/block/state/BlockState;attack"
+                            + "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;"
+                            + "Lnet/minecraft/world/entity/player/Player;)V"),
+            require = 1,
+            expect = 1,
+            allow = 1)
+    private void eventtrail$observeBlockAttack(BlockState state, Level level, BlockPos position, Player player,
+            Operation<Void> original) {
+        PlayerActionScopes.observeBlockAttack(state, level, position, player, original::call);
+    }
 
     @WrapOperation(
             method = "useItemOn(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;"

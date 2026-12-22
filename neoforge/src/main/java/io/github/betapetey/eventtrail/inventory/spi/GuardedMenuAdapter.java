@@ -529,6 +529,21 @@ public final class GuardedMenuAdapter implements MenuTransactionAdapter {
         return guarded("menu additionalObservedSlots", delegate -> delegate.additionalObservedSlots(context), null);
     }
 
+    @Override
+    public int shownPlayerContainerSlot(MenuAdapterContext context) {
+        return guarded("menu shownPlayerContainerSlot", delegate -> delegate.shownPlayerContainerSlot(context), -1);
+    }
+
+    @Override
+    public Map<Object, Long> heldFluids(MenuAdapterContext context) {
+        return guarded("menu heldFluids", delegate -> delegate.heldFluids(context), Map.of());
+    }
+
+    @Override
+    public Map<Object, Long> containedFluids(ItemStack container) {
+        return guarded("menu containedFluids", delegate -> delegate.containedFluids(container), Map.of());
+    }
+
     private <T> T guarded(String site, Function<MenuTransactionAdapter, T> work, T skipped) {
         Built current = built;
         if (current == null || switchedOff()) return skipped;

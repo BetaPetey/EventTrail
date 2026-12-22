@@ -2,8 +2,12 @@ package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
@@ -11,8 +15,10 @@ import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.decoration.GlowItemFrame;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.wrapper.InvWrapper;
@@ -48,6 +54,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *     <li>Cooking for Blockheads' verified Balm backing, with the Oven's five exact views read once as
  *     the full owned store.</li>
  *     <li>Cyclic 1.14.2's verified Ender Shelf handler: its exact owner, bound inventory, four fields and five slots.</li>
+ *     <li>Brandon's Core's verified {@code TileItemStackHandler}, bound to the owner by its own final field.</li>
  *     <li>unproven views: the block entity itself when it is a {@link Container}, and every other
  *     {@link IItemHandler} or {@link Container} field. They are read only to see whether they changed.</li>
  * </ul>
@@ -109,6 +116,7 @@ final class DirectStoreSources {
     private static final Set<String> HANDLER_READS = Set.of("getStackInSlot", "getSlots", "setStackInSlot");
     private static final Set<String> CONTAINER_READS = Set.of("getItem", "getContainerSize", "setItem", "getItems");
 
+    private static final String BRANDONS_STORE = "com.brandon3055.brandonscore.inventory.TileItemStackHandler";
     private static final String KITCHEN_ENTITY = "net.blay09.mods.cookingforblockheads.block.entity.";
     private static final String NEST_BLOCK = "net.blay09.mods.farmingforblockheads.block.ChickenNestBlock";
     private static final String NEST_HOLDER = "net.blay09.mods.farmingforblockheads.block.entity.ChickenNestBlockEntity";
@@ -298,6 +306,83 @@ final class DirectStoreSources {
     }
 
     /**
+     * What a block shows through its item handler, and how many of each item id the block entity's own saved data holds:
+     * by the item's own count, and by the count written beside the item (a drawer saves one item and a number).
+     */
+    record HandlerStore(Reading contents, Map<String, long[]> saved) {
+        private static final long[] NONE = new long[2];
+
+        /**
+         * Whether the block's own saved data gained and lost exactly the items its handler did. A handler alone does not
+         * say whose items it shows: a controller's shows its whole network's, which the controller does not save.
+         */
+        boolean ownItemsMoved(HandlerStore after) {
+            Map<String, Long> moved = new HashMap<>();
+            totals(contents).forEach((item, count) -> moved.merge(item.registryId(), -count, Math::addExact));
+            totals(after.contents).forEach((item, count) -> moved.merge(item.registryId(), count, Math::addExact));
+            moved.values().removeIf(count -> count == 0);
+            for (Map.Entry<String, Long> change : moved.entrySet()) {
+                long[] was = saved.getOrDefault(change.getKey(), NONE);
+                long[] now = after.saved.getOrDefault(change.getKey(), NONE);
+                if (now[0] - was[0] != change.getValue() && now[1] - was[1] != change.getValue()) return false;
+            }
+            return !moved.isEmpty();
+        }
+    }
+
+    /**
+     * The clicked block's NeoForge item handler, the view a pipe has, for a block whose items sit in no field this class
+     * can read (a drawer's count is a plain number inside the mod's own object). Null when there is none, it is too
+     * large, or a loot table is still to roll.
+     */
+    static HandlerStore handlerStore(Level level, BlockPos position, BlockEntity holder) throws Unreadable {
+        IItemHandler handler = level.getCapability(Capabilities.ItemHandler.BLOCK, position, holder.getBlockState(),
+                holder, null);
+        if (handler == null || handler.getSlots() > MAX_SLOTS || lootBehind(handler)) return null;
+        Map<String, long[]> saved = new HashMap<>();
+        CompoundTag data = holder.saveWithoutMetadata(level.registryAccess());
+        savedItems(data, null, saved, savedPicture(data));
+        return new HandlerStore(readHandler(handler, false), saved);
+    }
+
+    /**
+     * The picture on a Sophisticated Storage block's front, saved beside its items: one copy of each item shown, gone when
+     * its slot is empty. It is no item in the block. Only this one place in the data; any other field of that name counts.
+     * The same for Storage Drawers' Compacting Drawers: one of each form beside one number for all of them, so the first
+     * item in would look like that one. An ordinary drawer saves a list there, each item with its own number.
+     */
+    private static Tag savedPicture(CompoundTag data) {
+        if (data.get("Drawers") instanceof CompoundTag pool) return pool.get("Items");
+        return data.get("storageWrapper") instanceof CompoundTag wrapper ? wrapper.get("renderInfo") : null;
+    }
+
+    /** The names a saved item count goes by; any other number (a use counter, a timer) proves nothing. */
+    private static final List<String> SAVED_COUNT_NAMES = List.of("count", "Count", "amount", "Amount", "amt");
+
+    /**
+     * Adds every saved item below {@code tag} but not below {@code picture}; {@code beside} is the count of the compound
+     * around it, or null.
+     */
+    private static void savedItems(Tag tag, Long beside, Map<String, long[]> saved, Tag picture) {
+        if (tag == picture) return;
+        if (tag instanceof ListTag list) {
+            for (Tag element : list) savedItems(element, null, saved, picture);
+        } else if (tag instanceof CompoundTag compound) {
+            Long count = null;
+            for (String name : SAVED_COUNT_NAMES) {
+                if (count == null && compound.contains(name, Tag.TAG_ANY_NUMERIC)) count = compound.getLong(name);
+            }
+            if (compound.contains("id", Tag.TAG_STRING)) {
+                long own = count == null ? 1 : count;
+                long[] amounts = saved.computeIfAbsent(compound.getString("id"), id -> new long[2]);
+                amounts[0] += own;
+                amounts[1] += beside == null ? own : beside;
+            }
+            for (String key : compound.getAllKeys()) savedItems(compound.get(key), count, saved, picture);
+        }
+    }
+
+    /**
      * A loot table still to roll behind {@code value}: a {@link RandomizableContainer}, or an {@link InvWrapper} or
      * {@link SidedInvWrapper} over one. Reading it would roll the loot with no player and change the game, so it is
      * never read (the plan's loot-table refusal, as DirectPhysicalHandlerResolver's). A wrapper whose container cannot
@@ -418,7 +503,26 @@ final class DirectStoreSources {
 
     /** An owned leaf {@link ItemStackHandler}: a proven subclass bound to the owner (see the class comment). */
     static boolean ownedHandler(Object owner, Object value) {
-        return value instanceof ItemStackHandler && leafOwned(owner, value, ItemStackHandler.class, HANDLER_READS);
+        return value instanceof ItemStackHandler && (leafOwned(owner, value, ItemStackHandler.class, HANDLER_READS)
+                || brandonsCoreStore(owner, value));
+    }
+
+    /**
+     * Brandon's Core 3.2.1.309's one item store (Draconic Evolution's pedestal, injector and placed items). Its slot
+     * checks and its copy of the previous stack are no plain values, but neither changes what the slots read: exactly
+     * this class, directly over {@link ItemStackHandler} with its slot reads and setter inherited, whose own final
+     * {@code tile} is the owner.
+     */
+    private static boolean brandonsCoreStore(Object owner, Object value) {
+        Class<?> type = value.getClass();
+        if (owner == null || !type.getName().equals(BRANDONS_STORE) || type.getSuperclass() != ItemStackHandler.class
+                || !readsUnchanged(type, ItemStackHandler.class, HANDLER_READS)) return false;
+        try {
+            Field tile = privateFinalField(type, "tile");
+            return tile.getType() == BlockEntity.class && tile.get(value) == owner;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
     }
 
     /** An owned leaf {@link SimpleContainer}: a proven bound subclass, or every listener the owner. */

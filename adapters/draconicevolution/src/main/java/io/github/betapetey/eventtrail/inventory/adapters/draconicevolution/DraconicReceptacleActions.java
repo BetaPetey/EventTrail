@@ -9,6 +9,7 @@ import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.CreativeSkips;
 import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.events.platform.PlayerActionScopes;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
@@ -42,6 +43,7 @@ import net.neoforged.neoforge.items.IItemHandlerModifiable;
 import java.lang.StackWalker.StackFrame;
 import java.lang.reflect.Modifier;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Evidence collected around the native helper, before the tile does its subsequent link work. */
@@ -87,6 +89,8 @@ public final class DraconicReceptacleActions {
     private final long when = System.currentTimeMillis();
     private boolean invalid;
     private ItemEntity remainder;
+    /** What the game itself deleted for the actor inside the native call: creative, and no room. */
+    private Map<InventoryItemIdentity, Long> discarded = Map.of();
 
     private DraconicReceptacleActions(BlockEntity tile, IItemHandlerModifiable handler, ServerLevel level, BlockPos position,
                     Block block, AuditBlockLocations.Frame location, ServerPlayer actor, ItemStack source) {
@@ -130,8 +134,9 @@ public final class DraconicReceptacleActions {
             return;
         }
         ACTIVE.set(custody);
-        try {
+        try (var skips = CreativeSkips.open(custody.actor)) {
             original.call();
+            custody.discarded = skips.changes();
         } finally {
             ACTIVE.remove();
         }
@@ -145,8 +150,13 @@ public final class DraconicReceptacleActions {
                 || !TILE.equals(tile.getClass().getName()) || !level.hasChunkAt(clicked)
                 || !sameStore(level, clicked, tile, handler)) return null;
         Block block = level.getBlockState(clicked).getBlock();
-        if (!BLOCK_ID.equals(BuiltInRegistries.BLOCK.getKey(block))
-                || PlayerActionScopes.useOnPlayerAt(level, clicked) != actor) return null;
+        if (!BLOCK_ID.equals(BuiltInRegistries.BLOCK.getKey(block))) return null;
+        if (CommandPresence.inCommand()) {
+            // A command's move is nobody's: the general by-hand rule, which can read this store too, stays out as well.
+            DirectStoreClaims.claimForAction(level, clicked);
+            return null;
+        }
+        if (PlayerActionScopes.useOnPlayerAt(level, clicked) != actor) return null;
         DirectStoreClaims.claimForAction(level, clicked);
         ItemStack source = handler.getStackInSlot(0);
         TransactionDirection direction = source.isEmpty() ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL;
@@ -206,6 +216,12 @@ public final class DraconicReceptacleActions {
         }
         int received = inventoryReceipt();
         int left = source.getCount();
+        // Creative with no room: the game deleted the rest, noted by its own hook for this player. The block gave it all.
+        if (received >= 0 && received < stored.getCount() && left == 0 && remainder == null && discarded.equals(
+                Map.of(InventoryItemIdentity.of(stored), (long) stored.getCount() - received))) {
+            record(stored, stored.getCount());
+            return;
+        }
         if (received < 0 || left > stored.getCount() || received != stored.getCount() - left) {
             gap("Dislocator Receptacle inventory receipt did not balance");
             return;

@@ -1,7 +1,9 @@
 package io.github.betapetey.eventtrail.inventory.adapters.ae2;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import appeng.api.inventories.ISegmentedInventory;
@@ -11,6 +13,9 @@ import appeng.api.stacks.GenericStack;
 import appeng.api.upgrades.IUpgradeableObject;
 import appeng.blockentity.AEBaseInvBlockEntity;
 import appeng.blockentity.crafting.MolecularAssemblerBlockEntity;
+import appeng.blockentity.misc.InterfaceBlockEntity;
+import appeng.blockentity.storage.DriveBlockEntity;
+import appeng.blockentity.storage.MEChestBlockEntity;
 import appeng.helpers.InterfaceLogicHost;
 import appeng.helpers.externalstorage.GenericStackInv;
 import appeng.helpers.patternprovider.PatternProviderLogicHost;
@@ -24,6 +29,7 @@ import appeng.menu.implementations.IOBusMenu;
 import appeng.menu.implementations.IOPortMenu;
 import appeng.menu.implementations.InscriberMenu;
 import appeng.menu.implementations.InterfaceMenu;
+import appeng.menu.implementations.MEChestMenu;
 import appeng.menu.implementations.MolecularAssemblerMenu;
 import appeng.menu.implementations.PatternProviderMenu;
 import appeng.menu.implementations.QNBMenu;
@@ -33,7 +39,9 @@ import appeng.menu.implementations.StorageBusMenu;
 import appeng.menu.implementations.VibrationChamberMenu;
 import appeng.menu.slot.AppEngSlot;
 import appeng.menu.slot.FakeSlot;
+import appeng.menu.slot.RestrictedInputSlot;
 import appeng.parts.AEBasePart;
+import appeng.parts.misc.InterfacePart;
 import appeng.util.ConfigMenuInventory;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
@@ -53,24 +61,29 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
 /**
- * Physical click backing for the Interface, Pattern Provider, Drive, Sky Chest, IO Port,
+ * Physical click backing for the Interface, Pattern Provider, ME Drive, ME Chest, Sky Chest, IO Port,
  * Inscriber, Condenser, Vibration Chamber, Molecular Assembler, Quantum Network Bridge,
  * Spatial IO Port, import and export buses, Storage Bus, and Formation Plane screens.
- * Registration follows in part r2.
+ * The tracker admits only AE2's own Interface, ME Drive and ME Chest cell screens, each proven whole below.
  *
  * <p>{@link Ae2MachineMenuProof} checks custody. This adapter maps each physical slot to its
  * inventory (or the config wrapper's delegate) and the container slot index. Ae2MachineMenuProofTest
  * pins that mapping on the comment-stripped source: the open-menu check comes first, each backed
  * slot's identity and container slot index, and the exact slot-semantic table, so a change to any of
  * them fails the test. An unplaceable slot suppresses the description and counts one shape warning per
- * site (GF-WARNINGS (B48)). Filters, toolbox cells and non-item resources supply no custody.
- * Packet actions outside slot clicks are outside this adapter's scope. Part screens use the cable
- * bus block as the target. Partial inventories fail the shared physical backing validation.
+ * site (GF-WARNINGS (B48)). Filters, toolbox cells and non-item resources supply no device custody; the
+ * toolbox cells are the player's own, inside the network tool named by {@link #shownPlayerContainerSlot}.
+ * Part screens use the cable bus block as the target. Partial inventories fail the shared physical backing
+ * validation.
  */
 public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
+    public static final String ID = "ae2machine-19-physical";
+    /** The ME Chest's screen shows only this cell of its two-cell inventory; cell 0 is its automation input. */
+    private static final int CHEST_CELL = 1;
+
     @Override
     public String adapterId() {
-        return "ae2machine-19-physical";
+        return ID;
     }
 
     @Override
@@ -95,6 +108,7 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         return menu instanceof InterfaceMenu
                 || menu instanceof PatternProviderMenu
                 || menu instanceof DriveMenu
+                || menu instanceof MEChestMenu
                 || menu instanceof SkyChestMenu
                 || menu instanceof IOPortMenu
                 || menu instanceof InscriberMenu
@@ -125,6 +139,12 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         for (Slot slot : menu.slots) {
             views.add(view(menu, slot, playerInventory, owned));
         }
+        Class<?> screen = menu.getClass();
+        if (screen == InterfaceMenu.class && !proveInterfaceCells((InterfaceMenu) menu, context, host, views)
+                || screen == DriveMenu.class && !proveDriveCells(host, views)
+                || screen == MEChestMenu.class && !proveChestCell(host, owned, views)) {
+            return shapeFailed();
+        }
         var description = Ae2MachineMenuProof.describe(blockEntity, owned, views);
         return description.isPresent() ? description : shapeFailed();
     }
@@ -143,6 +163,39 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         BlockEntity blockEntity = hostBlockEntity(menu);
         return MenuPhysicalBlockTarget.fromBlockEntity(
                 blockEntity, context.player().level(), context.player().level().dimension());
+    }
+
+    /**
+     * AE2 shows the first network tool the player carries as toolbox cells beside an Interface, and locks the tool's
+     * own inventory slot, the only slot these screens lock. The cells live in the tool's CONTAINER component.
+     */
+    @Override
+    public int shownPlayerContainerSlot(MenuAdapterContext context) {
+        if (context == null || context.player() == null || !(context.menu() instanceof AEBaseMenu menu)) return -1;
+        int size = context.player().getInventory().getContainerSize();
+        for (int slot = 0; slot < size; slot++) {
+            if (menu.isPlayerInventorySlotLocked(slot)) return slot;
+        }
+        return -1;
+    }
+
+    /** An Interface's stock cells hold fluids beside items; its own screen pours them into and out of a container. */
+    @Override
+    public Map<Object, Long> heldFluids(MenuAdapterContext context) {
+        if (context == null || !(context.menu() instanceof InterfaceMenu menu)) return Map.of();
+        GenericStackInv stock = menu.getHost().getInterfaceLogic().getStorage();
+        Map<Object, Long> held = new HashMap<>();
+        for (int cell = 0; cell < stock.size(); cell++) {
+            GenericStack stack = stock.getStack(cell);
+            if (stack == null || stack.amount() <= 0L || stack.what() instanceof AEItemKey) continue;
+            held.merge(stack.what(), stack.amount(), Long::sum);
+        }
+        return held;
+    }
+
+    @Override
+    public Map<Object, Long> containedFluids(ItemStack container) {
+        return Ae2MenuAdapter.fluidsIn(container);
     }
 
     private static BlockEntity hostBlockEntity(AEBaseMenu menu) {
@@ -214,6 +267,102 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
 
     private static View nonCustody(Slot slot, Kind kind) {
         return new View(slot, kind, null, -1, null);
+    }
+
+    private static boolean proveInterfaceCells(
+            InterfaceMenu menu, MenuAdapterContext context, Object host, List<View> views) {
+        if (menu.getHost() != host || menu.getPlayer() != context.player()
+                || !(host instanceof InterfaceLogicHost interfaceHost)) return false;
+        if (host.getClass() == InterfacePart.class) {
+            InterfacePart part = (InterfacePart) host;
+            if (part.getHost() == null || part.getHost().getPart(part.getSide()) != part) return false;
+        } else if (host.getClass() != InterfaceBlockEntity.class) {
+            return false;
+        }
+        var logic = interfaceHost.getInterfaceLogic();
+        var stock = logic.getStorage();
+        var config = logic.getConfig();
+        InternalInventory upgrades = interfaceHost.getUpgrades();
+        if (stock == null || config == null || upgrades == null || stock == config || stock.size() < 1
+                || stock.size() > views.size() || config.size() > views.size()) return false;
+        boolean[] stockCells = new boolean[stock.size()];
+        boolean[] ghostCells = new boolean[config.size()];
+        boolean[] upgradeCells = new boolean[upgrades.size()];
+        int witnessedStock = 0;
+        int witnessedGhosts = 0;
+        int witnessedUpgrades = 0;
+        for (View view : views) {
+            Slot slot = view.slot();
+            if (view.semantic() == Semantic.STORAGE) {
+                int cell = view.index();
+                if (slot.getClass() != AppEngSlot.class || view.inventory() != stock
+                        || cell < 0 || cell >= stockCells.length || stockCells[cell]) return false;
+                stockCells[cell] = true;
+                witnessedStock++;
+            } else if (view.kind() == Kind.FILTER) {
+                if (slot.getClass() != FakeSlot.class || menu.getSlotSemantic(slot) != SlotSemantics.CONFIG
+                        || !(((FakeSlot) slot).getInventory() instanceof ConfigMenuInventory wrapper)
+                        || wrapper.getDelegate() != config) return false;
+                int cell = ((FakeSlot) slot).getContainerSlot();
+                if (cell < 0 || cell >= ghostCells.length || ghostCells[cell]) return false;
+                ghostCells[cell] = true;
+                witnessedGhosts++;
+            } else if (view.semantic() == Semantic.UPGRADE) {
+                if (!claimCell(view, upgrades, upgradeCells)) return false;
+                witnessedUpgrades++;
+            } else if (view.kind() != Kind.PLAYER && view.kind() != Kind.TOOLBOX) {
+                return false;
+            }
+        }
+        return witnessedStock == stockCells.length && witnessedGhosts == ghostCells.length
+                && witnessedUpgrades == upgradeCells.length;
+    }
+
+    /** AE2's own ME Drive: each of its cells is shown once, beside only the player's slots. */
+    private static boolean proveDriveCells(Object host, List<View> views) {
+        if (host.getClass() != DriveBlockEntity.class) return false;
+        InternalInventory cells = ((DriveBlockEntity) host).getInternalInventory();
+        return cells != null && proveOnlyCells(views, cells, new boolean[cells.size()]) == cells.size();
+    }
+
+    /**
+     * AE2's own ME Chest: its screen shows the storage cell alone. The backing is that one cell, read from the live
+     * inventory, so the automation input beside it is neither shown nor read.
+     */
+    private static boolean proveChestCell(Object host, List<Owned> owned, List<View> views) {
+        if (host.getClass() != MEChestBlockEntity.class) return false;
+        InternalInventory cells = ((MEChestBlockEntity) host).getInternalInventory();
+        boolean[] shown = new boolean[CHEST_CELL + 1];
+        if (cells == null || cells.size() != shown.length
+                || proveOnlyCells(views, cells, shown) != 1 || !shown[CHEST_CELL]) return false;
+        views.replaceAll(view -> view.semantic() == Semantic.STORAGE_CELL
+                ? new View(view.slot(), view.kind(), cells, 0, view.semantic()) : view);
+        owned.clear();
+        owned.add(new Owned(cells, 1, ignored -> cells.getStackInSlot(CHEST_CELL)));
+        return true;
+    }
+
+    /** How many distinct storage cells are shown, or -1 when any other slot than the player's is beside them. */
+    private static int proveOnlyCells(List<View> views, InternalInventory cells, boolean[] shown) {
+        int count = 0;
+        for (View view : views) {
+            if (view.semantic() == Semantic.STORAGE_CELL) {
+                if (!claimCell(view, cells, shown)) return -1;
+                count++;
+            } else if (view.kind() != Kind.PLAYER) {
+                return -1;
+            }
+        }
+        return count;
+    }
+
+    /** One of AE2's own restricted slots over exactly this inventory, for a cell no other slot shows. */
+    private static boolean claimCell(View view, InternalInventory inventory, boolean[] shown) {
+        int cell = view.index();
+        if (view.slot().getClass() != RestrictedInputSlot.class || view.inventory() != inventory
+                || cell < 0 || cell >= shown.length || shown[cell]) return false;
+        shown[cell] = true;
+        return true;
     }
 
     private static Semantic semantic(SlotSemantic semantic) {

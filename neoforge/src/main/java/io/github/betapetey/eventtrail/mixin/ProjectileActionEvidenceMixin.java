@@ -17,6 +17,8 @@ import java.util.UUID;
 abstract class ProjectileActionEvidenceMixin implements ProjectileActionEvidenceCarrier {
     @Unique
     private UUID eventtrail$actionLauncherId;
+    @Unique
+    private UUID eventtrail$realShooterId;
 
     @Inject(
             method = "setOwner(Lnet/minecraft/world/entity/Entity;)V",
@@ -36,5 +38,15 @@ abstract class ProjectileActionEvidenceMixin implements ProjectileActionEvidence
     @Override
     public void eventtrail$setActionLauncherId(UUID launcherId) {
         this.eventtrail$actionLauncherId = launcherId;
+    }
+
+    @Override
+    public UUID eventtrail$getRealShooterId() {
+        return eventtrail$realShooterId;
+    }
+
+    @Override
+    public void eventtrail$setRealShooterId(UUID shooterId) {
+        this.eventtrail$realShooterId = shooterId;
     }
 }

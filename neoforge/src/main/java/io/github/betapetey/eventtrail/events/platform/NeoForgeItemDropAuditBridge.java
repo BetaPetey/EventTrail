@@ -5,6 +5,7 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker.ActionToken;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker.RobitDropRoute;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker.RobitDropScope;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
@@ -13,6 +14,8 @@ import io.github.betapetey.eventtrail.events.evidence.ForcedCloseDropAuditSessio
 import io.github.betapetey.eventtrail.events.evidence.ItemDropAuditSession;
 import io.github.betapetey.eventtrail.events.evidence.ItemDropEvidenceNormalizer;
 import io.github.betapetey.eventtrail.events.evidence.ScopedDropCustody;
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
+import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
@@ -55,6 +58,7 @@ public final class NeoForgeItemDropAuditBridge {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
     private static final ThreadLocal<ActiveOperation> ACTIVE = new ThreadLocal<>();
     private static final ThreadLocal<RollingMillDelivery> MILL_DELIVERY = new ThreadLocal<>();
+    private static final ThreadLocal<CannonBoatThrow> ACTIVE_CANNON_BOAT_THROW = new ThreadLocal<>();
     private static final Boundary INACTIVE = new Boundary(null);
     private static final int TWILIGHT_RESULT_SLOT = 1;
     private static final StackWalker DROP_CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
@@ -62,6 +66,128 @@ public final class NeoForgeItemDropAuditBridge {
     private static final String ROBIT_CRAFTING = ROBIT_MENU_PACKAGE + "CraftingRobitContainer";
 
     private NeoForgeItemDropAuditBridge() {
+    }
+
+    /** Packet-owned native THROW proof, used even when ground drop logging is disabled. */
+    public static CannonBoatThrow beginCannonBoatThrow(
+            ServerPlayer player, AbstractContainerMenu menu, int slot, int button) {
+        CannonBoatThrow enclosing = ACTIVE_CANNON_BOAT_THROW.get();
+        if (enclosing != null) {
+            enclosing.invalid = true;
+            return null;
+        }
+        var proof = new CannonBoatThrow(player, player.serverLevel(), menu, slot, button);
+        ACTIVE_CANNON_BOAT_THROW.set(proof);
+        return proof;
+    }
+
+    /** Observes only the THROW branch's use of the exact result of its native Slot.safeTake. */
+    public static ItemEntity cannonBoatThrow(AbstractContainerMenu menu, int slot, int button,
+            Player player, ItemStack extracted, Supplier<ItemEntity> original) {
+        CannonBoatThrow proof = ACTIVE_CANNON_BOAT_THROW.get();
+        if (proof == null || !proof.matches(menu, slot, button, player)) return original.get();
+        if (proof.seen) {
+            proof.invalid = true;
+            return original.get();
+        }
+        proof.seen = true;
+        proof.nativeStack = extracted;
+        try {
+            if (!extracted.isEmpty()) {
+                proof.item = InventoryItemIdentity.of(extracted);
+                proof.removed = extracted.getCount();
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            proof.invalid = true;
+            logFailure("read native cannon boat extraction", failure);
+        }
+        try {
+            ItemEntity result = original.get();
+            if (proof.nativeObserved && proof.tossDepth == 0 && result == proof.nativeResult) {
+                proof.completed = result;
+            }
+            return result;
+        } finally {
+            proof.nativeStack = null;
+        }
+    }
+
+    /** Consumes the same packet's proof once and rechecks the admitted entity in the live level. */
+    public static Optional<CannonBoatToss> finishCannonBoatThrow(CannonBoatThrow proof, boolean succeeded) {
+        if (proof == null || ACTIVE_CANNON_BOAT_THROW.get() != proof) return Optional.empty();
+        ACTIVE_CANNON_BOAT_THROW.remove();
+        if (!succeeded || proof.invalid || proof.item == null || proof.completed == null) return Optional.empty();
+        try {
+            int admitted = proof.admittedCount(proof.completed);
+            if (admitted == 0 || admitted != proof.admittedAtReturn) return Optional.empty();
+            return Optional.of(new CannonBoatToss(proof.item, proof.removed, admitted));
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("verify admitted cannon boat toss", failure);
+            return Optional.empty();
+        }
+    }
+
+    public record CannonBoatToss(InventoryItemIdentity item, int removedCount, int admittedCount) {}
+
+    public static final class CannonBoatThrow {
+        private final ServerPlayer player;
+        private final ServerLevel level;
+        private final AbstractContainerMenu menu;
+        private final int slot;
+        private final int button;
+        private boolean seen;
+        private boolean invalid;
+        private ItemStack nativeStack;
+        private InventoryItemIdentity item;
+        private int removed;
+        private int tossDepth;
+        private boolean nativeObserved;
+        private ItemEntity nativeResult;
+        private ItemEntity completed;
+        private int admittedAtReturn;
+
+        private CannonBoatThrow(ServerPlayer player, ServerLevel level, AbstractContainerMenu menu, int slot, int button) {
+            this.player = player;
+            this.level = level;
+            this.menu = menu;
+            this.slot = slot;
+            this.button = button;
+        }
+
+        private boolean matches(AbstractContainerMenu actualMenu, int actualSlot, int actualButton, Player actor) {
+            return player == actor && menu == actualMenu && slot == actualSlot && button == actualButton;
+        }
+
+        private void candidate(Player actor, ItemStack stack) {
+            if (nativeStack == null || ++tossDepth != 1) return;
+            if (nativeObserved || actor != player || stack != nativeStack) invalid = true;
+            else nativeObserved = true;
+        }
+
+        private void returned(Player actor, ItemEntity entity) {
+            if (nativeStack == null || tossDepth <= 0) return;
+            if (--tossDepth == 0) {
+                if (actor != player || !nativeObserved) {
+                    invalid = true;
+                    return;
+                }
+                nativeResult = entity;
+                try {
+                    admittedAtReturn = admittedCount(entity);
+                } catch (RuntimeException | LinkageError failure) {
+                    invalid = true;
+                    logFailure("capture admitted cannon boat toss", failure);
+                }
+            }
+        }
+
+        private int admittedCount(ItemEntity entity) {
+            if (item == null || entity == null || entity.level() != level || !entity.isAddedToLevel()
+                    || entity.isRemoved() || level.getEntity(entity.getUUID()) != entity) return 0;
+            ItemStack stack = entity.getItem();
+            return stack != null && !stack.isEmpty() && stack.getCount() <= removed
+                    && item.equals(InventoryItemIdentity.of(stack)) ? stack.getCount() : 0;
+        }
     }
 
     /** Captures the exact selected-stack quantity owned by a Q/drop-all packet. */
@@ -87,6 +213,16 @@ public final class NeoForgeItemDropAuditBridge {
             int slot,
             int button,
             ClickType clickType) {
+        return beginMenuDiscard(player, menu, slot, button, clickType, null);
+    }
+
+    public static Boundary beginMenuDiscard(
+            ServerPlayer player,
+            AbstractContainerMenu menu,
+            int slot,
+            int button,
+            ClickType clickType,
+            ActionToken action) {
         if (player != null && isRobitMenu(menu) && clickType == ClickType.THROW
                 && isExplicitMenuDiscard(menu, slot, button, clickType)
                 && menu.getSlot(slot).container != player.getInventory()) {
@@ -108,9 +244,26 @@ public final class NeoForgeItemDropAuditBridge {
             source = menu.getCarried();
             count = button == 0 ? source.getCount() : 1;
         }
-        return source.isEmpty()
-                ? INACTIVE
-                : beginExplicitDiscard(player, source.copyWithCount(count));
+        if (source.isEmpty()) return INACTIVE;
+        ItemStack expected = source.copyWithCount(count);
+        StockToss stockToss = clickType == ClickType.THROW && action != null
+                ? stockToss(player, menu, slot, action, source, expected) : null;
+        return beginExplicitDiscard(player, expected, stockToss);
+    }
+
+    private static StockToss stockToss(
+            ServerPlayer player, AbstractContainerMenu menu, int slot, ActionToken action,
+            ItemStack source, ItemStack expected) {
+        try {
+            var access = action.machineThrowCell(player, menu, slot);
+            if (access.isEmpty()) return null;
+            ItemStack before = access.orElseThrow().stackReader().get();
+            if (before == null || !ItemStack.matches(before, source)) return null;
+            return new StockToss(menu, slot, action, access.orElseThrow(), before.getCount(), expected);
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("prove the AE2 machine discard cell", failure);
+            return null;
+        }
     }
 
     private static boolean isRobitCrafting(AbstractContainerMenu menu) {
@@ -256,6 +409,13 @@ public final class NeoForgeItemDropAuditBridge {
     private static Boundary beginExplicitDiscard(
             ServerPlayer player,
             ItemStack expectedStack) {
+        return beginExplicitDiscard(player, expectedStack, null);
+    }
+
+    private static Boundary beginExplicitDiscard(
+            ServerPlayer player,
+            ItemStack expectedStack,
+            StockToss stockToss) {
         ActiveOperation existing = ACTIVE.get();
         existing = stepAside(existing);
         if (existing != null) {
@@ -266,11 +426,11 @@ public final class NeoForgeItemDropAuditBridge {
         try {
             if (player == null
                     || !(player.level() instanceof ServerLevel level)
-                    || !level.getServer().isSameThread()
-                    || !EventTrailConfig.TRACK_ITEM_DROPS.get()
-                    || !EventTrailManager.getInstance().admitCapture()) {
+                    || !level.getServer().isSameThread()) {
                 return INACTIVE;
             }
+            boolean logWorldDrop = EventTrailConfig.TRACK_ITEM_DROPS.get();
+            if ((!logWorldDrop && stockToss == null) || !EventTrailManager.getInstance().admitCapture()) return INACTIVE;
 
             Optional<ActorProvenance> actor = NeoForgePlayerProvenance.capture(
                     player,
@@ -285,7 +445,7 @@ public final class NeoForgeItemDropAuditBridge {
                     actor.get(),
                     level.dimension().location(),
                     expectedStack);
-            return activate(new ActiveOperation(player, level, session, null, null));
+            return activate(new ActiveOperation(player, level, session, null, null, stockToss, logWorldDrop));
         } catch (RuntimeException | LinkageError failure) {
             ACTIVE.remove();
             logFailure("begin explicit item discard", failure);
@@ -623,6 +783,8 @@ public final class NeoForgeItemDropAuditBridge {
             }
         }
         UniversalContainerTracker.observeCursorToss(player, candidateStack);
+        CannonBoatThrow boat = ACTIVE_CANNON_BOAT_THROW.get();
+        if (boat != null) boat.candidate(player, candidateStack);
         ActiveOperation operation = ACTIVE.get();
         var take = PlayerActionScopes.activeAmendmentsTake();
         if (take != null) {
@@ -646,8 +808,17 @@ public final class NeoForgeItemDropAuditBridge {
                     candidateActor = null;
                 }
                 operation.closeSession.acceptCandidate(candidateActor, candidateStack);
-            } else {
+            } else if (!CommandPresence.knownInCommand()) {
+                // A toss made while a command runs is the command's own (/give always makes one), so it neither
+                // replaces nor spoils the one item the player throws.
                 operation.session.acceptCandidate(candidateActor, candidateStack);
+                if (operation.stockToss != null && player == operation.player) {
+                    try {
+                        operation.stockToss.observeCandidate(operation.player);
+                    } catch (RuntimeException | LinkageError failure) {
+                        logFailure("read the Interface stock discard cell", failure);
+                    }
+                }
             }
         } catch (RuntimeException | LinkageError failure) {
             operation.abortSession();
@@ -664,6 +835,8 @@ public final class NeoForgeItemDropAuditBridge {
      * writes no drop row either (neither /give's overflow nor its short-lived pickup-animation item).
      */
     public static void observeTossResult(Player player, ItemEntity entity) {
+        CannonBoatThrow boat = ACTIVE_CANNON_BOAT_THROW.get();
+        if (boat != null) boat.returned(player, entity);
         NeoForgeItemPickupAuditBridge.observeCommandToss(entity);
         finishRollingMillToss(player, entity);
         ActiveOperation operation = ACTIVE.get();
@@ -715,9 +888,10 @@ public final class NeoForgeItemDropAuditBridge {
                         scoped.nativeTosses.put(evidenceIndex, null);
                     }
                 }
-            } else {
+            } else if (!CommandPresence.knownInCommand()) {
                 operation.session.observe(
                         observedActor, entityId, dimension, position, admittedStack, admitted);
+                if (operation.stockToss != null && admitted) operation.stockToss.entity = entity;
             }
         } catch (RuntimeException | LinkageError failure) {
             operation.abortSession();
@@ -734,6 +908,8 @@ public final class NeoForgeItemDropAuditBridge {
         finishRollingMillToss(player, null);
         var take = PlayerActionScopes.activeAmendmentsTake();
         if (take != null) take.invalidate();
+        CannonBoatThrow boat = ACTIVE_CANNON_BOAT_THROW.get();
+        if (boat != null) boat.returned(player, null);
         ActiveOperation operation = ACTIVE.get();
         if (operation == null || !operation.forcedClose()) return;
 
@@ -791,16 +967,85 @@ public final class NeoForgeItemDropAuditBridge {
                     operation.level.dimension().location());
 
             ACTIVE.remove();
-            completion.evidence().ifPresent(evidence -> EventTrailManager.getInstance().log(
-                    ItemDropEvidenceNormalizer.toAuditRecord(
-                            evidence,
-                            EventTrailManager.getInstance().canAcceptAuditWrite())));
+            if (operation.stockToss != null) {
+                try {
+                    completion.evidence().ifPresent(evidence -> operation.stockToss.commit(operation, evidence));
+                } catch (RuntimeException | LinkageError failure) {
+                    logFailure("finalize Interface stock discard", failure);
+                }
+            }
+            if (operation.logWorldDrop) {
+                completion.evidence().ifPresent(evidence -> EventTrailManager.getInstance().log(
+                        ItemDropEvidenceNormalizer.toAuditRecord(
+                                evidence,
+                                EventTrailManager.getInstance().canAcceptAuditWrite())));
+            }
         } catch (RuntimeException | LinkageError failure) {
             operation.abortSession();
             logFailure("finalize admitted item discard", failure);
         } finally {
             if (ACTIVE.get() == operation) {
                 ACTIVE.remove();
+            }
+        }
+    }
+
+    /** Takes the completed, native admission only for the tracker action that opened this drop boundary. */
+    public static Optional<StockTossReceipt> takeStockToss(Boundary boundary, ActionToken action) {
+        if (boundary == null || boundary.operation == null) return Optional.empty();
+        StockToss toss = boundary.operation.stockToss;
+        if (toss == null || toss.action != action) return Optional.empty();
+        StockTossReceipt receipt = toss.receipt;
+        toss.receipt = null;
+        return Optional.ofNullable(receipt);
+    }
+
+    public record StockTossReceipt(ItemStack stack, int beforeCount) {
+        public StockTossReceipt {
+            stack = stack.copy();
+        }
+
+        @Override public ItemStack stack() { return stack.copy(); }
+    }
+
+    private static final class StockToss {
+        final AbstractContainerMenu menu;
+        final int slot;
+        final ActionToken action;
+        final MenuSlotAccess cell;
+        final int beforeCount;
+        final ItemStack expected;
+        boolean sawNativeTake;
+        ItemEntity entity;
+        StockTossReceipt receipt;
+
+        StockToss(AbstractContainerMenu menu, int slot, ActionToken action, MenuSlotAccess cell,
+                int beforeCount, ItemStack expected) {
+            this.menu = menu;
+            this.slot = slot;
+            this.action = action;
+            this.cell = cell;
+            this.beforeCount = beforeCount;
+            this.expected = expected.copy();
+        }
+
+        void observeCandidate(ServerPlayer player) {
+            var current = action.machineThrowCell(player, menu, slot);
+            if (current.isEmpty() || current.orElseThrow() != cell) return;
+            ItemStack remaining = cell.stackReader().get();
+            // The native click takes from this cell before entering CommonHooks. A listener's
+            // subsequent matching loss can't supply this pre-toss custody fact.
+            int count = beforeCount - expected.getCount();
+            sawNativeTake = remaining != null && remaining.getCount() == count
+                    && (count == 0 || ItemStack.isSameItemSameComponents(remaining, expected));
+        }
+
+        void commit(ActiveOperation operation, CommittedItemDropEvidence evidence) {
+            if (sawNativeTake && operation.player.containerMenu == menu && entity != null
+                    && entity.level() == operation.level && entity.isAddedToLevel() && !entity.isRemoved()
+                    && operation.level.getEntity(evidence.itemEntityId()) == entity
+                    && ItemStack.matches(expected, evidence.stack()) && ItemStack.matches(expected, entity.getItem())) {
+                receipt = new StockTossReceipt(expected, beforeCount);
             }
         }
     }
@@ -858,6 +1103,11 @@ public final class NeoForgeItemDropAuditBridge {
                     rows.add(new CommittedItemDropEvidence(drop.timestamp(), drop.operationId(), drop.itemEntityId(),
                             drop.actor(), location.dimensionId(), location.position(), drop.stack()));
                 }
+            }
+            if (command && !robit.commandAtEntry && robit.route == RobitDropRoute.THROW
+                    && EventTrailConfig.TRACK_ITEM_DROPS.get()) {
+                // The Robit's part is unproven beside a command, but the thrown item still names itself.
+                rows.add(drop);
             }
         }
         if (!rows.isEmpty() && robit.admitCapture()) rows.forEach(robit::write);
@@ -1043,6 +1293,7 @@ public final class NeoForgeItemDropAuditBridge {
         private final RobitDropScope proof;
         private final boolean genericClose;
         private final long commandEntries;
+        private final boolean commandAtEntry;
         private final Deque<RobitToss> pending = new ArrayDeque<>();
         private final Map<UUID, RobitToss> receipts = new HashMap<>();
         private ItemStack throwAttempt;
@@ -1054,6 +1305,7 @@ public final class NeoForgeItemDropAuditBridge {
             this.proof = proof;
             this.genericClose = genericClose;
             this.commandEntries = commandEntries;
+            this.commandAtEntry = commandAtEntry;
             this.commandObserved = commandAtEntry;
         }
 
@@ -1193,7 +1445,13 @@ public final class NeoForgeItemDropAuditBridge {
             ServerLevel level,
             ItemDropAuditSession session,
             ForcedCloseDropAuditSession closeSession,
-            ForcedCloseIo closeIo) {
+            ForcedCloseIo closeIo,
+            StockToss stockToss,
+            boolean logWorldDrop) {
+        ActiveOperation(ServerPlayer player, ServerLevel level, ItemDropAuditSession session,
+                ForcedCloseDropAuditSession closeSession, ForcedCloseIo closeIo) {
+            this(player, level, session, closeSession, closeIo, null, true);
+        }
         private boolean forcedClose() {
             return closeSession != null;
         }

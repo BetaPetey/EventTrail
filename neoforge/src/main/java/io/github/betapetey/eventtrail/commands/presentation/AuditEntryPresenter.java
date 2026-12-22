@@ -458,7 +458,7 @@ public final class AuditEntryPresenter {
             }
             case TNT_IGNITER -> {
                 parts.add(new RowPart.Joiner(" via "));
-                parts.add(new RowPart.Note("TNT"));
+                parts.add(new RowPart.Note(explosiveCause(projection)));
             }
             default -> { }
         }
@@ -703,9 +703,19 @@ public final class AuditEntryPresenter {
         return switch (projection.provenance()) {
             case PLAYER_PROJECTILE -> " • via "
                     + (projection.mechanism() == null ? "projectile" : projection.mechanism());
-            case TNT_IGNITER -> " • via TNT";
+            case TNT_IGNITER -> " • via " + explosiveCause(projection);
             default -> "";
         };
+    }
+
+    /**
+     * What exploded in a TNT_IGNITER kill: "TNT", or "Guardian Crystal explosion" for the blast of an entity the player's
+     * own hit removed. Only that blast stores a mechanism with no source entity; a TNT row stores the TNT itself.
+     */
+    private static String explosiveCause(EntityEventPayloadCodec.PresentationProjection projection) {
+        if (projection.mechanism() == null || projection.immediateCausePresentation() != null
+                || projection.sourceIdentityUnavailable()) return "TNT";
+        return DisplayNameResolver.entityTypeDisplayName(projection.mechanism()) + " explosion";
     }
 
     private static String appendWeapon(

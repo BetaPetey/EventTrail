@@ -4,8 +4,10 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.github.betapetey.eventtrail.events.evidence.ExplosionAuditSession;
+import io.github.betapetey.eventtrail.events.platform.ExplosionDamageCarrier;
 import io.github.betapetey.eventtrail.events.platform.ExplosionRemovalAudit;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.Level;
@@ -25,16 +27,27 @@ import java.util.function.BiConsumer;
  * publish and the warnings are the shared {@link ExplosionRemovalAudit} code that every mod explosion hook runs too;
  * this mixin keeps only the two wraps, the session field and the rule for a second finalization of the same
  * Explosion.</p>
+ *
+ * <p>It also lends out the explosion's own damage source, read-only ({@link ExplosionDamageCarrier}).</p>
  */
 @Mixin(Explosion.class)
-abstract class ExplosionMixin {
+abstract class ExplosionMixin implements ExplosionDamageCarrier {
     @Shadow
     @Final
     private Level level;
 
+    @Shadow
+    @Final
+    private DamageSource damageSource;
+
     /** Server-thread-owned and restored around an unusual nested finalization. */
     @Unique
     private ExplosionAuditSession eventtrail$activeExplosion;
+
+    @Override
+    public DamageSource eventtrail$blastDamage() {
+        return this.damageSource;
+    }
 
     @WrapMethod(
             method = "finalizeExplosion(Z)V",

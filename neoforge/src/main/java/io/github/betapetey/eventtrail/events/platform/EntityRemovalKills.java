@@ -16,6 +16,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.LivingEntity;
@@ -29,7 +30,9 @@ import net.minecraft.world.phys.Vec3;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -121,6 +124,13 @@ public final class EntityRemovalKills {
         final ItemStack weapon;
         final Set<UUID> diedInFrame = new HashSet<>();
         Pending pending;
+        /**
+         * The affected entities of the last null-source blast in this ATTACK frame that the attack-removal rule gave
+         * this frame's player (NeoForgeLaunchEvidence#onDetonate); each detonate in the frame replaces it.
+         */
+        List<Entity> blast;
+        /** That blast's own damage source, the very object Minecraft hurts its victims with; null when unread. */
+        DamageSource blastDamage;
         boolean closed;
 
         Frame(Kind kind, ServerPlayer player, Entity target, ItemStack weapon) {
@@ -191,6 +201,15 @@ public final class EntityRemovalKills {
         }
     }
 
+    /**
+     * 9141: whether {@code scope} is an open ATTACK frame this class opened for that very call: never the no-op scope
+     * of a refused or nested call (a nested call still sees the outer frame, so this is asked of the scope, never of
+     * the thread's open frame). Read-only; never throws.
+     */
+    public static boolean admitted(Scope scope) {
+        return scope instanceof Frame frame && frame.kind == Kind.ATTACK && !frame.closed;
+    }
+
     private static boolean realPlayer(ServerPlayer player) {
         return !NeoForgePlayerProvenance.isSynthetic(player) && NeoForgePlayerProvenance.isAdmittedPlayer(player);
     }
@@ -246,6 +265,74 @@ public final class EntityRemovalKills {
         } catch (Throwable failure) {
             report("attack removal", failure);
             return null;
+        }
+    }
+
+    /**
+     * Keeps {@code affected} and the blast's own {@code damage} as the blast of this thread's open ATTACK frame when that
+     * frame's player is {@code player}; a null player, list or damage clears it. Called at every vanilla detonate while
+     * such a frame is open. Never throws.
+     */
+    static void keepAttackBlast(ServerPlayer player, List<Entity> affected, DamageSource damage) {
+        if (OPEN.get() == 0) return;
+        try {
+            Frame frame = ACTIVE.get();
+            if (frame == null || frame.closed || frame.kind != Kind.ATTACK) return;
+            frame.blast = null;
+            frame.blastDamage = null;
+            if (player == null || affected == null || damage == null || frame.player != player) return;
+            frame.blastDamage = damage;
+            frame.blast = new ArrayList<>(affected);
+        } catch (Throwable failure) {
+            report("attack blast", failure);
+        }
+    }
+
+    /**
+     * The player of this thread's open, unclosed ATTACK frame when {@code source} is the kept blast's own damage source
+     * (identity) and {@code victim} (identity) is among its affected entities, else null: standing in the blast is not
+     * proof, dying of that blast's damage is. Read-only; never throws.
+     */
+    static ServerPlayer attackBlastPlayer(Entity victim, DamageSource source) {
+        Frame frame = attackBlastFrame(victim, source);
+        return frame == null ? null : frame.player;
+    }
+
+    /**
+     * The entity whose blast that is: the frame's own target, which the player's hit removed (a Guardian Crystal).
+     * Null whenever {@link #attackBlastPlayer} is. Read-only; never throws.
+     */
+    static Entity attackBlastCause(Entity victim, DamageSource source) {
+        Frame frame = attackBlastFrame(victim, source);
+        return frame == null ? null : frame.target;
+    }
+
+    private static Frame attackBlastFrame(Entity victim, DamageSource source) {
+        if (OPEN.get() == 0 || victim == null || source == null) return null;
+        try {
+            Frame frame = ACTIVE.get();
+            if (frame == null || frame.closed || frame.kind != Kind.ATTACK) return null;
+            List<Entity> blast = frame.blast;
+            if (blast == null || frame.blastDamage != source) return null;
+            for (Entity entity : blast) {
+                if (entity == victim) return frame;
+            }
+            return null;
+        } catch (Throwable failure) {
+            report("attack blast", failure);
+            return null;
+        }
+    }
+
+    /** Whether this thread has an open, unclosed ATTACK frame (the detonate's fast check). Never throws. */
+    static boolean attackFrameOpen() {
+        if (OPEN.get() == 0) return false;
+        try {
+            Frame frame = ACTIVE.get();
+            return frame != null && !frame.closed && frame.kind == Kind.ATTACK;
+        } catch (Throwable failure) {
+            report("attack blast", failure);
+            return false;
         }
     }
 

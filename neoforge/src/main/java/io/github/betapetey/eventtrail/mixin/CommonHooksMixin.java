@@ -2,9 +2,12 @@ package io.github.betapetey.eventtrail.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import io.github.betapetey.eventtrail.events.platform.ItemFinish;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlacementAuditBridge;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -12,7 +15,7 @@ import net.minecraft.world.item.context.UseOnContext;
 import net.neoforged.neoforge.common.CommonHooks;
 import org.spongepowered.asm.mixin.Mixin;
 
-/** Verifies final world outcomes for placement and explicit item-discard hooks. */
+/** Verifies final world outcomes for placement and explicit item-discard hooks, and the death event's final answer. */
 @Mixin(value = CommonHooks.class, remap = false)
 abstract class CommonHooksMixin {
     @WrapMethod(
@@ -43,6 +46,24 @@ abstract class CommonHooksMixin {
                 NeoForgeItemDropAuditBridge.observeTossFailure(player);
             }
         }
+    }
+
+    /** Read only: a mob's own copy of die() asks here too, and its cancelled death is no kill ({@link ItemFinish}). */
+    @WrapMethod(
+            method = "onLivingDeath("
+                    + "Lnet/minecraft/world/entity/LivingEntity;"
+                    + "Lnet/minecraft/world/damagesource/DamageSource;)Z",
+            remap = false,
+            require = 1,
+            expect = 1,
+            allow = 1)
+    private static boolean eventtrail$observeDeathDecision(
+            LivingEntity victim,
+            DamageSource source,
+            Operation<Boolean> original) {
+        boolean canceled = original.call(victim, source);
+        ItemFinish.deathDecided(victim, canceled);
+        return canceled;
     }
 
     @WrapMethod(

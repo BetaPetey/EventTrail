@@ -1,6 +1,8 @@
 package io.github.betapetey.eventtrail.inventory.adapters.ae2;
 
+import appeng.api.behaviors.ContainerItemStrategies;
 import appeng.api.parts.IPartHost;
+import appeng.api.stacks.GenericStack;
 import appeng.helpers.WirelessTerminalMenuHost;
 import appeng.items.contents.PortableCellMenuHost;
 import appeng.menu.me.common.MEStorageMenu;
@@ -29,6 +31,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
@@ -79,6 +82,17 @@ public final class Ae2MenuAdapter implements MenuTransactionAdapter {
             return Optional.empty();
         }
         return resolveProvenTarget(context, null);
+    }
+
+    @Override
+    public Map<Object, Long> containedFluids(ItemStack container) {
+        return fluidsIn(container);
+    }
+
+    /** What a bucket or tank holds, as AE2 itself reads it on every screen that pours. */
+    static Map<Object, Long> fluidsIn(ItemStack container) {
+        GenericStack held = ContainerItemStrategies.getContainedStack(container);
+        return held == null ? Map.of() : Map.of(held.what(), held.amount());
     }
 
     @Override

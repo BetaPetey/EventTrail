@@ -60,6 +60,7 @@ public final class CommandPresence {
                 MOD_COMMAND_DEPTH.set(depth);
             }
             depth[0]++;
+            CommandEntryCount.modCommandEntered();
             return true;
         } catch (VirtualMachineError fatal) {
             throw fatal;

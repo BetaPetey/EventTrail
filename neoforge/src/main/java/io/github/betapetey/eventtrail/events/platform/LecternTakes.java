@@ -120,6 +120,8 @@ final class LecternTakes {
      */
     static DirectStoreActions.Watch watchLectern(ServerPlayer player, ServerLevel level, LecternMenu menu,
             LecternBlockEntity lectern, GameType mode, Inventory inventory) {
+        long commandAtBegin = CommandEntryCount.count();
+        boolean commandActiveAtBegin = CommandPresence.inCommand();
         BlockPos pos = lectern.getBlockPos().immutable();
         DirectStoreClaims.Watch claims = DirectStoreClaims.beginWatch(new PlayerActionScopeFrame.Key(level, pos), null);
         if (claims == null) {
@@ -141,7 +143,7 @@ final class LecternTakes {
 
             var watch = new DirectStoreActions.Watch(claims, player, level, pos, lectern, state.getBlock(), mode,
                     inventory, menu, menu.getCarried().copy(), layout, before, playerBefore, ItemStack.EMPTY,
-                    location.get(), pos, null, nativeTarget, false);
+                    location.get(), pos, null, nativeTarget, false, commandAtBegin, commandActiveAtBegin, false, null);
             if (amendmentsMenu(menu)) {
                 ItemStack source = lectern.getBook();
                 if (lectern.getClass() != LecternBlockEntity.class || source != menu.getBook()

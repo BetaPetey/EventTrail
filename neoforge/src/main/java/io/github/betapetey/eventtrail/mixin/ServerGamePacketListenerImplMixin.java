@@ -155,7 +155,8 @@ abstract class ServerGamePacketListenerImplMixin {
         NeoForgeItemDropAuditBridge.Boundary dropBoundary = null;
         try {
             dropBoundary = NeoForgeItemDropAuditBridge.beginMenuDiscard(
-                    serverPlayer, menu, slot, button, clickType);
+                    serverPlayer, menu, slot, button, clickType, token);
+            UniversalContainerTracker.beginCannonBoatClick(token, button);
             original.call(menu, slot, button, clickType, player);
         } catch (Throwable failure) {
             UniversalContainerTracker.menuActionFailed(token);
@@ -169,7 +170,7 @@ abstract class ServerGamePacketListenerImplMixin {
             UniversalContainerTracker.menuActionFailed(token);
             throw failure;
         }
-        UniversalContainerTracker.afterSuccessfulMenuAction(serverPlayer, menu, token);
+        UniversalContainerTracker.afterSuccessfulMenuAction(serverPlayer, menu, dropBoundary, token);
     }
 
     @WrapOperation(
