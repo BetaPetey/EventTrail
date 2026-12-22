@@ -24,6 +24,9 @@ public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter
     public static final String CREATE_SCHEMATIC_TABLE_MENU =
             "com.simibubi.create.content.schematics.table.SchematicTableMenu";
 
+    public static final String MCJTY_GENERIC_CONTAINER = "mcjty.lib.container.GenericContainer";
+    private static final String MCJTY_SPECIFIC_ITEM_SLOT = "mcjty.lib.container.GenericContainer$3";
+
     @Override
     public String adapterId() {
         return "standard-bounded-physical";
@@ -92,8 +95,17 @@ public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter
         return CREATE_SCHEMATICANNON_MENU.equals(name) || CREATE_SCHEMATIC_TABLE_MENU.equals(name);
     }
 
+    public static boolean isMcJtySpecificItemSlot(AbstractContainerMenu menu, Slot slot) {
+        return menu != null && menu.getClass().getName().equals(MCJTY_GENERIC_CONTAINER)
+                && slot != null && slot.getClass().getName().equals(MCJTY_SPECIFIC_ITEM_SLOT)
+                && slot.getClass().getSuperclass() == SlotItemHandler.class;
+    }
+
     public static InventorySlotRole classifyOwnedSlot(AbstractContainerMenu menu, Slot slot, boolean proven) {
         if (slot == null) return InventorySlotRole.UNKNOWN;
+        if (proven && isMcJtySpecificItemSlot(menu, slot)) {
+            return InventorySlotRole.MACHINE_INPUT;
+        }
         // Create's real inputs do not accept the fallback's Stone probe.
         if (proven && isCreateSchematicMenu(menu) && slot instanceof SlotItemHandler
                 && slot.index >= 0 && slot.index < menu.slots.size() && menu.getSlot(slot.index) == slot) {

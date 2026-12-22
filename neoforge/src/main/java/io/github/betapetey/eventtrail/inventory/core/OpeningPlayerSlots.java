@@ -16,13 +16,13 @@ import java.util.Optional;
  * NeoForge's item-handler wrappers (Iron Furnaces builds its player rows this
  * way), so the bounded physical path treats it like a vanilla player slot.
  *
- * <p>Identity only, exact NeoForge classes only. The slot must be exactly
- * {@link SlotItemHandler}; its handler exactly {@link InvWrapper} or
- * {@link PlayerMainInvWrapper}; the wrapped object the very {@link Inventory}
- * the caller names. Anything else (another player's inventory, a block's
- * storage, ender-chest storage or other wrappers) provides no player-slot
- * proof. The pinned XNet Controller's McJtyLib BaseSlot is also recognized
- * over the opening inventory when it carries the Controller owner.</p>
+ * <p>Identity only. The ordinary route requires the exact {@link SlotItemHandler} class over an
+ * exact {@link InvWrapper} or {@link PlayerMainInvWrapper} of the caller's {@link Inventory}.
+ * Anything else (another player's inventory, a block's storage, ender-chest storage or other
+ * wrappers) provides no player-slot proof. Two McJtyLib BaseSlot routes over the opener's exact
+ * InvWrapper are also recognized: the pinned XNet Controller's, when the slot carries the
+ * Controller owner, and the Machine Infuser's current menu, which checks the slot's owner field
+ * and its membership in the opener's menu. The checks read owned fields and use NeoForge getters.</p>
  */
 public final class OpeningPlayerSlots {
     private static final String MCJTY_BASE_SLOT = "mcjty.lib.container.BaseSlot";
@@ -39,17 +39,43 @@ public final class OpeningPlayerSlots {
 
     private OpeningPlayerSlots() {}
 
-    public static boolean isOpeningPlayerSlot(Slot slot, Container openingPlayerInventory) {
-        if (!(slot instanceof SlotItemHandler itemSlot) || !(openingPlayerInventory instanceof Inventory)) {
+    /** The Infuser's player rows use BaseSlot over the opener's exact InvWrapper. */
+    private static boolean isMcJtyOpeningPlayerSlot(Slot slot, Inventory openingPlayerInventory) {
+        if (slot == null || openingPlayerInventory == null
+                || !slot.getClass().getName().equals(MCJTY_BASE_SLOT)
+                || slot.getClass().getSuperclass() != SlotItemHandler.class) return false;
+        IItemHandler handler = ((SlotItemHandler) slot).getItemHandler();
+        return handler != null && handler.getClass() == InvWrapper.class
+                && ((InvWrapper) handler).getInv() == openingPlayerInventory;
+    }
+
+    /** The Infuser's own rows must pass this; the shared test below also accepts plain slots. */
+    static boolean isCurrentInfuserPlayerSlot(Slot slot, Inventory inventory) {
+        if (!isMcJtyOpeningPlayerSlot(slot, inventory) || inventory.player == null) return false;
+        var menu = inventory.player.containerMenu;
+        if (menu == null || slot.index < 0 || slot.index >= menu.slots.size() || menu.slots.get(slot.index) != slot) {
             return false;
         }
+        try {
+            Object owner = OwnedBackingProof.readMachineMenuField(slot.getClass(), "te", slot);
+            return WholeMenuPhysicalTargetResolver.isMcJtyInfuserMenu(menu, owner)
+                    && OwnedBackingProof.readMachineMenuField(menu.getClass(), "be", menu) == owner;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    public static boolean isOpeningPlayerSlot(Slot slot, Container openingPlayerInventory) {
+        if (slot == null || !(openingPlayerInventory instanceof Inventory inventory)) return false;
         if (slot.getClass() != SlotItemHandler.class) {
             Object owner = xnetPlayerSlotOwner(slot);
-            return owner != null && OwnedBackingProof.XNET_CONTROLLER.equals(owner.getClass().getName())
-                    && itemSlot.getItemHandler() instanceof InvWrapper wrapper && wrapper.getClass() == InvWrapper.class
-                    && wrapper.getInv() == openingPlayerInventory;
+            if (owner != null && OwnedBackingProof.XNET_CONTROLLER.equals(owner.getClass().getName())) {
+                return ((SlotItemHandler) slot).getItemHandler() instanceof InvWrapper wrapper
+                        && wrapper.getClass() == InvWrapper.class && wrapper.getInv() == openingPlayerInventory;
+            }
+            return isCurrentInfuserPlayerSlot(slot, inventory);
         }
-        IItemHandler handler = itemSlot.getItemHandler();
+        IItemHandler handler = ((SlotItemHandler) slot).getItemHandler();
         if (handler == null) return false;
         if (handler.getClass() == InvWrapper.class) {
             return ((InvWrapper) handler).getInv() == openingPlayerInventory;

@@ -54,6 +54,9 @@ public final class OwnedBackingProof {
     static final String SCANNER_OWNER = SECURITYCRAFT + "blockentities.InventoryScannerBlockEntity";
     static final int SCANNER_FILTER_CELLS = 10;
     static final int SCANNER_INVENTORY_CELLS = 37;
+    static final int MCJTY_INFUSER_CELLS = 2;
+    static final String MCJTY_INFUSER_OWNER =
+            "mcjty.rftoolsbase.modules.infuser.blocks.MachineInfuserTileEntity";
     private static final ReferenceQueue<Object> COLLECTED_STORES = new ReferenceQueue<>();
 
     record MachineMenuShape(Set<String> menus, Set<String> leaves, Map<String, InventorySlotRole> slotRoles,
@@ -185,11 +188,15 @@ public final class OwnedBackingProof {
     }
 
     static Inspection blockProof(BlockEntity owner, Consumer<Throwable> reporter, OwnerFieldReader reader) {
-        return new Inspection(owner, reporter, null, null, reader, null);
+        return new Inspection(owner, reporter, null, null, reader, null, false);
     }
 
     static Inspection machineMenuProof(BlockEntity owner, MachineMenuShape shape, Consumer<Throwable> reporter) {
-        return new Inspection(owner, reporter, null, null, Field::get, shape);
+        return new Inspection(owner, reporter, null, null, Field::get, shape, false);
+    }
+
+    static Inspection securityCraftModuleProof(BlockEntity owner, Consumer<Throwable> reporter) {
+        return new Inspection(owner, reporter, null, null, Field::get, null, true);
     }
 
     /** Brandon's handler owns its inherited stack list; validators and prevStack are outside that list. */
@@ -321,13 +328,49 @@ public final class OwnedBackingProof {
         return owner != null && owner.getClass().getName().equals(SCANNER_OWNER) && isLive(owner);
     }
 
+    /** Proves the Infuser's built handler without sampling through McJtyLib's wrapper. */
+    static Result proveMcJtyInfuser(BlockEntity owner, Object store) throws ReflectiveOperationException {
+        try {
+            if (owner == null || !isLive(owner)) return refused(Refusal.OWNER_NOT_CURRENT);
+            Class<?> ownerType = owner.getClass();
+            if (!ownerType.getName().equals(MCJTY_INFUSER_OWNER)) return refused(Refusal.UNKNOWN_STORE);
+            if (store == null || readField(ownerType, "items", owner) != store) {
+                return refused(Refusal.NO_OWNER_FIELD);
+            }
+            Class<?> wrapperType = store.getClass();
+            Class<?> wrapperBase = wrapperType.getSuperclass();
+            if (!wrapperType.getName().equals(MCJTY_HANDLER + "$Builder$1")
+                    || !wrapperBase.getName().equals(MCJTY_HANDLER)) return refused(Refusal.UNKNOWN_STORE);
+            for (Method method : wrapperType.getDeclaredMethods()) {
+                if (!Modifier.isStatic(method.getModifiers()) && HANDLER_ACCESS.contains(method.getName())) {
+                    return refused(Refusal.UNKNOWN_STORE);
+                }
+            }
+            if (readField(wrapperBase, "tileEntity", store) != owner) return refused(Refusal.UNKNOWN_STORE);
+            Object nativeHandler = readField(wrapperBase, "stacks", store);
+            if (nativeHandler == null || nativeHandler.getClass() != ItemStackHandler.class) {
+                return refused(Refusal.UNKNOWN_STORE);
+            }
+            ItemStackHandler handler = (ItemStackHandler) nativeHandler;
+            Object contents = readField(ItemStackHandler.class, "stacks", handler);
+            if (contents == null || contents.getClass() != NonNullList.class
+                    || handler.getSlots() != MCJTY_INFUSER_CELLS) return refused(Refusal.UNKNOWN_STORE);
+            register(handler, ItemStackHandler.class, owner);
+            register(contents, ItemStackHandler.class, owner);
+            Leaf leaf = new Leaf(handler, Kind.HANDLER, MCJTY_INFUSER_CELLS, owner, contents);
+            return new Result(List.of(new Cell(leaf, 0), new Cell(leaf, 1)), null);
+        } catch (Rejected refusal) {
+            return refused(refusal.reason);
+        }
+    }
+
     static Inspection entityProof(Object owner, Container container, Consumer<Throwable> reporter) {
         return entityProof(owner, container, null, reporter);
     }
 
     static Inspection entityProof(Object owner, Container container, Container bodyArmor,
             Consumer<Throwable> reporter) {
-        return new Inspection(owner, reporter, container, bodyArmor, Field::get, null);
+        return new Inspection(owner, reporter, container, bodyArmor, Field::get, null, false);
     }
 
     @FunctionalInterface
@@ -342,6 +385,7 @@ public final class OwnedBackingProof {
         private final Container bodyArmor;
         private final OwnerFieldReader fieldReader;
         private final MachineMenuShape machineShape;
+        private final boolean securityCraftModules;
         private final Map<Object, Boolean> held = new IdentityHashMap<>();
         private final Map<Object, Result> checked = new IdentityHashMap<>();
         private final Map<Object, List<Cell>> windows = new IdentityHashMap<>();
@@ -350,13 +394,14 @@ public final class OwnedBackingProof {
         private Refusal invalid;
 
         private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer, Container bodyArmor,
-                OwnerFieldReader fieldReader, MachineMenuShape machineShape) {
+                OwnerFieldReader fieldReader, MachineMenuShape machineShape, boolean securityCraftModules) {
             this.owner = owner;
             this.reporter = reporter;
             this.entityContainer = entityContainer;
             this.bodyArmor = bodyArmor;
             this.fieldReader = fieldReader;
             this.machineShape = machineShape;
+            this.securityCraftModules = securityCraftModules;
         }
 
         Result prove(Object store) {
@@ -477,15 +522,25 @@ public final class OwnedBackingProof {
             Kind kind;
             int size;
             Object contents;
-            if (!held.containsKey(value)) throw new Rejected(Refusal.NO_OWNER_FIELD);
+            boolean moduleStore = securityCraftModules && SecurityCraftOwnedScreens.knownModuleStore(value, owner);
+            if (!moduleStore && !held.containsKey(value)) throw new Rejected(Refusal.NO_OWNER_FIELD);
             if (value == bodyArmor) {
                 if (!(owner instanceof AbstractHorse horse) || horse.getBodyArmorAccess() != bodyArmor
                         || bodyArmor.getContainerSize() != 1) throw new Rejected(Refusal.UNKNOWN_STORE);
                 // This container reads the horse's BODY equipment cell directly.
                 return new Leaf(value, Kind.CONTAINER, 1, owner, value);
             }
-            // The library base alone cannot prove the concrete consumer's field and native slot mapping.
-            if (value instanceof ItemStackHandler handler
+            if (moduleStore) {
+                kind = Kind.HANDLER;
+                contents = SecurityCraftOwnedScreens.moduleContents(owner);
+                if (!(contents instanceof NonNullList<?> modules) || modules.getClass() != NonNullList.class) {
+                    throw new Rejected(Refusal.UNKNOWN_STORE);
+                }
+                size = modules.size();
+                if (size < 1 || size > MAX_CELLS) throw new Rejected(Refusal.LIMIT);
+                if (((IItemHandler) value).getSlots() != size) throw new Rejected(Refusal.INVALID_WINDOW);
+            } else if (value instanceof ItemStackHandler handler
+                // The library base alone cannot prove the concrete consumer's field and native slot mapping.
                     && !hasNamedType(handler.getClass(), FORGEENDERTECH_TILE_INVENTORY)
                     && isPlainLeaf(handler, ItemStackHandler.class, HANDLER_ACCESS, owner)) {
                 kind = Kind.HANDLER;

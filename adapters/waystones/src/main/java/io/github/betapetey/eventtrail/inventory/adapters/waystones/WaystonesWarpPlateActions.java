@@ -184,7 +184,7 @@ public final class WaystonesWarpPlateActions {
         if (!manager.admitCapture()) return;
         var pos = location.position();
         String dim = location.dimensionId().toString();
-        var target = ContainerTarget.block(dim, pos, AdapterKey.WAYSTONES.displayName(), BackingContextKind.WORLD_BLOCK,
+        var target = ContainerTarget.block(dim, pos, click.block.getName().getString(), BackingContextKind.WORLD_BLOCK,
                 dim + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + "|waystones");
         var evidence = new InventoryTransactionEvidence(click.when, click.player.getUUID(),
                 click.player.getGameProfile().getName(), false, NEXT_ACTION.incrementAndGet(), 1L, click.direction,

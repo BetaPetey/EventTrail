@@ -37,6 +37,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
+import io.github.betapetey.eventtrail.inventory.core.SecurityCraftOwnedScreens;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.inventory.core.DraconicOwnedMachines;
 import io.github.betapetey.eventtrail.inventory.core.WholeMenuPhysicalTargetResolver;
@@ -2581,6 +2582,12 @@ public final class UniversalContainerTracker {
                                     after.custody(),
                                     session.cursorEscrow,
                                     session.cursorRoleEscrow);
+                    boolean compatibleEscrow = escrowWithdrawal.isPresent()
+                            && isTransferCompatibleWithAction(player, token, escrowWithdrawal.orElseThrow(), null);
+                    if (escrowWithdrawal.isPresent() && securityCraftCommandOverlap(token)) {
+                        refuseOutsideClickPath(player, token);
+                        return;
+                    }
                     session.clearUnresolvedActionEvidence();
                     session.cursorProvenanceLost = true;
                     LOGGER.debug("Container action for {} was not attributable ({})",
@@ -2588,9 +2595,7 @@ public final class UniversalContainerTracker {
                             result.failureReason());
                     boolean escrowPublished = false;
                     if (escrowWithdrawal.isPresent()) {
-                        if (!cookingPotCommand
-                                && isTransferCompatibleWithAction(player, token, escrowWithdrawal.orElseThrow(), null)
-                                && !adapterFailedSince(adapterFailures)) {
+                        if (!cookingPotCommand && compatibleEscrow && !adapterFailedSince(adapterFailures)) {
                             publishTransfers(player, List.of(physicalTransferEvidence(player, session,
                                     token.actionSequence, escrowWithdrawal.orElseThrow(),
                                     currentTarget.orElseThrow())));
@@ -2644,7 +2649,9 @@ public final class UniversalContainerTracker {
                 boolean commandTaintedCookingPot = cookingPotCommand
                         && (!roleResult.transfers().isEmpty() || result.nextEscrow().isPresent());
                 if (incompatibleTransfer || commandTaintedTake || commandTaintedGeneratorTake
-                        || commandTaintedCookingPot) {
+                        || commandTaintedCookingPot
+                        || ((!roleResult.transfers().isEmpty() || result.nextEscrow().isPresent()
+                                || roleResult.nextEscrow().isPresent()) && securityCraftCommandOverlap(token))) {
                     session.clearUnresolvedActionEvidence();
                     session.cursorProvenanceLost = true;
                     if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
@@ -3276,6 +3283,24 @@ public final class UniversalContainerTracker {
                 && session.cursorRoleEscrow.isEmpty()
                 && result.failureReason() == PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION
                 && cloneOnlyChange(token.before.custody(), after.custody());
+    }
+
+    private static boolean securityCraftCommandOverlap(ActionToken action) {
+        return action.session.physicalBacking != null
+                && SecurityCraftOwnedScreens.isNativeRoute(action.session.menu)
+                && (CommandEntryCount.count() != action.commandEntriesMark || CommandPresence.inCommand());
+    }
+
+    private static void refuseOutsideClickPath(ServerPlayer player, ActionToken action) {
+        Session session = action.session;
+        session.clearUnresolvedActionEvidence();
+        session.cursorProvenanceLost = true;
+        if (OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) {
+            SESSIONS.remove(action.playerId, session);
+        }
+        LOGGER.debug("Container action for {} changed a role outside the proven click path",
+                EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
+        RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_OUTSIDE_CLICK_PATH, null);
     }
 
     private static OptionalLong committedMenuResult(
@@ -5701,7 +5726,8 @@ public final class UniversalContainerTracker {
                             && DraconicOwnedMachines.isListedMenu(menu))
                     || (adapter == STANDARD_PHYSICAL && WholeMenuPhysicalTargetResolver.isXnetControllerMenu(menu))
                     || adapterKey(adapter) == AdapterKey.FRAMED_BLOCKS
-                    || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu));
+                    || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu))
+                    || isMcJtyInfuser();
         }
 
         private boolean isCreateSchematic() {
@@ -5730,6 +5756,13 @@ public final class UniversalContainerTracker {
             return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                     && target.backingContextKind() == BackingContextKind.ENTITY_BOUND
                     && WholeMenuPhysicalTargetResolver.isCataclysmMinistrosityMenu(menu);
+        }
+
+        private boolean isMcJtyInfuser() {
+            return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                    && target.backingContextKind() == BackingContextKind.WORLD_BLOCK
+                    && physicalBacking.ownershipMembers().size() == 1
+                    && WholeMenuPhysicalTargetResolver.isMcJtyInfuserMenu(menu, physicalBacking.ownershipMembers().getFirst());
         }
 
         private boolean isSecurityCraftHeldItem() {
