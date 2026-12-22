@@ -47,6 +47,7 @@
     "PlayerRemoveForcedCloseDropMixin",
     "PrimedTntActionEvidenceMixin",
     "ProjectileActionEvidenceMixin",
+    "ProjectileWeaponDrawMixin",
     "RetaliationScopeMixin",
     "ServerGamePacketListenerImplMixin",
     "ServerPlayerBeingHurtMixin",

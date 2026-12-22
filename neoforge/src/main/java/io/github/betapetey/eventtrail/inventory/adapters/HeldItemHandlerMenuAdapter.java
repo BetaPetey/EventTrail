@@ -1,6 +1,8 @@
 package io.github.betapetey.eventtrail.inventory.adapters;
 
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
+import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
+import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -23,24 +25,32 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemContainerContents;
 import net.neoforged.neoforge.items.ComponentItemHandler;
+import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemHandlerCopySlot;
 import net.neoforged.neoforge.items.SlotItemHandler;
 import org.apache.logging.log4j.LogManager;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntFunction;
@@ -53,6 +63,18 @@ import java.util.function.IntFunction;
 public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter {
     private static final int LAST_HELD_SLOT = 40;
     private static final int PLAYER_CELL = -1;
+    private static final int GHOST_CELL = -2;
+    private static final String ROUTERS = "me.desht.modularrouters.";
+    private static final String MODULE_MENU = ROUTERS + "container.ModuleMenu";
+    private static final String AUGMENT_HANDLER = ROUTERS + "container.handler.AugmentHandler";
+    private static final String FILTER_HANDLER = ROUTERS + "container.handler.BaseModuleHandler$ModuleFilterHandler";
+    private static final String LOCATOR = ROUTERS + "util.MFLocator";
+    private static final ResourceLocation AUGMENTS = ResourceLocation.fromNamespaceAndPath("modularrouters", "augments");
+    private static final int FILTER_COUNT = 9;
+    private static final int AUGMENT_COUNT = 4;
+    private static final int PLAYER_START = FILTER_COUNT + AUGMENT_COUNT;
+    private static final int HOTBAR_START = PLAYER_START + 27;
+    private static final int MODULE_MENU_SIZE = HOTBAR_START + 9;
     private static final String IE_GUI = "blusunrize.immersiveengineering.common.gui.";
     private static final String SC_INVENTORY = "net.geforcemods.securitycraft.inventory.";
     private static final int PLAYER_INVENTORY_CELLS = 36;
@@ -68,6 +90,22 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     private static final Field PARENT = declaredField(ComponentItemHandler.class, "parent");
     private static final Field INNER_SLOT = declaredField(ItemHandlerCopySlot.class, "slotItemHandler");
     private static final AtomicBoolean WARNED = new AtomicBoolean();
+    private static final ClassValue<Optional<ModuleFields>> MODULE_FIELDS = new ClassValue<>() {
+        @Override
+        protected Optional<ModuleFields> computeValue(Class<?> menuType) {
+            try {
+                return Optional.of(ModuleFields.read(menuType));
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                warnOnce(failure.getClass().getSimpleName());
+                return Optional.empty();
+            }
+        }
+    };
+
+    // The close path refreshes the target without a click token. Keep the opening identities available there,
+    // using weak references because a slot can reach its inventory, opener and menu.
+    private final Map<AbstractContainerMenu, ModuleBinding> moduleBindings =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     record HeldMenuShape(Set<String> accessMenus, Set<String> prefixMenus, String itemNamespace) {}
 
@@ -94,7 +132,15 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
 
     @Override
     public AdapterMatch match(MenuAdapterContext context) {
-        return prove(context) == null ? AdapterMatch.NO_MATCH : AdapterMatch.SUPPORTED;
+        return prove(context, true) == null ? AdapterMatch.NO_MATCH : AdapterMatch.SUPPORTED;
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureActionGuard(MenuAdapterContext context) {
+        if (context == null || !isModuleMenu(context.menu())) return Optional.empty();
+        long commandMark = CommandEntryCount.count();
+        return Optional.of(() -> !CommandPresence.inCommand() && CommandEntryCount.count() == commandMark
+                && prove(context) != null);
     }
 
     @Override
@@ -107,9 +153,8 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             for (int index = 0; index < proof.slots().length; index++) {
                 Slot slot = proof.slots()[index];
                 int cell = proof.cells()[index];
-                if (cell == PLAYER_CELL) {
-                    declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.PLAYER,
-                            Optional.empty()));
+                if (cell < 0) {
+                    declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, roleOf(cell), Optional.empty()));
                 } else {
                     MenuSlotAccess access = new MenuSlotAccess(proof.backing(), cell, () -> proof.reader().apply(cell));
                     declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, InventorySlotRole.STORAGE,
@@ -128,6 +173,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
     @Override
     public Optional<ContainerTarget> resolveMenuBackingTarget(MenuAdapterContext context) {
         try {
+            if (context != null && isModuleMenu(context.menu()) && CommandPresence.inCommand()) return Optional.empty();
             Proof proof = prove(context);
             if (proof == null) return Optional.empty();
 
@@ -256,11 +302,12 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
         if (context == null || context.player() == null || slot == null) return InventorySlotRole.UNKNOWN;
         try {
             Inventory inventory = context.player().getInventory();
-            if (inventory != null && slot.container == inventory) return InventorySlotRole.PLAYER;
+            if (!isModuleMenu(context.menu()) && inventory != null && slot.container == inventory) {
+                return InventorySlotRole.PLAYER;
+            }
             Proof proof = prove(context);
-            if (proof != null && index >= 0 && index < proof.slots().length
-                    && proof.slots()[index] == slot && proof.cells()[index] != PLAYER_CELL) {
-                return InventorySlotRole.STORAGE;
+            if (proof != null && index >= 0 && index < proof.slots().length && proof.slots()[index] == slot) {
+                return roleOf(proof.cells()[index]);
             }
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
@@ -268,7 +315,19 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
         return InventorySlotRole.UNKNOWN;
     }
 
+    private static InventorySlotRole roleOf(int cell) {
+        return switch (cell) {
+            case PLAYER_CELL -> InventorySlotRole.PLAYER;
+            case GHOST_CELL -> InventorySlotRole.GHOST_FILTER;
+            default -> InventorySlotRole.STORAGE;
+        };
+    }
+
     private Proof prove(MenuAdapterContext context) {
+        return prove(context, false);
+    }
+
+    private Proof prove(MenuAdapterContext context, boolean opening) {
         try {
             if (context == null || context.player() == null || context.menu() == null) return null;
             ServerPlayer player = context.player();
@@ -282,6 +341,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
                     || menuSize < 1 || menuSize > MenuInventoryLimits.MAX_MENU_DESCRIPTORS) return null;
 
             Slot[] slots = menu.slots.toArray(new Slot[menuSize]);
+            if (isModuleMenu(menu)) return proveModule(player, inventory, menu, slots, opening);
             SecurityCraftMenu nativeMenu = securityCraftMenu(menu);
             if (nativeMenu != null) return nativeMenu.prove(menu, player, inventory, slots);
             if (isReliquaryBeltMenu(menu)) return proveBelt(player, menu, inventory, slots);
@@ -329,7 +389,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             }
             return new Proof(handler, stack, heldSlot, slots, cells, representedCount,
                     handler::getStackInSlot, List.of(handler, stack));
-        } catch (IllegalAccessException | RuntimeException | LinkageError | StackOverflowError failure) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
             warnOnce(failure.getClass().getSimpleName());
             return null;
         }
@@ -501,6 +561,111 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
         return true;
     }
 
+    private static boolean isModuleMenu(AbstractContainerMenu menu) {
+        return menu != null && menu.getClass().getName().equals(MODULE_MENU);
+    }
+
+    private Proof proveModule(ServerPlayer player, Inventory inventory, AbstractContainerMenu menu, Slot[] slots,
+            boolean opening) throws ReflectiveOperationException {
+        if (inventory.player != player || slots.length != MODULE_MENU_SIZE) return null;
+        Class<?> menuType = menu.getClass();
+        ModuleFields fields = MODULE_FIELDS.get(menuType).orElse(null);
+        if (fields == null) return null;
+
+        Object locator = fields.locator().get(menu);
+        if (!isExactMember(locator, fields.locator())) return null;
+        if (!(fields.hand().get(locator) instanceof InteractionHand hand)
+                || fields.routerPos().get(locator) != null || fields.routerSlot().getInt(locator) != -1
+                || fields.filterSlot().getInt(locator) != -1
+                || !(fields.itemType().get(locator) instanceof Enum<?> itemType)
+                || !"MODULE".equals(itemType.name())) return null;
+        int heldSlot = switch (hand) {
+            case MAIN_HAND -> inventory.selected;
+            case OFF_HAND -> LAST_HELD_SLOT;
+        };
+        if (hand == InteractionHand.MAIN_HAND && (heldSlot < 0 || heldSlot >= 9)) return null;
+        ItemStack module = inventory.getItem(heldSlot);
+        if (module.isEmpty() || module.getCount() != 1 || fields.moduleStack().invoke(locator, player) != module
+                || player.getItemInHand(hand) != module) return null;
+        for (int index = 0; index <= LAST_HELD_SLOT; index++) {
+            if (index != heldSlot && inventory.getItem(index) == module) return null;
+        }
+
+        Object augments = fields.augments().get(menu);
+        Object filters = fields.filters().get(menu);
+        if (!isExactMember(augments, fields.augments()) || !isExactMember(filters, fields.filters())
+                || !(augments instanceof IItemHandler handler) || handler.getSlots() != AUGMENT_COUNT
+                || !(filters instanceof IItemHandler filter) || filter.getSlots() != FILTER_COUNT
+                || fields.augmentHolder().get(augments) != module || fields.filterHolder().get(filters) != module
+                || !hasCommittedAugments(module, handler, menuType.getClassLoader())) return null;
+
+        int[] cells = new int[slots.length];
+        for (int index = 0; index < slots.length; index++) {
+            Slot slot = slots[index];
+            if (slot == null || slot.index != index) return null;
+            if (index < FILTER_COUNT) {
+                if (!moduleSlot(slot, ROUTERS + "container.FilterSlot", filter, index, menuType)) return null;
+                cells[index] = GHOST_CELL;
+            } else if (index < PLAYER_START) {
+                int cell = index - FILTER_COUNT;
+                if (!moduleSlot(slot, MODULE_MENU + "$InstalledAugmentSlot", handler, cell, menuType)) return null;
+                cells[index] = cell;
+            } else {
+                int cell = index < HOTBAR_START ? index - PLAYER_START + 9 : index - HOTBAR_START;
+                if (slot.getClass() != Slot.class || slot.container != inventory || slot.getSlotIndex() != cell) return null;
+                cells[index] = PLAYER_CELL;
+            }
+        }
+
+        ModuleBinding binding = moduleBindings.get(menu);
+        if (binding == null && opening) {
+            var captured = new ModuleBinding(new WeakReference<>(player), new WeakReference<>(locator),
+                    new WeakReference<>(module), new WeakReference<>(handler), heldSlot,
+                    Arrays.stream(slots).map(WeakReference::new).toList());
+            binding = moduleBindings.putIfAbsent(menu, captured);
+            if (binding == null) binding = captured;
+        }
+        return binding != null && binding.matches(player, locator, module, handler, heldSlot, slots)
+                ? new Proof(handler, module, heldSlot, slots, cells, AUGMENT_COUNT,
+                        handler::getStackInSlot, List.of(handler, module)) : null;
+    }
+
+    private static boolean hasCommittedAugments(ItemStack module, IItemHandler handler, ClassLoader loader) {
+        var component = BuiltInRegistries.DATA_COMPONENT_TYPE.get(AUGMENTS);
+        if (component == null) return false;
+        Object value = module.get(component);
+        if (value != null && !(value instanceof ItemContainerContents)) return false;
+        var contents = value instanceof ItemContainerContents stored
+                ? stored.stream().limit(AUGMENT_COUNT + 1L).toList() : List.<ItemStack>of();
+        if (contents.size() > AUGMENT_COUNT) return false;
+        for (int cell = 0; cell < AUGMENT_COUNT; cell++) {
+            ItemStack installed = handler.getStackInSlot(cell);
+            ItemStack stored = cell < contents.size() ? contents.get(cell) : ItemStack.EMPTY;
+            if (!ItemStack.matches(installed, stored)
+                    || !stored.isEmpty() && !isAugment(stored.getItem().getClass(), loader)) return false;
+        }
+        return true;
+    }
+
+    private static boolean isAugment(Class<?> itemType, ClassLoader loader) {
+        for (Class<?> type = itemType; type != null; type = type.getSuperclass()) {
+            if (type.getClassLoader() == loader && type.getName().equals(ROUTERS + "item.augment.AugmentItem")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isExactMember(Object value, Field field) {
+        return value != null && value.getClass() == field.getType();
+    }
+
+    private static boolean moduleSlot(Slot slot, String className, IItemHandler handler, int cell, Class<?> menuType) {
+        return slot instanceof SlotItemHandler nativeSlot && slot.getClass().getName().equals(className)
+                && slot.getClass().getClassLoader() == menuType.getClassLoader()
+                && nativeSlot.getItemHandler() == handler && nativeSlot.getSlotIndex() == cell;
+    }
+
     private static SlotItemHandler nativeHandlerSlot(Slot slot) throws IllegalAccessException {
         if (slot instanceof ItemHandlerCopySlot) {
             if (!nativeAccess(slot.getClass(), ItemHandlerCopySlot.class, SLOT_ACCESS)) return null;
@@ -540,4 +705,51 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
 
     private record Proof(Object backing, ItemStack stack, int heldSlot, Slot[] slots, int[] cells, int size,
                          IntFunction<ItemStack> reader, List<Object> ownershipMembers) {}
+
+
+    private record ModuleBinding(WeakReference<ServerPlayer> opener, WeakReference<Object> locator,
+                                 WeakReference<ItemStack> module, WeakReference<IItemHandler> handler, int heldSlot,
+                                 List<WeakReference<Slot>> slots) {
+        boolean matches(ServerPlayer player, Object currentLocator, ItemStack currentModule, IItemHandler currentHandler,
+                int currentHeldSlot, Slot[] currentSlots) {
+            if (opener.get() != player || locator.get() != currentLocator || module.get() != currentModule
+                    || handler.get() != currentHandler || heldSlot != currentHeldSlot) return false;
+            for (int index = 0; index < currentSlots.length; index++) {
+                if (slots.get(index).get() != currentSlots[index]) return false;
+            }
+            return true;
+        }
+    }
+
+    private record ModuleFields(Field locator, Field hand, Field routerPos, Field routerSlot, Field filterSlot,
+                                Field itemType, Method moduleStack, Field augments, Field augmentHolder,
+                                Field filters, Field filterHolder) {
+        static ModuleFields read(Class<?> menuType) throws ReflectiveOperationException {
+            Field locator = checkedField(menuType, "locator", LOCATOR);
+            Class<?> locatorType = locator.getType();
+            Method moduleStack = locatorType.getDeclaredMethod("getModuleStack", Player.class);
+            if (moduleStack.getReturnType() != ItemStack.class || Modifier.isStatic(moduleStack.getModifiers())
+                    || !moduleStack.trySetAccessible()) throw new NoSuchMethodException("getModuleStack");
+            Field augments = checkedField(menuType, "augmentHandler", AUGMENT_HANDLER);
+            Field filters = checkedField(menuType, "filterHandler", FILTER_HANDLER);
+            Class<?> filterBase = filters.getType().getSuperclass();
+            if (!filterBase.getName().equals(ROUTERS + "container.handler.BaseModuleHandler")
+                    || !filterBase.getSuperclass().getName().equals(ROUTERS + "container.handler.GhostItemHandler")) {
+                throw new NoSuchFieldException("module filter backing");
+            }
+            return new ModuleFields(locator, checkedField(locatorType, "hand", InteractionHand.class.getName()),
+                    checkedField(locatorType, "routerPos", BlockPos.class.getName()),
+                    checkedField(locatorType, "routerSlot", "int"), checkedField(locatorType, "filterSlot", "int"),
+                    checkedField(locatorType, "itemType", LOCATOR + "$ItemType"), moduleStack,
+                    augments, checkedField(augments.getType(), "holderStack", ItemStack.class.getName()),
+                    filters, checkedField(filterBase, "holderStack", ItemStack.class.getName()));
+        }
+
+        private static Field checkedField(Class<?> owner, String name, String type) throws NoSuchFieldException {
+            Field field = declaredField(owner, name);
+            if (field == null || !field.getType().getName().equals(type) || !Modifier.isFinal(field.getModifiers())
+                    || Modifier.isStatic(field.getModifiers())) throw new NoSuchFieldException(name);
+            return field;
+        }
+    }
 }

@@ -332,7 +332,7 @@ public final class ThingKeys {
         if (decoded == null) return List.of();
         String shown = decoded.subjectPresentationIdentity();
         if (ThingFilters.ITEM_ACTIONS.contains(action) && shown != null) {
-            // Drop and pickup rows log "<count>x <name>" (the item evidence normalizers): key the name.
+            // Drop, pickup and use rows log "<count>x <name>" (the item evidence normalizers): key the name.
             Matcher count = ITEM_COUNT_PREFIX.matcher(shown);
             if (count.lookingAt()) shown = shown.substring(count.end());
         }

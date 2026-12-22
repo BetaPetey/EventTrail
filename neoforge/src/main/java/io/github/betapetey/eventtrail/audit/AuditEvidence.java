@@ -96,7 +96,7 @@ public sealed interface AuditEvidence permits
 
     enum Kind { BLOCK, ITEM, ENTITY, CONTAINER_ACCESS, CONTAINER_TRANSFER }
 
-    enum ItemOutcome { DROP, PICKUP }
+    enum ItemOutcome { DROP, PICKUP, USE }
 
     enum EntityOutcome { KILL, DEATH }
 

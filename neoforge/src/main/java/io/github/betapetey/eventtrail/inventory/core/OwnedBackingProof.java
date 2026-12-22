@@ -47,6 +47,8 @@ public final class OwnedBackingProof {
             "getItems", "removeItem", "removeItemNoUpdate", "clearContent");
     private static final Set<String> MACHINE_CONTAINER_READS = Set.of(
             "getItem", "getContainerSize", "getItems", "removeItemNoUpdate", "clearContent");
+    static final String KITCHEN = "net.blay09.mods.cookingforblockheads.";
+    static final String BALM_CONTAINER = "net.blay09.mods.balm.api.container.";
     private static final Logger LOGGER = LogManager.getLogger(OwnedBackingProof.class);
     private static RateLimitedDiagnosticGate sharedWarning = new RateLimitedDiagnosticGate(60_000);
     private static final Map<StoreReference, Registration> REGISTRY = new HashMap<>();
@@ -172,7 +174,35 @@ public final class OwnedBackingProof {
     }
 
     public static Result prove(BlockEntity owner, Object store, Consumer<Throwable> failureReporter) {
-        return blockProof(owner, failureReporter).prove(store);
+        return new Inspection(owner, failureReporter, null, null, Field::get, null, false, kitchenOwner(owner))
+                .prove(store);
+    }
+
+    static String kitchenOwner(BlockEntity owner) {
+        if (owner == null) return null;
+        return switch (owner.getClass().getName()) {
+            case KITCHEN + "block.entity.CounterBlockEntity" -> "Counter";
+            case KITCHEN + "block.entity.CabinetBlockEntity" -> "Cabinet";
+            case KITCHEN + "block.entity.FridgeBlockEntity" -> "Fridge";
+            case KITCHEN + "block.entity.OvenBlockEntity" -> "Oven";
+            default -> null;
+        };
+    }
+
+    static Container kitchenStore(BlockEntity owner) throws ReflectiveOperationException {
+        String kitchen = kitchenOwner(owner);
+        if (kitchen == null) return null;
+        Class<?> declaration = owner.getClass();
+        if (kitchen.equals("Cabinet")) declaration = declaration.getSuperclass();
+        String expectedDeclaration = kitchen.equals("Cabinet") ? "Counter" : kitchen;
+        if (!declaration.getName().equals(KITCHEN + "block.entity." + expectedDeclaration + "BlockEntity")) return null;
+        Field field = declaration.getDeclaredField("container");
+        if (Modifier.isStatic(field.getModifiers()) || !isBalmContainerClass(field.getType())) return null;
+        return (Container) readMachineMenuField(declaration, "container", owner);
+    }
+
+    private static boolean isBalmContainerClass(Class<?> type) {
+        return type.getName().equals(BALM_CONTAINER + "DefaultContainer");
     }
 
     /** Clear the process-local authority at a server lifecycle boundary. */
@@ -450,6 +480,7 @@ public final class OwnedBackingProof {
         private final OwnerFieldReader fieldReader;
         private final MachineMenuShape machineShape;
         private final boolean securityCraftModules;
+        private final String kitchen;
         private final Map<Object, Boolean> held = new IdentityHashMap<>();
         private final Map<Object, Result> checked = new IdentityHashMap<>();
         private final Map<Object, List<Cell>> windows = new IdentityHashMap<>();
@@ -459,7 +490,14 @@ public final class OwnedBackingProof {
 
         private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer, Container bodyArmor,
                 OwnerFieldReader fieldReader, MachineMenuShape machineShape, boolean securityCraftModules) {
+            this(owner, reporter, entityContainer, bodyArmor, fieldReader, machineShape, securityCraftModules, null);
+        }
+
+        private Inspection(Object owner, Consumer<Throwable> reporter, Container entityContainer, Container bodyArmor,
+                OwnerFieldReader fieldReader, MachineMenuShape machineShape, boolean securityCraftModules,
+                String kitchen) {
             this.owner = owner;
+            this.kitchen = kitchen;
             this.reporter = reporter;
             this.entityContainer = entityContainer;
             this.bodyArmor = bodyArmor;
@@ -477,7 +515,8 @@ public final class OwnedBackingProof {
                         if (!(owner instanceof BlockEntity block) || !isLive(block)) {
                             throw new Rejected(Refusal.OWNER_NOT_CURRENT);
                         }
-                        inspectFields(block);
+                        if (kitchen == null) inspectFields(block);
+                        else collectHeld(kitchenStore(block), 0);
                     } else {
                         held.put(entityContainer, true);
                         if (bodyArmor != null) held.put(bodyArmor, true);
@@ -603,6 +642,29 @@ public final class OwnedBackingProof {
                 size = modules.size();
                 if (size < 1 || size > MAX_CELLS) throw new Rejected(Refusal.LIMIT);
                 if (((IItemHandler) value).getSlots() != size) throw new Rejected(Refusal.INVALID_WINDOW);
+            } else if (kitchen != null) {
+                Class<?> type = value.getClass();
+                String declaringOwner = kitchen.equals("Cabinet") ? "Counter" : kitchen;
+                String nativeLeaf = KITCHEN + "block.entity." + declaringOwner + "BlockEntity$1";
+                boolean nativeSubclass = type.getName().equals(nativeLeaf);
+                Class<?> base = nativeSubclass ? type.getSuperclass() : type;
+                if (!isBalmContainerClass(base)
+                        || (nativeSubclass && readField(type, "this$0", value) != owner)
+                        || !isPlainLeaf(value, base, CONTAINER_ACCESS, owner)) {
+                    throw new Rejected(Refusal.UNKNOWN_STORE);
+                }
+                kind = Kind.CONTAINER;
+                contents = readField(base, "items", value);
+                if (contents == null || contents.getClass() != NonNullList.class) {
+                    throw new Rejected(Refusal.UNKNOWN_STORE);
+                }
+                size = ((NonNullList<?>) contents).size();
+                boolean validSize = switch (kitchen) {
+                    case "Oven" -> size == 20;
+                    case "Fridge" -> size == 27;
+                    default -> size == 27 || size == 54;
+                };
+                if (!validSize) throw new Rejected(Refusal.INVALID_WINDOW);
             } else if (value instanceof ItemStackHandler handler
                 // The library base alone cannot prove the concrete consumer's field and native slot mapping.
                     && !hasNamedType(handler.getClass(), FORGEENDERTECH_TILE_INVENTORY)

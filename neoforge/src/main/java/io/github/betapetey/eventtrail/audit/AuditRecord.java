@@ -196,10 +196,7 @@ public final class AuditRecord {
         }
 
         if (evidence instanceof AuditEvidence.Item item) {
-            AuditEvidence.ItemOutcome required = action == AuditAction.ITEM_DROP
-                    ? AuditEvidence.ItemOutcome.DROP
-                    : AuditEvidence.ItemOutcome.PICKUP;
-            if (item.outcome() != required) {
+            if (item.outcome() != action.itemOutcome()) {
                 throw new IllegalArgumentException("Item outcome does not match its action");
             }
         }

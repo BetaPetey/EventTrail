@@ -42,6 +42,7 @@ public final class AuditActionPresentationCatalog {
         configured.put(AuditAction.ENTITY_DEATH, "Entity Death");
         configured.put(AuditAction.ITEM_DROP, "Drop Item");
         configured.put(AuditAction.ITEM_PICKUP, "Pick Up Item");
+        configured.put(AuditAction.ITEM_USE, "Use Item");
         configured.put(AuditAction.EXPLOSION, "Explosion");
         if (configured.size() != AuditAction.catalog().size()) {
             throw new IllegalStateException("Every EventTrail action requires a presentation label");
@@ -58,6 +59,7 @@ public final class AuditActionPresentationCatalog {
         rowVerbs.put(AuditAction.ENTITY_DEATH, new AuditRowView.Verb("died"));
         rowVerbs.put(AuditAction.ITEM_DROP, new AuditRowView.Verb("dropped"));
         rowVerbs.put(AuditAction.ITEM_PICKUP, new AuditRowView.Verb("picked up"));
+        rowVerbs.put(AuditAction.ITEM_USE, new AuditRowView.Verb("used"));
         rowVerbs.put(AuditAction.EXPLOSION, new AuditRowView.Verb("blew up"));
         if (rowVerbs.size() != AuditAction.catalog().size()) {
             throw new IllegalStateException("Every EventTrail action requires a row verb");

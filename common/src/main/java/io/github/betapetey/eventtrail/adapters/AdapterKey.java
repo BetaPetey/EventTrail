@@ -195,7 +195,10 @@ public enum AdapterKey {
     ACTUALLYADDITIONS(Kind.BRIDGE, "actuallyadditions", "Actually Additions"),
     FRAMED_BLOCKS(Kind.MENU, "framedblocks", "FramedBlocks"),
     MYSTICAL_AGRICULTURE_PEDESTALS(Kind.BRIDGE, "mysticalagriculture", "Mystical Agriculture Pedestals"),
-    INTEGRATED_DIRECT_MACHINES(Kind.BRIDGE, "integrateddynamics", "Integrated Dynamics direct machines");
+    INTEGRATED_DIRECT_MACHINES(Kind.BRIDGE, "integrateddynamics", "Integrated Dynamics direct machines"),
+    /** Draconic Evolution #11 M: the reactor meltdown's own block-removal process. */
+    DRACONIC_REACTOR_MELTDOWN(Kind.BRIDGE, "draconicevolution", "Draconic Evolution reactor meltdown"),
+    MEKANISM_BIN(Kind.BRIDGE, "mekanism", "Mekanism Bin");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

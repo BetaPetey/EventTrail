@@ -9,7 +9,7 @@ import net.minecraft.resources.ResourceLocation;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
-/** Typed item facts stored for a committed drop or pickup. */
+/** Typed item facts stored for a committed drop, pickup or use. */
 public record ItemAuditPayload(
         Outcome outcome,
         ResourceLocation itemId,
@@ -23,7 +23,10 @@ public record ItemAuditPayload(
     public ItemAuditPayload {
         outcome = Objects.requireNonNull(outcome, "outcome");
         itemId = Objects.requireNonNull(itemId, "itemId");
-        if (quantity <= 0) throw new IllegalArgumentException("quantity must be positive");
+        // Only a use can take none (creative, Infinity); a drop or pickup of nothing never happened.
+        if (quantity < 0 || quantity == 0 && outcome != Outcome.USE) {
+            throw new IllegalArgumentException("quantity must be positive, or zero for a use that took none");
+        }
         if (presentationIdentity == null || presentationIdentity.isBlank()) {
             throw new IllegalArgumentException("presentationIdentity must not be blank");
         }
@@ -31,7 +34,7 @@ public record ItemAuditPayload(
         actorState = Objects.requireNonNull(actorState, "actorState");
         metadataState = Objects.requireNonNull(metadataState, "metadataState");
         if (metadataState == MetadataState.CAPTURED) {
-            if (!validMetadata(metadataSnbt, itemId, quantity)) {
+            if (!validMetadata(metadataSnbt, itemId, metadataCount(quantity))) {
                 throw new IllegalArgumentException(
                         "metadataSnbt is invalid, too large, or conflicts with the declared item");
             }
@@ -53,7 +56,7 @@ public record ItemAuditPayload(
             boolean synthetic,
             String stackSnbt) {
         String reason = unavailableReason(stackSnbt);
-        boolean usable = reason == null && validMetadata(stackSnbt, itemId, quantity);
+        boolean usable = reason == null && validMetadata(stackSnbt, itemId, metadataCount(quantity));
         return new ItemAuditPayload(
                 outcome,
                 itemId,
@@ -65,6 +68,14 @@ public record ItemAuditPayload(
                 usable ? null : reason == null
                         ? EventTrailTextBounds.METADATA_REASON_CODEC_FAILURE
                         : reason);
+    }
+
+    /**
+     * The count the captured stack details carry: the quantity, or one for a use that took none, because the game has
+     * no stack of zero items to describe. The quantity field alone says how many were taken.
+     */
+    public static int metadataCount(int quantity) {
+        return Math.max(1, quantity);
     }
 
     private static boolean validMetadata(
@@ -104,7 +115,7 @@ public record ItemAuditPayload(
         return reason == null || reason.isBlank() ? "unavailable" : reason;
     }
 
-    public enum Outcome { DROP, PICKUP }
+    public enum Outcome { DROP, PICKUP, USE }
 
     public enum ActorState { PLAYER, SYNTHETIC_PLAYER }
 

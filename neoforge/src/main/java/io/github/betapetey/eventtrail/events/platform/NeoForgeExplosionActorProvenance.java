@@ -9,6 +9,7 @@ import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.level.Explosion;
+import net.minecraft.world.level.Level;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -19,6 +20,14 @@ public final class NeoForgeExplosionActorProvenance {
     }
 
     public static Optional<ActorProvenance> resolve(Explosion explosion) {
+        return resolve(null, explosion);
+    }
+
+    /**
+     * As {@link #resolve(Explosion)}, with the explosion's own level (an Explosion has no public level getter). Only the
+     * attack-removal rule reads the level; a null level never proves it.
+     */
+    public static Optional<ActorProvenance> resolve(Level level, Explosion explosion) {
         Objects.requireNonNull(explosion, "explosion");
         Entity direct = explosion.getDirectSourceEntity();
         LivingEntity indirect = explosion.getIndirectSourceEntity();
@@ -80,6 +89,15 @@ public final class NeoForgeExplosionActorProvenance {
             if (actor != null) {
                 return playerActor(
                         actor,
+                        ActorProvenance.Causality.IMMEDIATE_SECONDARY,
+                        "explosion caused by player");
+            }
+            // Draconic #11 G: a null-source blast the player's own melee hit set off by removing its target, centred
+            // exactly on that removed target (a Guardian Crystal broken by his attack).
+            Player attacker = NeoForgeLaunchEvidence.attackRemovalExplosionActor(level, explosion);
+            if (attacker != null) {
+                return playerActor(
+                        attacker,
                         ActorProvenance.Causality.IMMEDIATE_SECONDARY,
                         "explosion caused by player");
             }

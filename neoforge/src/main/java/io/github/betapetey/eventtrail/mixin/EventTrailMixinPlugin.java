@@ -87,6 +87,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "PlayerRemoveForcedCloseDropMixin",
             "PrimedTntActionEvidenceMixin",
             "ProjectileActionEvidenceMixin",
+            "ProjectileWeaponDrawMixin",
             "RetaliationScopeMixin",
             "ServerGamePacketListenerImplMixin",
             "ServerPlayerBeingHurtMixin",

@@ -25,6 +25,11 @@ public enum AuditAction {
     ENTITY_DEATH("ENTITY_DEATH", "death", 60, AuditEvidence.Kind.ENTITY),
     ITEM_DROP("ITEM_DROP", "drop", 70, AuditEvidence.Kind.ITEM),
     ITEM_PICKUP("ITEM_PICKUP", "pickup", 80, AuditEvidence.Kind.ITEM),
+    /**
+     * A player's bow or crossbow took ammunition (an arrow or a firework), or used it without taking any (creative,
+     * Infinity: a count of zero). No other item use is logged, eating for example.
+     */
+    ITEM_USE("ITEM_USE", "use", 85, AuditEvidence.Kind.ITEM),
     EXPLOSION("EXPLOSION", "explosion", 90, AuditEvidence.Kind.BLOCK);
 
     private static final List<AuditAction> CATALOG = Arrays.stream(values())
@@ -75,6 +80,16 @@ public enum AuditAction {
             case CONTAINER_DEPOSIT -> AuditEvidence.TransferDirection.DEPOSIT;
             case CONTAINER_WITHDRAWAL -> AuditEvidence.TransferDirection.WITHDRAWAL;
             default -> throw new IllegalStateException("Not a container transfer action");
+        };
+    }
+
+    /** The typed item outcome required by a concrete item action. */
+    public AuditEvidence.ItemOutcome itemOutcome() {
+        return switch (this) {
+            case ITEM_DROP -> AuditEvidence.ItemOutcome.DROP;
+            case ITEM_PICKUP -> AuditEvidence.ItemOutcome.PICKUP;
+            case ITEM_USE -> AuditEvidence.ItemOutcome.USE;
+            default -> throw new IllegalStateException("Not an item action");
         };
     }
 

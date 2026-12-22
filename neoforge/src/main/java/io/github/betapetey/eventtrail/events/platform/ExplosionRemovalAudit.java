@@ -230,7 +230,7 @@ public final class ExplosionRemovalAudit {
             return windBurstOnly(level, explosion) ? ExplosionBrackets.Opening.WATCH : ExplosionBrackets.Opening.NONE;
         }
         try {
-            return ExplosionBrackets.Opening.of(NeoForgeExplosionActorProvenance.resolve(explosion)
+            return ExplosionBrackets.Opening.of(NeoForgeExplosionActorProvenance.resolve(level, explosion)
                     .map(actor -> new ExplosionAuditSession(
                             actor,
                             level.dimension().location(),

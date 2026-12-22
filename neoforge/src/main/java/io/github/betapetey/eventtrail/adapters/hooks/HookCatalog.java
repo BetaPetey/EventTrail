@@ -386,6 +386,7 @@ public final class HookCatalog {
         one(rows, VINERY, "foundation.VineryWineBottleBlockMixin");
         // Snow! Real Magic: the left-click on a snow layer that hides a plant (a direct break; no menu opens).
         one(rows, SNOW_REAL_MAGIC, "snowrealmagic.SnowRealMagicAttackMixin");
+        one(rows, AdapterKey.MEKANISM_BIN, "mekanism.MekanismBinMixin");
         // Mekanism (mekanism): the fission meltdown's own block-removal loop, one neutral explosion session.
         one(rows, MEKANISM_MELTDOWN,
                 "mekanism.MekanismMeltdownMixin");
@@ -467,6 +468,12 @@ public final class HookCatalog {
                 "draconicevolution.DraconicEnderCollectionMixin",
                 "draconicevolution.DraconicEnderCollectionReceiptMixin");
         one(rows, AdapterKey.DRACONIC_RECEPTACLE, "draconicevolution.DraconicReceptacleMixin");
+        // Draconic Evolution: the reactor meltdown's own block-removal process, neutral or the breaker's ticket.
+        one(rows, AdapterKey.DRACONIC_REACTOR_MELTDOWN,
+                "draconicevolution.DraconicMeltdownCoreMixin",
+                "draconicevolution.DraconicMeltdownHelperMixin",
+                "draconicevolution.DraconicMeltdownLavaMixin",
+                "draconicevolution.DraconicMeltdownRemovalMixin");
         one(rows, AdapterKey.MCJTYLIB_MODULE_INSTALL, "mcjtylib.McjtylibModuleInstallMixin");
         one(rows, AdapterKey.MYSTICAL_AGRICULTURE_PEDESTALS, "mysticalagriculture.AwakeningPedestalEjectMixin",
                 "mysticalagriculture.InfusionPedestalEjectMixin");

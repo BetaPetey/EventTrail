@@ -8,6 +8,7 @@ import io.github.betapetey.eventtrail.audit.AuditSubject;
 import io.github.betapetey.eventtrail.commands.investigation.PageWindow;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import io.github.betapetey.eventtrail.events.block.ExplosionPartTag;
+import io.github.betapetey.eventtrail.events.item.ItemAuditPayloadCodec;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessPayloadCodec;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransferPayload;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransferPayloadCodec;
@@ -34,6 +35,8 @@ public final class AuditEntryPresenter {
     /** The note a trash target's rows carry (GF-TRASHTARGET): the row names a trash, never a destroyed item. */
     public static final String TRASH_NOTE = " (trash)";
     public static final String INVENTORY_FULL_NOTE = " (inventory full)";
+    /** The note of a use that took no item (creative, Infinity). */
+    public static final String NONE_TAKEN_NOTE = " (none taken)";
     private static final String RENAMED_MARKER = " (renamed \"";
     private static final Pattern COUNTED_ITEM = Pattern.compile("(\\d{1,10})[x×] (.+)", Pattern.DOTALL);
     private static final RowPart SPACE = new RowPart.Joiner(" ");
@@ -272,7 +275,8 @@ public final class AuditEntryPresenter {
     /**
      * Drops and pick-ups: "3x Diamond (renamed "X")" as stored becomes 3×, the item and its ID. The count always shows,
      * a count of one included ("dropped 1× Torch", "dropped 7× Torch"), as it does on every other row with an item
-     * count (a standing Owner rule). A stored count below one shows no count part (there is no such row to show).
+     * count (a standing Owner rule). A stored count below one shows no count part; the only such row is a use that took
+     * none, which says so after the item ("used Arrow (none taken)").
      */
     private static void itemParts(AuditRecord record, List<RowPart> parts) {
         String shown = record.subject().presentationIdentity();
@@ -286,6 +290,16 @@ public final class AuditEntryPresenter {
         } else {
             parts.add(thing(shown, id, RowPart.Role.OBJECT));
         }
+        if (usedWithoutLoss(record)) parts.add(new RowPart.Note(NONE_TAKEN_NOTE));
+    }
+
+    /** A use whose measured count is zero (creative, Infinity): the item was used and the player lost none of it. */
+    private static boolean usedWithoutLoss(AuditRecord record) {
+        if (record.action() != AuditAction.ITEM_USE || !(record.evidence() instanceof AuditEvidence.Item item)) {
+            return false;
+        }
+        ItemAuditPayloadCodec.DecodeResult decoded = ItemAuditPayloadCodec.decode(item.encodedPayload());
+        return decoded.successful() && decoded.payload().quantity() == 0;
     }
 
     private void accessParts(AuditRecord record, AuditEvidence.ContainerAccess access, List<RowPart> parts) {
@@ -521,7 +535,10 @@ public final class AuditEntryPresenter {
         if (record.evidence() instanceof AuditEvidence.Entity entity) {
             return entityDetail(record, entity);
         }
-        return record.subject().presentationIdentity();
+        String shown = record.subject().presentationIdentity();
+        if (!usedWithoutLoss(record)) return shown;
+        Matcher counted = COUNTED_ITEM.matcher(shown);
+        return (counted.matches() ? counted.group(2) : shown) + NONE_TAKEN_NOTE;
     }
 
     private String transferDetail(

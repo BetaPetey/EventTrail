@@ -3,6 +3,7 @@
 class	folder	mods	kinds
 io.github.betapetey.eventtrail.events.bossesrise.BossesRiseLethalHits	bossesrise	block_factorys_bosses	support
 io.github.betapetey.eventtrail.events.createconnected.CreateConnectedBridgeTickets	createconnected	create_connected	support
+io.github.betapetey.eventtrail.events.draconic.DraconicMeltdownBlasts	draconicevolution	draconicevolution	support
 io.github.betapetey.eventtrail.events.farmandcharm.FarmAndCharmCartAccess	farmandcharm	farm_and_charm	support
 io.github.betapetey.eventtrail.events.farmandcharm.FarmAndCharmCarts	farmandcharm	farm_and_charm	support
 io.github.betapetey.eventtrail.events.farmandcharm.FarmAndCharmSowAccess	farmandcharm	farm_and_charm	support
@@ -103,6 +104,7 @@ io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrMenuAdapter	lootr	l
 io.github.betapetey.eventtrail.inventory.adapters.lootr.LootrPersonalMode	lootr	lootr	support
 io.github.betapetey.eventtrail.inventory.adapters.mantle.MantleLecternActions	mantle	mantle	support
 io.github.betapetey.eventtrail.inventory.adapters.megashowdown.MegaShowdownMenuAdapter	megashowdown	mega_showdown	adapter
+io.github.betapetey.eventtrail.inventory.adapters.mekanism.MekanismBinActions	mekanism	mekanism	support
 io.github.betapetey.eventtrail.inventory.adapters.mekanism.MekanismMenuAdapter	mekanism	mekanism	adapter
 io.github.betapetey.eventtrail.inventory.adapters.metalbarrels.MetalBarrelsMenuAdapter	metalbarrels	metalbarrels	adapter
 io.github.betapetey.eventtrail.inventory.adapters.minecolonies.MineColoniesGraveSpec	minecolonies	minecolonies	support
@@ -280,6 +282,10 @@ io.github.betapetey.eventtrail.mixin.createtweakedcontrollers.TweakedLecternBloc
 io.github.betapetey.eventtrail.mixin.createtweakedcontrollers.TweakedLinkedControllerItemMixin	createtweakedcontrollers	create_tweaked_controllers	mixin
 io.github.betapetey.eventtrail.mixin.draconicevolution.DraconicEnderCollectionMixin	draconicevolution	draconicevolution	mixin
 io.github.betapetey.eventtrail.mixin.draconicevolution.DraconicEnderCollectionReceiptMixin	draconicevolution	draconicevolution	mixin
+io.github.betapetey.eventtrail.mixin.draconicevolution.DraconicMeltdownCoreMixin	draconicevolution	draconicevolution	mixin
+io.github.betapetey.eventtrail.mixin.draconicevolution.DraconicMeltdownHelperMixin	draconicevolution	draconicevolution	mixin
+io.github.betapetey.eventtrail.mixin.draconicevolution.DraconicMeltdownLavaMixin	draconicevolution	draconicevolution	mixin
+io.github.betapetey.eventtrail.mixin.draconicevolution.DraconicMeltdownRemovalMixin	draconicevolution	draconicevolution	mixin
 io.github.betapetey.eventtrail.mixin.draconicevolution.DraconicReceptacleMixin	draconicevolution	draconicevolution	mixin
 io.github.betapetey.eventtrail.mixin.easypiglins.EasyPiglinsBartererMixin	easypiglins	easy_piglins	mixin
 io.github.betapetey.eventtrail.mixin.ecologics.EcologicsPlayerPacketMixin	ecologics	ecologics	mixin
@@ -320,6 +326,7 @@ io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalMenuMixin	inte
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalPacketMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.mantle.MantleLecternBookMixin	mantle	mantle	mixin
 io.github.betapetey.eventtrail.mixin.mcjtylib.McjtylibModuleInstallMixin	mcjtylib	mcjtylib	mixin
+io.github.betapetey.eventtrail.mixin.mekanism.MekanismBinMixin	mekanism	mekanism	mixin
 io.github.betapetey.eventtrail.mixin.mekanism.MekanismMeltdownMixin	mekanism	mekanism	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierBlockMixin	mynethersdelight	mynethersdelight	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierEntityMixin	mynethersdelight	mynethersdelight	mixin

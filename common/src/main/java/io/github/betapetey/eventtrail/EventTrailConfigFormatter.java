@@ -60,7 +60,8 @@ public final class EventTrailConfigFormatter {
             new Section("Recording - Entities / Players", List.of(
                     "recording.entities.kills.enabled", "recording.players.deaths.enabled")),
             new Section("Recording - Items", List.of(
-                    "recording.items.drops.enabled", "recording.items.pickups.enabled")),
+                    "recording.items.drops.enabled", "recording.items.pickups.enabled",
+                    "recording.items.uses.enabled")),
 
             new Section("Database", List.of(
                     "database.backend",

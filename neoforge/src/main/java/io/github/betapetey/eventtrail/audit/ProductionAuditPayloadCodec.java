@@ -92,19 +92,19 @@ public final class ProductionAuditPayloadCodec implements AuditPayloadCodec {
             return unavailable(action, itemStatus(decoded.status()));
         }
         ItemAuditPayload payload = decoded.payload();
-        ItemAuditPayload.Outcome required = action == AuditAction.ITEM_DROP
-                ? ItemAuditPayload.Outcome.DROP
-                : ItemAuditPayload.Outcome.PICKUP;
-        if (payload.outcome() != required
+        AuditEvidence.ItemOutcome outcome = switch (payload.outcome()) {
+            case DROP -> AuditEvidence.ItemOutcome.DROP;
+            case PICKUP -> AuditEvidence.ItemOutcome.PICKUP;
+            case USE -> AuditEvidence.ItemOutcome.USE;
+        };
+        if (outcome != action.itemOutcome()
                 || !payload.itemId().toString().equals(technicalSubject)) {
             return unavailable(action, AuditEvidence.Status.MALFORMED);
         }
         return new DecodedProjection(
                 new AuditEvidence.Item(
                         ItemAuditPayloadCodec.CURRENT_VERSION,
-                        required == ItemAuditPayload.Outcome.DROP
-                                ? AuditEvidence.ItemOutcome.DROP
-                                : AuditEvidence.ItemOutcome.PICKUP,
+                        outcome,
                         encoded),
                 AuditSubject.Kind.ITEM,
                 playerTraits(payload.actorState() == ItemAuditPayload.ActorState.SYNTHETIC_PLAYER),

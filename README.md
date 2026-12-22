@@ -69,7 +69,8 @@ it yourself.
 - items players put into and take out of containers;
 - container opens and closes, when the server can prove the exact menu and target;
 - entity kills and player deaths;
-- item drops and pickups; and
+- item drops and pickups;
+- arrows and fireworks used in a bow or crossbow; and
 - explosions.
 
 Container recording covers vanilla containers and some storage mods. It records only transfers it can attribute to a
@@ -182,11 +183,15 @@ Optional filters, in any order: `player:`, `action:`, `block:`, `item:`, `entity
 ANDed.
 
 The actions are `break`, `place`, `container_open`, `container_closed`, `container_deposit`,
-`container_withdrawal`, `kill`, `death`, `drop`, `pickup` and `explosion`. Leaving out `action:` matches every
-action. Deposits and withdrawals are shown as **added** and **took** rows, for example "added 7× Diamond to Chest" and "took 7× Diamond from Chest".
+`container_withdrawal`, `kill`, `death`, `drop`, `pickup`, `use` and `explosion`. Leaving out `action:` matches every
+action. A `use` row is written when a player's bow or crossbow takes an arrow or a firework: at the shot for a bow,
+at loading for a crossbow. When nothing was taken, as in creative or with Infinity, it reads
+"used Arrow (none taken)".
+
+Deposits and withdrawals are shown as **added** and **took** rows, for example "added 7× Diamond to Chest" and "took 7× Diamond from Chest".
 
 `block:` matches the block of break, place and explosion rows, and a name in quotes also matches the container of
-open, close, deposit and withdrawal rows by the name it was logged with. `item:` matches the item of drop, pickup,
+open, close, deposit and withdrawal rows by the name it was logged with. `item:` matches the item of drop, pickup, use,
 deposit and withdrawal rows and the weapon of a kill or death. `entity:` matches the victim, the killer or the "via"
 entity of kill and death rows. Each takes one value or a comma list:
 
@@ -458,7 +463,8 @@ Main settings:
   `recording.blocks.multiPlace.enabled`, `recording.blocks.explosions.enabled`,
   `recording.containers.access.enabled`, `recording.containers.deposits.enabled`,
   `recording.containers.withdrawals.enabled`, `recording.entities.kills.enabled`,
-  `recording.players.deaths.enabled`, `recording.items.drops.enabled` and `recording.items.pickups.enabled`.
+  `recording.players.deaths.enabled`, `recording.items.drops.enabled`, `recording.items.pickups.enabled`
+  and `recording.items.uses.enabled`.
 
 Keep database passwords only in the server's own configuration file, and do not post that file in a bug report
 without removing them.

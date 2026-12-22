@@ -83,6 +83,7 @@ public class EventTrailConfig {
     public static final BooleanValue TRACK_PLAYER_DEATHS = new BooleanValue("recording.players.deaths.enabled", true);
     public static final BooleanValue TRACK_ITEM_DROPS = new BooleanValue("recording.items.drops.enabled", true);
     public static final BooleanValue TRACK_ITEM_PICKUPS = new BooleanValue("recording.items.pickups.enabled", true);
+    public static final BooleanValue TRACK_ITEM_USES = new BooleanValue("recording.items.uses.enabled", true);
 
     // Database backend. SQLite is intentionally the default and requires no setup.
     public static final StringValue DATABASE_BACKEND = new StringValue("database.backend", "sqlite");
@@ -126,6 +127,7 @@ public class EventTrailConfig {
             TRACK_MULTI_BLOCK_PLACE, TRACK_EXPLOSIONS,
             TRACK_CONTAINER_ACCESS, TRACK_CONTAINER_DEPOSITS, TRACK_CONTAINER_WITHDRAWALS,
             TRACK_ENTITY_KILLS, TRACK_PLAYER_DEATHS, TRACK_ITEM_DROPS, TRACK_ITEM_PICKUPS,
+            TRACK_ITEM_USES,
             MYSQL_SSL, POSTGRESQL_SSL, DATABASE_SPOOL_ENABLED
     };
 

@@ -30,7 +30,7 @@ final class EventTrailConfigInput {
                     "recording.containers.access.enabled", "recording.containers.deposits.enabled",
                     "recording.containers.withdrawals.enabled", "recording.entities.kills.enabled",
                     "recording.players.deaths.enabled", "recording.items.drops.enabled",
-                    "recording.items.pickups.enabled" -> {
+                    "recording.items.pickups.enabled", "recording.items.uses.enabled" -> {
                 Properties one = new Properties();
                 one.setProperty(key, raw);
                 yield Boolean.toString(EventTrailConfig.parseBooleanProperty(one, key, true, ignored -> {}));

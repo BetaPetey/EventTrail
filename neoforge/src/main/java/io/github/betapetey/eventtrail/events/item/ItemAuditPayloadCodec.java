@@ -125,6 +125,7 @@ public final class ItemAuditPayloadCodec {
         return switch (value) {
             case DROP -> "drop";
             case PICKUP -> "pickup";
+            case USE -> "use";
         };
     }
 
@@ -132,6 +133,7 @@ public final class ItemAuditPayloadCodec {
         return switch (value) {
             case "drop" -> ItemAuditPayload.Outcome.DROP;
             case "pickup" -> ItemAuditPayload.Outcome.PICKUP;
+            case "use" -> ItemAuditPayload.Outcome.USE;
             default -> null;
         };
     }

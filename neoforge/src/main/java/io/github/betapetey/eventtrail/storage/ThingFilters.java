@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
  *   <li>{@code block:} the block of break, place and explosion rows ({@code block_state} up to '[', and the block's
  *   logged name); and, for a quoted name only, the container of container access and transfer rows by its logged
  *   name (G17 (a) name half, lead D-380).</li>
- *   <li>{@code item:} the item of drop and pickup rows ({@code block_state} and the item's logged name), of
+ *   <li>{@code item:} the item of drop, pickup and use rows ({@code block_state} and the item's logged name), of
  *   container deposit and withdrawal rows (the item ID that opens the transfer payload), and the weapon of kill and
  *   death rows (the weapon's stored item ID) (G19 (a)).</li>
  *   <li>{@code entity:} the victim, the killer and the "via" entity of kill and death rows: the victim by
@@ -45,7 +45,8 @@ public record ThingFilters(
 
     static final List<AuditAction> BLOCK_ACTIONS =
             List.of(AuditAction.BLOCK_BREAK, AuditAction.BLOCK_PLACE, AuditAction.EXPLOSION);
-    static final List<AuditAction> ITEM_ACTIONS = List.of(AuditAction.ITEM_DROP, AuditAction.ITEM_PICKUP);
+    static final List<AuditAction> ITEM_ACTIONS =
+            List.of(AuditAction.ITEM_DROP, AuditAction.ITEM_PICKUP, AuditAction.ITEM_USE);
     static final List<AuditAction> TRANSFER_ACTIONS =
             List.of(AuditAction.CONTAINER_DEPOSIT, AuditAction.CONTAINER_WITHDRAWAL);
     static final List<AuditAction> ENTITY_ACTIONS = List.of(AuditAction.ENTITY_KILL, AuditAction.ENTITY_DEATH);

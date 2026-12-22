@@ -1,5 +1,6 @@
 package io.github.betapetey.eventtrail.events.platform;
 
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator.Transfer;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
@@ -22,6 +23,7 @@ import java.util.function.BooleanSupplier;
 /** Custody of the one module put by BaseBlock's accepted ModuleTools call. */
 final class McjtylibModuleInstallActions {
     private static final String HANDLER = "mcjty.lib.container.GenericItemHandler";
+    private static final String AUTOMATION = "mcjty.lib.container.AutomationFilterItemHander";
     private static final String POWER = "mcjty.rftoolspower.modules.dimensionalcell.blocks.DimensionalCell";
     private static final String UTILITY = "mcjty.rftoolsutility.modules.";
     private static final int MAX_BACKING_SLOTS = 64;
@@ -65,14 +67,28 @@ final class McjtylibModuleInstallActions {
 
         var field = owner.getDeclaredField("items");
         if (!HANDLER.equals(field.getType().getName()) || !field.trySetAccessible()
-                || !(field.get(holder) instanceof IItemHandlerModifiable handler)
-                || level.getCapability(Capabilities.ItemHandler.BLOCK, position, null) != handler) return null;
+                || !(field.get(holder) instanceof IItemHandlerModifiable handler)) return null;
         var receiver = field.getType().getDeclaredField("tileEntity");
         if (!receiver.trySetAccessible() || receiver.get(handler) != holder) return null;
 
+        // These devices declare their items for automation, so McJtyLib offers a new wrapper on every request.
+        var offered = level.getCapability(Capabilities.ItemHandler.BLOCK, position, null);
+        if (offered == null || !AUTOMATION.equals(offered.getClass().getName())) return null;
+        var wrapped = offered.getClass().getDeclaredField("wrapped");
+        if (wrapped.getType() != field.getType() || !wrapped.trySetAccessible()
+                || !offersOwnHandler(level, position, wrapped, handler)) return null;
+
         int slots = handler.getSlots();
         if (slots <= route.last() || slots > MAX_BACKING_SLOTS) return null;
-        return new Witness(player, level, position, block, holder, field, handler, inventory, slots, route.last());
+        return new Witness(player, level, position, block, holder, field, wrapped, handler, inventory, slots,
+                route.last());
+    }
+
+    /** Whether the block offers exactly McJtyLib's automation wrapper over the device's own handler. */
+    private static boolean offersOwnHandler(ServerLevel level, BlockPos position, Field wrapped, Object handler)
+            throws IllegalAccessException {
+        var offered = level.getCapability(Capabilities.ItemHandler.BLOCK, position, null);
+        return offered != null && offered.getClass() == wrapped.getDeclaringClass() && wrapped.get(offered) == handler;
     }
 
     static boolean commandActive() {
@@ -86,6 +102,7 @@ final class McjtylibModuleInstallActions {
         private final Block block;
         private final BlockEntity holder;
         private final Field field;
+        private final Field wrapped;
         private final IItemHandlerModifiable handler;
         private final Inventory inventory;
         private final ItemStack[] storeBefore;
@@ -96,17 +113,20 @@ final class McjtylibModuleInstallActions {
         private final ItemStack moved;
         private boolean observed;
         private boolean repeated;
+        private boolean installed;
         private boolean completed;
         private boolean command;
 
         private Witness(ServerPlayer player, ServerLevel level, BlockPos position, Block block, BlockEntity holder,
-                        Field field, IItemHandlerModifiable handler, Inventory inventory, int slots, int last) {
+                        Field field, Field wrapped, IItemHandlerModifiable handler, Inventory inventory, int slots,
+                        int last) {
             this.player = player;
             this.level = level;
             this.position = position;
             this.block = block;
             this.holder = holder;
             this.field = field;
+            this.wrapped = wrapped;
             this.handler = handler;
             this.inventory = inventory;
             this.handSlot = inventory.selected;
@@ -133,10 +153,15 @@ final class McjtylibModuleInstallActions {
                     && !player.isShiftKeyDown() && stack == player.getMainHandItem() && matches(false);
             observed = true;
             completed = false;
-            if (!enter) return original.getAsBoolean();
+            if (!enter) {
+                boolean accepted = original.getAsBoolean();
+                installed |= accepted;
+                return accepted;
+            }
             command = commandActive();
             boolean accepted = original.getAsBoolean();
             command |= commandActive();
+            installed |= accepted;
             completed = accepted && matches(true);
             return accepted;
         }
@@ -145,8 +170,12 @@ final class McjtylibModuleInstallActions {
             return command || commandActive() || commandAtBegin != CommandEntryCount.count();
         }
 
+        /** The one proven deposit, or null. An install that went in without proof is counted as a recording gap. */
         Transfer transfer() throws IllegalAccessException {
-            if (repeated || !completed || !matches(true)) return null;
+            if (repeated || !completed || !matches(true)) {
+                if (installed) UniversalContainerTracker.reportUnattributableAction(null, "RFTools module install not proven");
+                return null;
+            }
             return new Transfer(TransactionDirection.DEPOSIT, InventoryItemIdentity.of(moved), 1L);
         }
 
@@ -156,7 +185,7 @@ final class McjtylibModuleInstallActions {
                     || level.getBlockEntity(position) != holder || holder.getLevel() != level || holder.isRemoved()
                     || level.getBlockState(position).getBlock() != block || holder.getBlockState().getBlock() != block
                     || field.get(holder) != handler || handler.getSlots() != storeBefore.length
-                    || level.getCapability(Capabilities.ItemHandler.BLOCK, position, null) != handler) return false;
+                    || !offersOwnHandler(level, position, wrapped, handler)) return false;
 
             for (int slot = 0; slot < storeBefore.length; slot++) {
                 ItemStack expected = installed && slot == destination ? moved : storeBefore[slot];

@@ -22,6 +22,7 @@ public enum LookupActionSelector {
     DEATH("death", AuditAction.ENTITY_DEATH, null),
     DROP("drop", AuditAction.ITEM_DROP, null),
     PICKUP("pickup", AuditAction.ITEM_PICKUP, null),
+    USE("use", AuditAction.ITEM_USE, null),
     EXPLOSION("explosion", AuditAction.EXPLOSION, null);
 
     private static final List<LookupActionSelector> CATALOG = List.of(values());
@@ -53,6 +54,7 @@ public enum LookupActionSelector {
             case "death", "entitydeath", "entity_death" -> DEATH;
             case "drop", "itemdrop", "item_drop" -> DROP;
             case "pickup", "itempickup", "item_pickup" -> PICKUP;
+            case "use", "itemuse", "item_use" -> USE;
             case "explosion" -> EXPLOSION;
             default -> null;
         };

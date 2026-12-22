@@ -4810,8 +4810,13 @@ public final class UniversalContainerTracker {
                         .map(WholeMenuPhysicalTargetResolver.ResolvedTarget::ownedMenu)
                         .filter(owned::sameNativeCells)
                         .map(WholeMenuPhysicalTargetResolver.OwnedMenu::description);
-        var backing = MenuPhysicalBacking.resolveOwnedStandard(menu, player.getInventory(), opening.stableContextKey(),
-                opening.backingContextKind(), describe);
+        var kind = opening.backingContextKind();
+        // The proven Fridge pair has two physical members and only direct opening-player slots.
+        var backing = kind == BackingContextKind.COMPOUND_BLOCK
+                && WholeMenuPhysicalTargetResolver.isCookingForBlockheadsMenu(menu)
+                ? MenuPhysicalBacking.resolve(menu, player.getInventory(), opening.stableContextKey(), kind, describe)
+                : MenuPhysicalBacking.resolveOwnedStandard(menu, player.getInventory(), opening.stableContextKey(),
+                        kind, describe);
         if (backing.isEmpty()) return false;
         MenuPhysicalBacking currentBacking = backing.orElseThrow();
         BlockPos pos = opening.accessPosition();
@@ -5779,6 +5784,7 @@ public final class UniversalContainerTracker {
         private boolean guardsPhysicalMenuCommandCredit() {
             return crateCart || isAdapterEntityMenu() || isCreatePackagePort()
                     || isCreateSchematic() || isCataclysmMinistrosity() || isSecurityCraftScanner()
+                    || isCookingForBlockheadsOwnedMenu()
                     || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
@@ -5803,6 +5809,11 @@ public final class UniversalContainerTracker {
             return physicalBacking != null && physicalLocation != null
                     && target.backingContextKind() == BackingContextKind.ENTITY_BOUND
                     && adapterKey(adapter) == AdapterKey.MEKANISM;
+        }
+
+        private boolean isCookingForBlockheadsOwnedMenu() {
+            return adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
+                    && WholeMenuPhysicalTargetResolver.isCookingForBlockheadsMenu(menu);
         }
 
         private boolean isCreatePackagePort() {

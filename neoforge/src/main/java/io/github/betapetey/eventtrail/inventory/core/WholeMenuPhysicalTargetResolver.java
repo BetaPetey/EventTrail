@@ -134,6 +134,9 @@ public final class WholeMenuPhysicalTargetResolver {
             return base.getName().equals(cartBase) ? base : null;
         }
     }
+    private static final int KITCHEN_PLAYER_SLOTS = 36;
+    private static final int FRIDGE_CELLS = 27;
+    private static final String KITCHEN = OwnedBackingProof.KITCHEN;
 
     private WholeMenuPhysicalTargetResolver() {}
 
@@ -168,6 +171,14 @@ public final class WholeMenuPhysicalTargetResolver {
 
     public static boolean isSecurityCraftScannerMenu(AbstractContainerMenu menu) {
         return menu != null && menu.getClass().getName().equals(SCANNER_MENU);
+    }
+
+    public static boolean isCookingForBlockheadsMenu(AbstractContainerMenu menu) {
+        if (menu == null) return false;
+        return switch (menu.getClass().getName()) {
+            case KITCHEN + "menu.CounterMenu", KITCHEN + "menu.FridgeMenu", KITCHEN + "menu.OvenMenu" -> true;
+            default -> false;
+        };
     }
 
     public static Optional<ResolvedTarget> resolve(
@@ -305,6 +316,9 @@ public final class WholeMenuPhysicalTargetResolver {
                 return Optional.empty();
             }
             Optional<OwnedMenu> described;
+            if (isCookingForBlockheadsMenu(menu)) {
+                return resolveKitchen(menu, playerInventory, level, position, owner, failureReporter);
+            }
             boolean controllerMenu = isXnetControllerMenu(menu);
             boolean controllerOwner = OwnedBackingProof.XNET_CONTROLLER.equals(owner.getClass().getName());
             if (controllerMenu || controllerOwner) {
@@ -550,6 +564,150 @@ public final class WholeMenuPhysicalTargetResolver {
             }
         }
         return true;
+    }
+
+    private static Optional<ResolvedTarget> resolveKitchen(AbstractContainerMenu menu, Inventory inventory,
+            Level level, BlockPos pos, BlockEntity owner, Consumer<Throwable> failureReporter)
+            throws ReflectiveOperationException {
+        String kitchen = OwnedBackingProof.kitchenOwner(owner);
+        if (kitchen == null || !isKitchenBlock(owner, level, pos, kitchen)) return Optional.empty();
+        String menuKind = kitchen.equals("Cabinet") ? "Counter" : kitchen;
+        Class<?> menuType = menu.getClass();
+        if (!menuType.getName().equals(KITCHEN + "menu." + menuKind + "Menu")) return Optional.empty();
+        String ownerField = switch (menuKind) {
+            case "Counter" -> "tileCounter";
+            case "Fridge" -> "tileFridge";
+            case "Oven" -> "oven";
+            default -> throw new IllegalStateException(menuKind);
+        };
+        if (OwnedBackingProof.readMachineMenuField(menuType, ownerField, menu) != owner) return Optional.empty();
+        boolean oven = menuKind.equals("Oven");
+        if (oven && OwnedBackingProof.readMachineMenuField(menuType, "player", menu) != inventory.player) {
+            return Optional.empty();
+        }
+
+        // The native FridgeMenu holds one CombinedContainer, whose first window belongs to the upper half.
+        // Verify its cached offsets and children against the live pair before projecting either leaf.
+        Slot first = menu.slots.getFirst();
+        if (first == null || first.container == null) return Optional.empty();
+        Container slotStore = first.container;
+        List<BlockEntity> members = List.of(owner);
+        List<OwnedBackingProof.Cell> cells;
+        if (menuKind.equals("Fridge")) {
+            members = fridgeMembers(level, pos, owner);
+            if (members.isEmpty()) return Optional.empty();
+        }
+        if (members.size() == 2) {
+            if (slotStore == null || !slotStore.getClass().getName()
+                    .equals(OwnedBackingProof.BALM_CONTAINER + "CombinedContainer")) return Optional.empty();
+            var upper = OwnedBackingProof.kitchenStore(members.get(1));
+            var lower = OwnedBackingProof.kitchenStore(members.getFirst());
+            Class<?> combined = slotStore.getClass();
+            var parts = (Container[]) OwnedBackingProof.readMachineMenuField(combined, "containers", slotStore);
+            var ends = (int[]) OwnedBackingProof.readMachineMenuField(combined, "baseIndex", slotStore);
+            if (upper == null || lower == null || upper == lower
+                    || parts == null || parts.length != 2 || parts[0] != upper || parts[1] != lower
+                    || ends == null || ends.length != 2 || ends[0] != FRIDGE_CELLS || ends[1] != 2 * FRIDGE_CELLS
+                    || (int) OwnedBackingProof.readMachineMenuField(combined, "totalSlots", slotStore)
+                        != 2 * FRIDGE_CELLS) return Optional.empty();
+            var upperProof = OwnedBackingProof.prove(members.get(1), upper, failureReporter);
+            var lowerProof = OwnedBackingProof.prove(members.getFirst(), lower, failureReporter);
+            if (!upperProof.accepted() || !lowerProof.accepted()
+                    || upperProof.cells().getFirst().leaf().contentsIdentity()
+                        == lowerProof.cells().getFirst().leaf().contentsIdentity()) return Optional.empty();
+            cells = new ArrayList<>(2 * FRIDGE_CELLS);
+            cells.addAll(upperProof.cells());
+            cells.addAll(lowerProof.cells());
+        } else {
+            var proof = OwnedBackingProof.prove(owner, slotStore, failureReporter);
+            if (!proof.accepted()) return Optional.empty();
+            cells = proof.cells();
+        }
+
+        if (menu.slots.size() != cells.size() + KITCHEN_PLAYER_SLOTS) return Optional.empty();
+        var slots = new ArrayList<MenuPhysicalBacking.DeclaredSlot>(menu.slots.size());
+        var backings = new ArrayList<MenuPhysicalBacking.Backing>(members.size());
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot == null || slot.index != i) return Optional.empty();
+            if (i >= cells.size()) {
+                int playerCell = (i - cells.size() + 9) % KITCHEN_PLAYER_SLOTS;
+                if (slot.getClass() != Slot.class || slot.container != inventory
+                        || slot.getSlotIndex() != playerCell) return Optional.empty();
+                slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, InventorySlotRole.PLAYER, Optional.empty()));
+                continue;
+            }
+            if (slot.container != slotStore || !isKitchenSlot(slot, i, oven, owner, inventory)
+                    || slot.getSlotIndex() != i) return Optional.empty();
+            var cell = cells.get(i);
+            var leaf = cell.leaf();
+            if (cell.index() == 0) {
+                backings.add(new MenuPhysicalBacking.Backing(leaf.identity(), leaf.size(), leaf::read));
+            }
+            var access = new MenuSlotAccess(leaf.identity(), cell.index(), () -> leaf.read(cell.index()));
+            slots.add(new MenuPhysicalBacking.DeclaredSlot(i, slot, kitchenRole(i, oven), Optional.of(access)));
+        }
+        var owned = new OwnedMenu(new MenuPhysicalBacking.Description(owner, backings, slots, true,
+                List.copyOf(members)), cells);
+        List<BlockPos> positions = members.stream().map(member -> member.getBlockPos().immutable()).toList();
+        String key = blockKey(level, positions.getFirst());
+        if (members.size() == 2) {
+            BlockPos upperPos = positions.get(1);
+            key += "|" + upperPos.getX() + "," + upperPos.getY() + "," + upperPos.getZ();
+        }
+        return Optional.of(new ResolvedTarget(null, members, positions, pos, key, members.size() == 2
+                ? BackingContextKind.COMPOUND_BLOCK : BackingContextKind.WORLD_BLOCK, owned));
+    }
+
+    private static boolean isKitchenBlock(BlockEntity owner, Level level, BlockPos pos, String kitchen) {
+        var block = owner.getBlockState().getBlock();
+        return block == level.getBlockState(pos).getBlock()
+                && block.getClass().getName().equals(KITCHEN + "block." + kitchen + "Block");
+    }
+
+    private static List<BlockEntity> fridgeMembers(Level level, BlockPos pos, BlockEntity clicked) {
+        var block = clicked.getBlockState().getBlock();
+        boolean below = level.getBlockState(pos.below()).getBlock() == block;
+        boolean above = level.getBlockState(pos.above()).getBlock() == block;
+        if (!below && !above) return List.of(clicked);
+        if (below && above) return List.of();
+
+        BlockPos otherPos = below ? pos.below() : pos.above();
+        if (!level.hasChunkAt(otherPos)) return List.of();
+        BlockEntity other = level.getBlockEntity(otherPos);
+        if (!isCurrentMember(other, level, otherPos, other) || other.getClass() != clicked.getClass()
+                || other.getBlockState().getBlock() != block
+                || level.getBlockState(below ? otherPos.below() : otherPos.above()).getBlock() == block) return List.of();
+        return below ? List.of(other, clicked) : List.of(clicked, other);
+    }
+
+    private static boolean isKitchenSlot(Slot slot, int index, boolean oven, BlockEntity owner, Inventory inventory)
+            throws ReflectiveOperationException {
+        if (!oven || index < 3) return slot.getClass() == Slot.class;
+        String expected = index == 3 ? "SlotOvenFuel"
+                : index < 7 ? "OvenResultSlot" : index < 16 ? "SlotOven" : "SlotOvenTool";
+        Class<?> type = slot.getClass();
+        if (type.getSuperclass() != Slot.class || !type.getName().equals(KITCHEN + "menu.slot." + expected)) {
+            return false;
+        }
+        if (index < 4 || index >= 7) return nativeSlotAccess(slot, false);
+        // The native result slot's remove(int) counts the take then delegates to Slot.remove on this same cell.
+        for (var method : type.getDeclaredMethods()) {
+            if (!Modifier.isStatic(method.getModifiers()) && SLOT_ACCESS.contains(method.getName())
+                    && !(method.getName().equals("remove") && method.getReturnType() == ItemStack.class
+                        && method.getParameterCount() == 1 && method.getParameterTypes()[0] == int.class)) return false;
+        }
+        return OwnedBackingProof.readMachineMenuField(type, "tileEntity", slot) == owner
+                && OwnedBackingProof.readMachineMenuField(type, "player", slot) == inventory.player;
+    }
+
+    private static InventorySlotRole kitchenRole(int index, boolean oven) {
+        if (!oven) return InventorySlotRole.STORAGE;
+        if (index < 3) return InventorySlotRole.MACHINE_INPUT;
+        if (index == 3) return InventorySlotRole.MACHINE_FUEL;
+        if (index < 7) return InventorySlotRole.MACHINE_OUTPUT;
+        if (index < 16) return InventorySlotRole.MACHINE_BUFFER;
+        return InventorySlotRole.REAL_TOOL;
     }
 
     private static Optional<OwnedMenu> describePackagePort(AbstractContainerMenu menu, Inventory inventory,

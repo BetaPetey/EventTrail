@@ -24,6 +24,8 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -220,6 +222,29 @@ public final class EntityRemovalKills {
             return frame != null && !frame.closed && frame.kind == Kind.ATTACK && frame.target == target ? frame.player : null;
         } catch (Throwable failure) {
             report("attacking", failure);
+            return null;
+        }
+    }
+
+    /**
+     * The player of this thread's open, unclosed ATTACK frame when the frame's own target was removed in this frame (its
+     * pending removal is the target itself, not a whole it is part of), that removal has happened with the reason seen,
+     * and the target is in {@code level} exactly at {@code center} (a blast the removed entity sets off at its own
+     * coordinates: Draconic's GuardianCrystalEntity.hurt). Null otherwise. Read-only; never throws.
+     */
+    static ServerPlayer attackRemovedNow(Level level, Vec3 center) {
+        if (OPEN.get() == 0 || level == null || center == null) return null;
+        try {
+            Frame frame = ACTIVE.get();
+            if (frame == null || frame.closed || frame.kind != Kind.ATTACK) return null;
+            Pending pending = frame.pending;
+            Entity target = frame.target;
+            if (pending == null || target == null || pending.victim() != target) return null;
+            if (!committed(target.isRemoved(), target.getRemovalReason(), pending.reason())) return null;
+            if (target.level() != level || !center.equals(target.position())) return null;
+            return frame.player;
+        } catch (Throwable failure) {
+            report("attack removal", failure);
             return null;
         }
     }

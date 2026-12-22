@@ -7,6 +7,7 @@ import io.github.betapetey.eventtrail.events.spells.ArsSpellAuditRuntime;
 import io.github.betapetey.eventtrail.events.spells.IronsSpellAuditRuntime;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -28,6 +29,7 @@ import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.vehicle.MinecartTNT;
 import net.minecraft.world.level.Explosion;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -38,6 +40,7 @@ import net.neoforged.neoforge.event.level.ExplosionEvent;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -84,6 +87,12 @@ import java.util.concurrent.atomic.LongAdder;
  * same bracket (read at its {@code ExplosionEvent.Detonate}).</p>
  *
  * <p>An end crystal or TNT minecart's own blast names a player on its block rows only with exact attack or projectile hit proof.</p>
+ *
+ * <p>Attack removal (Owner 10:37 PM 12-19, Draconic #11 G): a null-source explosion set off, with no bracket open, inside
+ * a real player's own open packet-bound attack frame whose target this attack removed and that explodes exactly at the
+ * removed target's position (a Draconic Guardian Crystal broken by a melee hit) names him on its block rows only
+ * ({@link #attackRemovalExplosionActor}); a kill in that blast names nobody. Never inside a command, a hit-back, a
+ * masked launch or while another explosion removes blocks.</p>
  *
  * <p>No kill credit ever comes from Minecraft's kill credit (p2gf-13 F3). Every hook-facing method catches
  * {@link Throwable}, counts it and answers "not proven", so the game's call always runs.</p>
@@ -464,6 +473,28 @@ public final class NeoForgeLaunchEvidence {
     }
 
     /**
+     * Attack removal (Draconic #11 G): the player of this thread's open packet-bound attack frame when no bracket is
+     * open, the frame's own target was removed in this attack (the removal seen and committed) and {@code explosion}
+     * is centred exactly on that removed target in {@code level} (a Guardian Crystal's {@code hurt} discards it, then
+     * explodes with no source at its own coordinates). Never inside a command (either form), a hit-back, a masked
+     * launch or while another explosion removes blocks in {@code level}; a null level or explosion is nobody. The
+     * caller asks only for an explosion with no direct and no indirect source. Never throws.
+     */
+    static ServerPlayer attackRemovalExplosionActor(Level level, Explosion explosion) {
+        try {
+            if (level == null || explosion == null) return null;
+            if (CommandPresence.inCommand() || RetaliationScope.hitBackOpen()) return null;
+            if (OPEN.get() > 0 && innermost() != null) return null;
+            ServerPlayer player = EntityRemovalKills.attackRemovedNow(level, explosion.center());
+            if (player == null || !realPlayer(player) || PlayerActionScopes.masksLaunch(player.getUUID())) return null;
+            return ExplosionRemovalAudit.removingBlocksNow(level) ? null : player;
+        } catch (Throwable failure) {
+            report("attack removal", failure);
+            return null;
+        }
+    }
+
+    /**
      * G-LAUNCH-SCOPES: the player of this thread's own open use-tick or payload scope, when no packet context is stored on
      * this thread at all (an invalidated one never falls back), no bracket is open, and no command, hit-back or other
      * explosion removing blocks in {@code level} is running. He is real and listed, not removed, on his own server thread
@@ -564,6 +595,42 @@ public final class NeoForgeLaunchEvidence {
                             && onlinePlayer(server, playerId) != null));
         } catch (Throwable failure) {
             report("ticket", failure);
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Draconic #11 M2 (Owner 10:37 PM 12-19): the block-entity twin of {@link #ticket(Entity, String)}. A ticket for the
+     * player of this thread's own unsuspended acting scope (ACTING_SCOPES, his break session included: rule 4's scope
+     * set), asked while his action makes {@code owner} certain to explode later (a Draconic reactor core set
+     * BEYOND_HOPE inside his break of a component). Every mask {@link #nullSourceExplosionActor} applies: never inside a
+     * command (either form), a hit-back, an open bracket, a masked launch or while another explosion removes blocks in
+     * the owner's level; the player real, listed and in the owner's level; the owner not removed, in a server level, on
+     * its server thread. Empty otherwise. The ticket names him on block rows only (no kill reader reads it). Never
+     * throws.
+     */
+    public static Optional<BlockTicket> blockTicket(BlockEntity owner, String neutralLabel) {
+        try {
+            if (owner == null || owner.isRemoved() || !(owner.getLevel() instanceof ServerLevel level)
+                    || !onServerThread(level)) {
+                return Optional.empty();
+            }
+            if (CommandPresence.inCommand() || RetaliationScope.hitBackOpen()) return Optional.empty();
+            if (OPEN.get() > 0 && innermost() != null) return Optional.empty();
+            ServerPlayer player = PlayerActionScopes.launchActor(ACTING_SCOPES);
+            if (player == null || !realPlayer(player) || PlayerActionScopes.masksLaunch(player.getUUID())
+                    || player.level() != level) {
+                return Optional.empty();
+            }
+            if (ExplosionRemovalAudit.removingBlocksNow(level)) return Optional.empty();
+            Optional<ActorProvenance> actor = ExplosionActorProvenance.playerIdentity(player.getUUID(),
+                    player.getName().getString(), false, ActorProvenance.Causality.IMMEDIATE_SECONDARY,
+                    "explosion caused by player");
+            if (actor.isEmpty() || actor.get().actorKind() != ActorProvenance.ActorKind.PLAYER) return Optional.empty();
+            return Optional.of(new BlockTicket(actor.get(), neutralLabel, owner, level, player.getUUID(),
+                    player.server));
+        } catch (Throwable failure) {
+            report("block ticket", failure);
             return Optional.empty();
         }
     }
@@ -726,6 +793,63 @@ public final class NeoForgeLaunchEvidence {
     /** Whether a bracket is open on this thread (for tests and the hot paths). */
     static boolean bracketOpen() {
         return OPEN.get() > 0 && innermost() != null;
+    }
+
+    /**
+     * Draconic #11 M2: a player's proof bound to one block entity, made only by {@link #blockTicket}. In memory only, weakly
+     * held (a stored ticket never keeps its block entity alive). {@link #ticket} answers the player while that very
+     * block entity is still the one loaded at its position in its level and the player is online; {@link #handOn}
+     * passes the proof on, while it still holds, to work the owner's own action started (a meltdown's removal process,
+     * which outlives the core block), alive while the player is online. Never throws.
+     */
+    public static final class BlockTicket {
+        private final ActorProvenance actor;
+        private final String neutralLabel;
+        private final WeakReference<BlockEntity> owner;
+        private final WeakReference<ServerLevel> level;
+        private final BlockPos at;
+        private final UUID playerId;
+        private final MinecraftServer server;
+
+        private BlockTicket(ActorProvenance actor, String neutralLabel, BlockEntity owner, ServerLevel level,
+                            UUID playerId, MinecraftServer server) {
+            this.actor = actor;
+            this.neutralLabel = neutralLabel;
+            this.owner = new WeakReference<>(owner);
+            this.level = new WeakReference<>(level);
+            this.at = owner.getBlockPos().immutable();
+            this.playerId = playerId;
+            this.server = server;
+        }
+
+        /** The launch ticket for the owner's own explosion: the player while {@link #live()} holds. */
+        public ExplosionRemovalAudit.LaunchTicket ticket() {
+            return new ExplosionRemovalAudit.LaunchTicket(actor, neutralLabel, this::live);
+        }
+
+        /**
+         * A launch ticket for work the owner's explosion hands on (outliving the owner block): present only while this
+         * ticket still holds and no command runs; it then names the player while he is online.
+         */
+        public Optional<ExplosionRemovalAudit.LaunchTicket> handOn() {
+            try {
+                if (CommandPresence.inCommand() || !live()) return Optional.empty();
+                return Optional.of(new ExplosionRemovalAudit.LaunchTicket(actor, neutralLabel,
+                        () -> onlinePlayer(server, playerId) != null));
+            } catch (Throwable failure) {
+                report("hand on", failure);
+                return Optional.empty();
+            }
+        }
+
+        /** The very owner, not removed, still in its level, its chunk loaded and still the one at its position. */
+        boolean live() {
+            BlockEntity entity = owner.get();
+            ServerLevel world = level.get();
+            return entity != null && world != null && !entity.isRemoved() && entity.getLevel() == world
+                    && world.hasChunkAt(at) && world.getBlockEntity(at) == entity
+                    && onlinePlayer(server, playerId) != null;
+        }
     }
 
     /** One open bracket: a proven projectile's tick or a marked bolt's strike. */
