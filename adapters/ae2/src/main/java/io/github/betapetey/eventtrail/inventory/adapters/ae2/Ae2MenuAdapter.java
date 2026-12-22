@@ -12,6 +12,7 @@ import io.github.betapetey.eventtrail.inventory.access.GameAccessPoints;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
+import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
 import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
 import io.github.betapetey.eventtrail.inventory.spi.MenuAdapterContext;
 import io.github.betapetey.eventtrail.inventory.spi.MenuAccessTarget;
@@ -59,7 +60,12 @@ public final class Ae2MenuAdapter implements MenuTransactionAdapter {
         if (context == null || !(context.menu() instanceof MEStorageMenu)) {
             return AdapterMatch.NO_MATCH;
         }
-        return classifyMenuClassName(context.menu().getClass().getName());
+        String menuClass = context.menu().getClass().getName();
+        if (Ae2WtlibMenuAdapter.WET_MENU.equals(menuClass)
+                && OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(Ae2WtlibMenuAdapter.ADAPTER_ID)) {
+            return AdapterMatch.UNSUPPORTED_VERSION;
+        }
+        return classifyMenuClassName(menuClass);
     }
 
     @Override
@@ -246,7 +252,7 @@ public final class Ae2MenuAdapter implements MenuTransactionAdapter {
 
     /** Keeps the base AE2 adapter and the exact addon adapter single-owned. */
     static AdapterMatch classifyMenuClassName(String menuClassName) {
-        if (AE2WTLIB_WCT_MENU.equals(menuClassName)) {
+        if (AE2WTLIB_WCT_MENU.equals(menuClassName) || Ae2WtlibMenuAdapter.WET_MENU.equals(menuClassName)) {
             return AdapterMatch.NO_MATCH;
         }
         return PROVEN_MENU_CLASSES.contains(menuClassName)

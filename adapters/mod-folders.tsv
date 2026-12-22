@@ -89,6 +89,7 @@ io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraveSpec
 io.github.betapetey.eventtrail.inventory.adapters.gravestone.GraveStoneGraves	gravestone	gravestone	support
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedComponentStorageAccess	integrated	integratedterminals	support
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedCountingStorageAccess	integrated	integratedterminals	support
+io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedDirectMachineActions	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedMenuCarrier	integrated	integratedterminals	support
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedNetworkCarrier	integrated	integratedterminals	support
 io.github.betapetey.eventtrail.inventory.adapters.integrated.IntegratedStorageAuthority	integrated	integratedterminals	support
@@ -307,10 +308,12 @@ io.github.betapetey.eventtrail.mixin.integrated.IntegratedChannelMixin	integrate
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedComponentStorageAccessor	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedCountingStorageAccessor	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedCurrentChannelMixin	integrated	integratedterminals	mixin
+io.github.betapetey.eventtrail.mixin.integrated.IntegratedDryingBasinClickMixin	integrated	integrateddynamics	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedInvWrapperMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedItemHandlerMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedNetworkMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedPartPlacementMixin	integrated	integrateddynamics	mixin
+io.github.betapetey.eventtrail.mixin.integrated.IntegratedSqueezerClickMixin	integrated	integrateddynamics	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTabAccessor	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalCurrentPacketMixin	integrated	integratedterminals	mixin
 io.github.betapetey.eventtrail.mixin.integrated.IntegratedTerminalMenuMixin	integrated	integratedterminals	mixin
@@ -321,6 +324,8 @@ io.github.betapetey.eventtrail.mixin.mekanism.MekanismMeltdownMixin	mekanism	mek
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierBlockMixin	mynethersdelight	mynethersdelight	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightBlazierEntityMixin	mynethersdelight	mynethersdelight	mixin
 io.github.betapetey.eventtrail.mixin.mynethersdelight.MyNethersDelightPlayerPacketMixin	mynethersdelight	mynethersdelight	mixin
+io.github.betapetey.eventtrail.mixin.mysticalagriculture.AwakeningPedestalEjectMixin	mysticalagriculture	mysticalagriculture	mixin
+io.github.betapetey.eventtrail.mixin.mysticalagriculture.InfusionPedestalEjectMixin	mysticalagriculture	mysticalagriculture	mixin
 io.github.betapetey.eventtrail.mixin.netherchested.NetherChestedMenuMixin	netherchested	netherchested	mixin
 io.github.betapetey.eventtrail.mixin.occultism.OccultismStorageBlockOpeningMixin	occultism	occultism	mixin
 io.github.betapetey.eventtrail.mixin.occultism.OccultismStorageConcreteMenuMixin	occultism	occultism	mixin

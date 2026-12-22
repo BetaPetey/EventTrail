@@ -11,6 +11,10 @@ import com.direwolf20.buildinggadgets2.common.items.GadgetDestruction;
 import com.direwolf20.buildinggadgets2.common.items.GadgetExchanger;
 import com.direwolf20.buildinggadgets2.util.GadgetNBT;
 import com.direwolf20.buildinggadgets2.util.datatypes.StatePos;
+import com.direwolf20.buildinggadgets2.util.datatypes.TagPos;
+import com.google.common.hash.Funnels;
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.events.block.TrackingLimitText;
@@ -18,6 +22,7 @@ import io.github.betapetey.eventtrail.events.evidence.TrackingLimitSummary;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
@@ -28,6 +33,9 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.apache.logging.log4j.LogManager;
 
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -197,8 +205,10 @@ public final class BuildingGadgetsAuditBridge {
                     candidate = GadgetAuditRuntime.prepare(admitted.authority, position);
                 }
             }
+            PasteData pasteData = candidate != null && queue.gadget.getItem().getClass() == GadgetCutPaste.class
+                    ? PasteData.select(queue, position) : null;
             return new MemberBoundary(queue, admitted, node, position, target, source, sourceEntity, candidate,
-                    queue.statePosList.size());
+                    queue.statePosList.size(), pasteData);
         } catch (RuntimeException | LinkageError failure) {
             AdapterFailSafe.report(AdapterKey.BUILDING_GADGETS, "bridge:BuildingGadgetsAuditBridge.beforeMember", failure);
             QUEUES.remove(queue);
@@ -249,8 +259,10 @@ public final class BuildingGadgetsAuditBridge {
                 summarizeLifetimeEnd(admitted.authority, queue);
                 return;
             }
+            PasteData pasteData = boundary.pasteData;
             if (!returnedNormally || QUEUES.get(queue) != admitted || !admitted.authority.admitted()
-                    || !admitted.sameFields(queue) || !supported(queue) || admitted.expected != boundary.beforeSize) {
+                    || !admitted.sameFields(queue) || !supported(queue) || admitted.expected != boundary.beforeSize
+                    || (pasteData != null && !pasteData.stillQueued(queue, admitted))) {
                 QUEUES.remove(queue);
                 return;
             }
@@ -273,11 +285,11 @@ public final class BuildingGadgetsAuditBridge {
             if (boundary.candidate != null) {
                 ServerLevel level = admitted.authority.level();
                 BlockEntity actual = level.getBlockEntity(boundary.position);
+                RenderData data = pasteData == null ? null : pasteData.renderData;
                 if (actual instanceof RenderBlockBE render && actual != boundary.sourceEntity
                         && render.targetBlock == boundary.target
                         && render.sourceBlock == semanticSource(queue, boundary.source)) {
-                    if (GadgetAuditRuntime.attachChecked(boundary.candidate, render, render.sourceBlock,
-                            render.targetBlock, kind(queue)) == GadgetAuditRuntime.Attach.LEDGER_FULL) {
+                    if (attachRender(boundary, render, data) == GadgetAuditRuntime.Attach.LEDGER_FULL) {
                         // The placeholder ledger has no room for this block's row: the paste is no longer followed
                         // and gets its one summary row, as past a cap. Rows already pending for it stay.
                         QUEUES.remove(queue);
@@ -291,6 +303,14 @@ public final class BuildingGadgetsAuditBridge {
             AdapterFailSafe.report(AdapterKey.BUILDING_GADGETS, "bridge:BuildingGadgetsAuditBridge.afterMember", failure);
             QUEUES.remove(queue);
         }
+    }
+
+    private static GadgetAuditRuntime.Attach attachRender(MemberBoundary boundary, RenderBlockBE render, RenderData data) {
+        boolean matchedAtHandoff = data == null || data.matches(render.blockEntityData);
+        if (!matchedAtHandoff && !render.targetBlock.hasBlockEntity()) return GadgetAuditRuntime.Attach.REFUSED;
+        // Once the handoff disagrees with the selected member, later changes cannot prove its contents.
+        return GadgetAuditRuntime.attachChecked(boundary.candidate, render, render.sourceBlock, render.targetBlock,
+                kind(boundary.queue), data == null ? null : () -> matchedAtHandoff && data.matches(render.blockEntityData));
     }
 
     /**
@@ -583,10 +603,11 @@ public final class BuildingGadgetsAuditBridge {
         private final BlockEntity sourceEntity;
         private final GadgetAuditRuntime.Candidate candidate;
         private final int beforeSize;
+        private final PasteData pasteData;
 
         private MemberBoundary(ServerBuildList queue, QueueAuthority admitted, StatePos node, BlockPos position,
                                BlockState target, BlockState source, BlockEntity sourceEntity,
-                               GadgetAuditRuntime.Candidate candidate, int beforeSize) {
+                               GadgetAuditRuntime.Candidate candidate, int beforeSize, PasteData pasteData) {
             this.queue = queue;
             this.admitted = admitted;
             this.node = node;
@@ -596,6 +617,52 @@ public final class BuildingGadgetsAuditBridge {
             this.sourceEntity = sourceEntity;
             this.candidate = candidate;
             this.beforeSize = beforeSize;
+            this.pasteData = pasteData;
+        }
+    }
+
+    private record PasteData(ArrayList<TagPos> entries, RenderData renderData) {
+        private boolean stillQueued(ServerBuildList queue, QueueAuthority admitted) {
+            return queue.teData == entries && queue.originalSize == admitted.originalSize
+                    && ServerTickHandler.buildMap.get(admitted.buildId) == queue;
+        }
+
+        private static PasteData select(ServerBuildList queue, BlockPos position) {
+            var entries = queue.teData;
+            if (entries != null) {
+                // BG2's getTagForPos takes a world position, subtracts lookingAt, and consumes the first match.
+                BlockPos relative = position.subtract(queue.lookingAt);
+                for (TagPos entry : entries) {
+                    if (relative.equals(entry.pos)) return new PasteData(entries, RenderData.of(entry.tag));
+                }
+            }
+            return new PasteData(entries, RenderData.EMPTY);
+        }
+    }
+
+    /** Keep identity and a fixed-size digest across ticks without retaining the native payload or the queue. */
+    private record RenderData(WeakReference<CompoundTag> expected, HashCode fingerprint, boolean noData) {
+        private static final RenderData EMPTY = new RenderData(null, null, true);
+
+        private static RenderData of(CompoundTag tag) {
+            return tag == null ? EMPTY : new RenderData(new WeakReference<>(tag), fingerprint(tag), tag.isEmpty());
+        }
+
+        private boolean matches(CompoundTag actual) {
+            // BG2 hands a member no tag when its queued tag is empty; that same empty tag is accepted too.
+            if (actual == null) return noData;
+            return expected != null && expected.get() == actual && fingerprint.equals(fingerprint(actual));
+        }
+
+        private static HashCode fingerprint(CompoundTag tag) {
+            // Stream into the digest so there is no serialized copy of the queued block-entity data.
+            var hasher = Hashing.sha256().newHasher();
+            try (var output = new DataOutputStream(Funnels.asOutputStream(hasher))) {
+                tag.write(output);
+            } catch (IOException failure) {
+                throw new IllegalStateException("Could not verify the Building Gadgets render data", failure);
+            }
+            return hasher.hash();
         }
     }
 

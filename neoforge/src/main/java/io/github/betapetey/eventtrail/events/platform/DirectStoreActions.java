@@ -19,6 +19,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
+import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
 import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
@@ -405,6 +406,7 @@ public final class DirectStoreActions {
         TurbineRotorActions.Witness rotor;
         StovePlacement stove;
         AltarUse altar;
+        MysticalPedestalUse mysticalPedestal;
         ClothUse clothUse;
         boolean clothUseSeen;
         boolean spillAccepted;
@@ -1033,6 +1035,169 @@ public final class DirectStoreActions {
         }
     }
 
+    static final class MysticalPedestalUse {
+        final InteractionHand hand;
+        private final DirectStoreSources.MysticalPedestal kind;
+        private final OwnedBackingProof.Leaf backing;
+        private final ItemStack stored;
+        private final List<ItemStack> inventory;
+        private final int selected;
+        private boolean commandSeen;
+        private boolean seen;
+        private boolean invalid;
+        private boolean observing;
+        private boolean complete;
+        private ItemEntity offered;
+        private ItemEntity admitted;
+        private boolean joined;
+        private BlockPos spawnCell;
+
+        MysticalPedestalUse(Watch watch, DirectStoreSources.MysticalPedestal kind, InteractionHand hand)
+                throws ReflectiveOperationException {
+            this.kind = kind;
+            this.hand = hand;
+            this.backing = kind.backing(watch.block, watch.blockEntity, watch.layout);
+            this.stored = backing == null ? ItemStack.EMPTY : backing.read(0).copy();
+            this.selected = watch.inventory.selected;
+            this.inventory = new ArrayList<>(PLAYER_SLOTS);
+            for (int cell = 0; cell < PLAYER_SLOTS; cell++) inventory.add(watch.inventory.getItem(cell).copy());
+            noteCommand();
+        }
+
+        void noteCommand() {
+            commandSeen |= CommandPresence.inCommand() || CommandCreditGuard.active();
+        }
+
+        void commandAtScopeEntry(boolean present, boolean enteredBeforeWatch) {
+            commandSeen |= present || enteredBeforeWatch;
+        }
+
+        boolean commandTainted(Watch watch) {
+            noteCommand();
+            return commandSeen || watch.commandAtBegin != CommandEntryCount.count();
+        }
+
+        boolean storeChanged(Watch watch) throws ReflectiveOperationException {
+            return current(watch) && !ItemStack.matches(stored, backing.read(0));
+        }
+
+        private boolean current(Watch watch) throws ReflectiveOperationException {
+            if (backing == null || worldGuards(watch.expected, new LiveWorld(watch)) != null
+                    || watch.blockEntity.getLevel() != watch.level || !watch.position.equals(watch.blockEntity.getBlockPos())
+                    || watch.player.isCreative() != (watch.expected.mode() == GameType.CREATIVE)
+                    || watch.inventory.selected != selected) return false;
+            var now = kind.backing(watch.block, watch.blockEntity, watch.layout);
+            return now != null && now.identity() == backing.identity()
+                    && now.contentsIdentity() == backing.contentsIdentity();
+        }
+
+        private boolean inventoryMatches(Watch watch, ItemStack handStack) {
+            int handCell = hand == InteractionHand.MAIN_HAND ? selected : PLAYER_SLOTS - 1;
+            for (int cell = 0; cell < PLAYER_SLOTS; cell++) {
+                ItemStack expected = cell == handCell ? handStack : inventory.get(cell);
+                if (!ItemStack.matches(expected, watch.inventory.getItem(cell))) return false;
+            }
+            return ItemStack.matches(handStack, watch.player.getItemInHand(hand));
+        }
+
+        boolean enter(Watch watch, BlockState state, ItemStack stack, InteractionHand usedHand, boolean admittedUse)
+                throws ReflectiveOperationException {
+            noteCommand();
+            if (seen) {
+                invalid = true;
+                return false;
+            }
+            seen = true;
+            observing = admittedUse && hand != null && usedHand == hand && state.getBlock() == watch.block
+                    && current(watch) && watch.level.getBlockState(watch.position) == state
+                    && ItemStack.matches(watch.held, stack) && inventoryMatches(watch, watch.held)
+                    && ItemStack.matches(stored, backing.read(0))
+                    && !watch.spills.overflowed && watch.spills.entries.isEmpty();
+            return observing;
+        }
+
+        boolean offer(Watch watch, Entity entity, BlockState state) throws ReflectiveOperationException {
+            noteCommand();
+            if (!observing || invalid || offered != null || admitted != null || commandTainted(watch)
+                    || state.getBlock() != watch.block || !current(watch)
+                    || watch.level.getBlockState(watch.position) != state || !backing.read(0).isEmpty()
+                    || stored.isEmpty() || !(entity instanceof ItemEntity item)
+                    || item.level() != watch.level || item.isAddedToLevel() || item.isRemoved()
+                    || watch.level.getEntity(item.getUUID()) != null
+                    || item.getX() != watch.player.getX() || item.getY() != watch.player.getY()
+                    || item.getZ() != watch.player.getZ() || !ItemStack.matches(stored, item.getItem())) {
+                invalid = true;
+                return false;
+            }
+            offered = item;
+            spawnCell = item.blockPosition().immutable();
+            return true;
+        }
+
+        boolean ownsJoin(Watch watch, ItemEntity item, Object level, BlockPos cell) {
+            noteCommand();
+            if (invalid || commandTainted(watch) || joined || offered == null || item != offered || level != watch.level
+                    || item.level() != watch.level || !spawnCell.equals(cell)
+                    || !ItemStack.matches(stored, item.getItem())) return false;
+            joined = true;
+            return true;
+        }
+
+        void cancelJoin() {
+            invalid = true;
+        }
+
+        void endAdd(boolean accepted) {
+            if (accepted && joined) admitted = offered;
+            offered = null;
+            noteCommand();
+        }
+
+        private boolean ejected(Watch watch) {
+            return admitted != null && admitted.isAddedToLevel() && !admitted.isRemoved()
+                    && admitted.level() == watch.level && watch.level.getEntity(admitted.getUUID()) == admitted
+                    && spawnCell.equals(admitted.blockPosition()) && ItemStack.matches(stored, admitted.getItem());
+        }
+
+        void complete(Watch watch, ItemInteractionResult result, boolean admittedUse) throws ReflectiveOperationException {
+            observing = false;
+            noteCommand();
+            complete = !invalid && admittedUse && result == ItemInteractionResult.SUCCESS && current(watch)
+                    && matchesTransfer(watch);
+        }
+
+        void endUse() {
+            observing = false;
+        }
+
+        private boolean matchesTransfer(Watch watch) {
+            if (watch.spills.overflowed) return false;
+            ItemStack now = backing.read(0);
+            if (stored.isEmpty()) {
+                return !watch.held.isEmpty() && !joined && watch.spills.entries.isEmpty()
+                        && ItemStack.matches(watch.held.copyWithCount(1), now)
+                        && inventoryMatches(watch, watch.held.copyWithCount(watch.held.getCount() - 1));
+            }
+            return now.isEmpty() && watch.spills.entries.size() == 1 && inventoryMatches(watch, watch.held)
+                    && ejected(watch);
+        }
+
+        List<PhysicalInventoryActionCorrelator.Transfer> balance(Watch watch)
+                throws ReflectiveOperationException, DirectStoreSources.Unreadable {
+            if (!complete || invalid || !current(watch) || !matchesTransfer(watch)) return null;
+            Map<InventoryItemIdentity, Long> playerAfter = playerTotals(watch.inventory);
+            if (!stored.isEmpty()) {
+                return spillBalance(frameTotals(stored), watch.playerBefore, Map.of(), playerAfter, watch.spills);
+            }
+            return DirectStoreActions.balance(Map.of(), watch.playerBefore, frameTotals(backing.read(0)), playerAfter);
+        }
+    }
+
+    private static Refusal refuseMysticalPedestalCommand() {
+        UniversalContainerTracker.reportUnattributableAction(null, "Mystical Agriculture pedestal transfer during command");
+        return Refusal.BLOCK_CHANGED;
+    }
+
     private static boolean altarCommandTainted(Watch watch) {
         return watch.altar != null && (watch.altar.commandAtEntry || watch.altar.commandSeen || frameCommandActive()
                 || watch.commandAtBegin != CommandEntryCount.count());
@@ -1143,6 +1308,11 @@ public final class DirectStoreActions {
                         return null;
                     }
                 }
+                var pedestal = answer == null ? DirectStoreSources.MysticalPedestal.of(state.getBlock()) : null;
+                if (pedestal != null && (!useOn || hand == null || !position.equals(clicked))) {
+                    DirectStoreClaims.endWatch(claims);
+                    return null;
+                }
                 DirectStoreSources.Layout layout = null;
                 List<DirectStoreSources.Reading> before = null;
                 if (answer == null) {
@@ -1153,7 +1323,7 @@ public final class DirectStoreActions {
                             DirectStoreClaims.endWatch(claims);
                             return null;
                         }
-                        before = DirectStoreSources.read(blockEntity, layout);
+                        if (pedestal == null) before = DirectStoreSources.read(blockEntity, layout);
                     }
                 }
                 Map<InventoryItemIdentity, Long> playerBefore =
@@ -1186,6 +1356,7 @@ public final class DirectStoreActions {
                     watch.stove = new StovePlacement(hand, DirectStoreSources.stoveStore(watch.block, blockEntity));
                 }
                 if (answer == null && position.equals(clicked)) watch.altar = AltarUse.capture(watch, hand);
+                if (pedestal != null) watch.mysticalPedestal = new MysticalPedestalUse(watch, pedestal, hand);
                 if (answer == null && position.equals(clicked)
                         && DirectStoreSources.fastItemFramesHolder(state.getBlock(), blockEntity)) {
                     watch.frameStore = new FrameStore(hand, commandAtBegin, frameCommandActive());
@@ -1373,6 +1544,9 @@ public final class DirectStoreActions {
         try {
             // At an altar, only its own native ejection may join; any other join fails the spill closed.
             if (watch.altar != null && !watch.altar.ownsJoin(watch, item, level, cell)) masked = true;
+            if (watch.mysticalPedestal != null && !watch.mysticalPedestal.ownsJoin(watch, item, level, cell)) {
+                masked = true;
+            }
             watch.spills.note(level, cell, masked || item == null ? null : item.getItem(), masked);
             if (watch.amendmentsTake != null) watch.amendmentsTake.itemJoined(item, level, masked);
         } catch (Throwable failure) {
@@ -1424,6 +1598,11 @@ public final class DirectStoreActions {
                 evidence = new ScopeEvidence(evidence.foreign(), false, evidence.itemRows(),
                         evidence.blockRows(), evidence.bridgeOwned(), evidence.otherBlockChange());
             }
+            var pedestal = watch.mysticalPedestal;
+            if (pedestal != null && pedestal.complete && pedestal.admitted != null) {
+                // Native ejection is at the player's feet. The direct-store target stays at the clicked block.
+                evidence = acceptSpill(watch.useOn, true, watch.level, pedestal.spawnCell, evidence, watch.spills);
+            }
             ScopeEvidence accepted = acceptSpill(watch.useOn, watch.answer == null && watch.moduleInstall == null,
                     watch.level, watch.position, evidence, watch.spills);
             watch.spillAccepted = accepted != evidence;
@@ -1434,6 +1613,10 @@ public final class DirectStoreActions {
                 Refusal stoveCommand = stoveCommandRefusal(watch);
                 if (stoveCommand != null) refusal = stoveCommand;
                 amendmentsCommandRefusal(watch);
+            }
+            if (refusal == Refusal.ITEM_DROPPED && pedestal != null && pedestal.commandTainted(watch)
+                    && pedestal.storeChanged(watch)) {
+                refuseMysticalPedestalCommand();
             }
             // A command's masked item join leaves the spill refusal in place and still reports a changed altar.
             if (refusal == Refusal.ITEM_DROPPED && altarCommandTainted(watch) && watch.altar.storeChanged(watch)) {
@@ -1607,6 +1790,17 @@ public final class DirectStoreActions {
                 return Refusal.UNREADABLE;
             }
             destroyed = List.of();
+        } else if (watch.mysticalPedestal != null) {
+            var pedestal = watch.mysticalPedestal;
+            try {
+                if (pedestal.backing == null || !pedestal.current(watch)) return Refusal.UNPROVEN_STORE;
+                if (!pedestal.storeChanged(watch)) return Refusal.NO_CHANGE;
+                if (pedestal.commandTainted(watch)) return refuseMysticalPedestalCommand();
+                transfers = pedestal.balance(watch);
+                destroyed = List.of();
+            } catch (ReflectiveOperationException | DirectStoreSources.Unreadable unreadable) {
+                return Refusal.UNREADABLE;
+            }
         } else if (watch.answer == null) {
             List<DirectStoreSources.Reading> after;
             Map<InventoryItemIdentity, Long> playerAfter;
@@ -1739,6 +1933,9 @@ public final class DirectStoreActions {
             return Refusal.BLOCK_CHANGED;
         }
         if (altarCommandTainted(watch)) return refuseAltarCommand();
+        if (watch.mysticalPedestal != null && watch.mysticalPedestal.commandTainted(watch)) {
+            return refuseMysticalPedestalCommand();
+        }
         if (watch.moduleInstall != null && watch.moduleInstall.commandTainted(watch.commandAtBegin)) {
             UniversalContainerTracker.reportUnattributableAction(null, "RFTools module install during command");
             return Refusal.BLOCK_CHANGED;

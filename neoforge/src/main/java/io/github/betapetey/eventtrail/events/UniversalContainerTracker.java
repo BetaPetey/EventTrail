@@ -20,6 +20,7 @@ import io.github.betapetey.eventtrail.inventory.core.EntityBackingGuard;
 import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
 import io.github.betapetey.eventtrail.inventory.adapters.VanillaEnderChestMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystoneModifierMenuAdapter;
+import io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2WtlibMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.action.AuthoritativeTransactionCollector;
 import io.github.betapetey.eventtrail.inventory.action.HeldBackingStacks;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
@@ -147,10 +148,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.IntFunction;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -2402,6 +2404,16 @@ public final class UniversalContainerTracker {
                 // R2-menu: this branch is guarded too (design 2.2 G); a failure while the evidence is built hands
                 // nothing to storage and ends the session, and nothing reaches the mod or packet handling.
                 try {
+                    if (Ae2WtlibMenuAdapter.WET_MENU.equals(menu.getClass().getName())
+                            && token.authoritativeCollector.pendingCount() > 0
+                            && (CommandEntryCount.count() != token.commandEntriesMark || CommandPresence.inCommand())) {
+                        // An overlapping command leaves the whole WET action unattributable. This is the
+                        // authoritative route, so no physical cursor escrow is created for a later click or close.
+                        token.abortAuthoritative();
+                        session.clearUnresolvedActionEvidence();
+                        reportUnattributableAction(session.adapter, "command-during-wireless-encoding-action");
+                        return;
+                    }
                     List<AuthoritativeTransactionCollector.Transfer> transfers =
                             token.authoritativeCollector.commit();
                     // A2-44: every transfer's evidence is built first; the action is then published once, whole.
@@ -2595,6 +2607,7 @@ public final class UniversalContainerTracker {
                             result.failureReason());
                     boolean escrowPublished = false;
                     if (escrowWithdrawal.isPresent()) {
+                        if (refusePoweredSawCommand(token)) return;
                         if (!cookingPotCommand && compatibleEscrow && !adapterFailedSince(adapterFailures)) {
                             publishTransfers(player, List.of(physicalTransferEvidence(player, session,
                                     token.actionSequence, escrowWithdrawal.orElseThrow(),
@@ -2635,6 +2648,8 @@ public final class UniversalContainerTracker {
                             String.valueOf(roleResult.failureReason()));
                     return;
                 }
+
+                if (!roleResult.transfers().isEmpty() && refusePoweredSawCommand(token)) return;
 
                 var provenTransition = acceptedTransition;
                 boolean incompatibleTransfer = roleResult.transfers().stream().anyMatch(transfer ->
@@ -2678,6 +2693,12 @@ public final class UniversalContainerTracker {
                         || !token.before.custody().cursor().equals(after.custody().cursor()))) {
                     session.robitCraftedCursorQuantity = 0L;
                 }
+                // Pickup can acquire device custody on an empty cursor without resolving a transfer yet.
+                if (result.nextEscrow().isPresent()
+                        && (!result.nextEscrow().equals(session.cursorEscrow)
+                                || !roleResult.nextEscrow().equals(session.cursorRoleEscrow))
+                        && refusePoweredSawCommand(token)) return;
+
                 session.cursorEscrow = result.nextEscrow();
                 session.cursorRoleEscrow = roleResult.nextEscrow();
                 session.lastPlayerTotals = after.custody().player();
@@ -3301,6 +3322,18 @@ public final class UniversalContainerTracker {
         LOGGER.debug("Container action for {} changed a role outside the proven click path",
                 EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
         RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_OUTSIDE_CLICK_PATH, null);
+    }
+
+    private static boolean refusePoweredSawCommand(ActionToken token) {
+        Session session = token.session;
+        if (session == null || !session.poweredFramingSaw || (!token.poweredSawCommandAtEntry
+                && CommandEntryCount.count() == token.commandEntriesMark && !CommandPresence.inCommand())) {
+            return false;
+        }
+        session.clearUnresolvedActionEvidence();
+        session.cursorProvenanceLost = true;
+        reportUnattributableAction(session.adapter, "command-during-powered-saw-action");
+        return true;
     }
 
     private static OptionalLong committedMenuResult(
@@ -4745,6 +4778,13 @@ public final class UniversalContainerTracker {
      */
     private static boolean openOwnedPhysical(ServerPlayer player, AbstractContainerMenu menu,
             RecentTarget recent, boolean accessTracking) {
+        return openOwnedPhysical(player, menu, recent, accessTracking,
+                (level, reporter) -> resolveOwnedTarget(menu, player, level, recent, reporter));
+    }
+
+    static boolean openOwnedPhysical(ServerPlayer player, AbstractContainerMenu menu, RecentTarget recent,
+            boolean accessTracking,
+            BiFunction<Level, Consumer<Throwable>, Optional<WholeMenuPhysicalTargetResolver.ResolvedTarget>> resolve) {
         if (recent == null || OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(STANDARD_PHYSICAL.adapterId())) {
             return false;
         }
@@ -4758,12 +4798,12 @@ public final class UniversalContainerTracker {
                 reportOwnedBackingFailure(SITE_OPEN_BACKING, failure);
             }
         };
-        var resolved = resolveOwnedTarget(menu, player, level, recent, reporter);
+        var resolved = resolve.apply(level, reporter);
         if (resolved.isEmpty()) return false;
         var opening = resolved.orElseThrow();
         var owned = opening.ownedMenu();
         Supplier<Optional<MenuPhysicalBacking.Description>> describe = () ->
-                resolveOwnedTarget(menu, player, level, recent, reporter)
+                resolve.apply(level, reporter)
                         .filter(next -> next.backingContextKind() == opening.backingContextKind()
                                 && next.stableContextKey().equals(opening.stableContextKey())
                                 && next.accessPosition().equals(opening.accessPosition()))
@@ -4825,7 +4865,8 @@ public final class UniversalContainerTracker {
             }
         }
         openPhysicalSession(player.getUUID(), new Session(menu, bound, null, null,
-                ObservationStrategy.ACTION_SCOPED_PHYSICAL, STANDARD_PHYSICAL, currentBacking, binding));
+                ObservationStrategy.ACTION_SCOPED_PHYSICAL, STANDARD_PHYSICAL, currentBacking, binding,
+                owned.poweredFramingSaw(), owned.crateCart()));
         return true;
     }
 
@@ -5529,6 +5570,7 @@ public final class UniversalContainerTracker {
         private final boolean storageCommandAtCapture;
         private final boolean commandAtCapture;
         private final boolean commandActiveAtCapture;
+        private final boolean poweredSawCommandAtEntry;
 
         private ActionToken(
                 ServerPlayer player,
@@ -5549,6 +5591,7 @@ public final class UniversalContainerTracker {
             this.session = session;
             this.actionSequence = actionSequence;
             this.before = before;
+            this.poweredSawCommandAtEntry = session.poweredFramingSaw && CommandPresence.inCommand();
             this.clickType = Objects.requireNonNull(clickType, "clickType");
             this.clickedRole = Objects.requireNonNull(clickedRole, "clickedRole");
             this.clickedSlotIndex = clickedSlotIndex;
@@ -5591,6 +5634,7 @@ public final class UniversalContainerTracker {
             this.session = Objects.requireNonNull(session, "session");
             this.actionSequence = actionSequence;
             this.before = null;
+            this.poweredSawCommandAtEntry = false;
             this.clickType = null;
             this.clickedRole = null;
             this.clickedSlotIndex = -1;
@@ -5657,6 +5701,7 @@ public final class UniversalContainerTracker {
         private final BoundedMenuInventoryView deviceView;
         private final MenuPhysicalBacking physicalBacking;
         private final PhysicalContainerLocationBinding physicalLocation;
+        private final boolean poweredFramingSaw;
         private final ObservationStrategy strategy;
         private final MenuTransactionAdapter adapter;
         private ServerPlayer heldAccessOpener;
@@ -5683,6 +5728,7 @@ public final class UniversalContainerTracker {
          * stopped" WARN. A click still open on it is then not counted again as ACTION_CONTEXT_CHANGED "session".
          */
         private boolean invalidatedWithWarning;
+        private final boolean crateCart;
         private long actionSequence;
 
         private Session(
@@ -5707,6 +5753,16 @@ public final class UniversalContainerTracker {
                 BoundedMenuInventoryView deviceView, ObservationStrategy strategy,
                 MenuTransactionAdapter adapter, MenuPhysicalBacking physicalBacking,
                 PhysicalContainerLocationBinding physicalLocation) {
+            this(menu, target, physicalContainer, deviceView, strategy, adapter, physicalBacking, physicalLocation,
+                    false, false);
+        }
+
+        private Session(
+                AbstractContainerMenu menu, ContainerTarget target, Container physicalContainer,
+                BoundedMenuInventoryView deviceView, ObservationStrategy strategy,
+                MenuTransactionAdapter adapter, MenuPhysicalBacking physicalBacking,
+                PhysicalContainerLocationBinding physicalLocation, boolean poweredFramingSaw, boolean crateCart) {
+            this.crateCart = crateCart;
             this.sessionId = NEXT_SESSION_ID.updateAndGet(previousId ->
                     previousId == Long.MAX_VALUE ? 1L : previousId + 1L);
             this.menu = menu;
@@ -5715,12 +5771,14 @@ public final class UniversalContainerTracker {
             this.deviceView = deviceView;
             this.physicalBacking = physicalBacking;
             this.physicalLocation = physicalLocation;
+            this.poweredFramingSaw = poweredFramingSaw;
             this.strategy = strategy;
             this.adapter = Objects.requireNonNull(adapter, "adapter");
         }
 
         private boolean guardsPhysicalMenuCommandCredit() {
-            return isAdapterEntityMenu() || isCreatePackagePort() || isCreateSchematic() || isCataclysmMinistrosity() || isSecurityCraftScanner()
+            return crateCart || isAdapterEntityMenu() || isCreatePackagePort()
+                    || isCreateSchematic() || isCataclysmMinistrosity() || isSecurityCraftScanner()
                     || adapterKey(adapter) == AdapterKey.WAYSTONES_MODIFIERS
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))

@@ -4,11 +4,13 @@ import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.NonNullList;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.wrapper.CombinedInvWrapper;
@@ -199,6 +201,37 @@ public final class OwnedBackingProof {
         return new Inspection(owner, reporter, null, null, Field::get, null, true);
     }
 
+    /**
+     * The pinned Cucumber leaf used by the pedestal route. Its direct cell methods are inherited and the
+     * native contents-change callback captures the tile that constructed the handler.
+     */
+    public static Leaf cucumberLeaf(BlockEntity owner, Object store, int size) throws ReflectiveOperationException {
+        if (!(store instanceof ItemStackHandler handler)) return null;
+        Class<?> type = handler.getClass();
+        if (!type.getName().equals("com.blakebr0.cucumber.inventory.BaseItemStackHandler")
+                || type.getSuperclass() != ItemStackHandler.class
+                || type.getMethod("getSlots").getDeclaringClass() != ItemStackHandler.class
+                || type.getMethod("getStackInSlot", int.class).getDeclaringClass() != ItemStackHandler.class
+                || type.getMethod("setStackInSlot", int.class, ItemStack.class).getDeclaringClass()
+                        != ItemStackHandler.class) return null;
+        Class<?> ownerType = owner.getClass();
+        Field callbackField = type.getDeclaredField("onContentsChanged");
+        if (!callbackField.getType().getName().equals("com.blakebr0.cucumber.inventory.OnContentsChangedFunction")
+                || !Modifier.isFinal(callbackField.getModifiers()) || Modifier.isStatic(callbackField.getModifiers())
+                || !callbackField.trySetAccessible()) return null;
+        Object callback = callbackField.get(handler);
+        if (callback == null || !callback.getClass().isHidden() || callback.getClass().getNestHost() != ownerType) {
+            return null;
+        }
+        Field[] captures = callback.getClass().getDeclaredFields();
+        if (captures.length != 1 || captures[0].getType() != ownerType
+                || !Modifier.isFinal(captures[0].getModifiers()) || Modifier.isStatic(captures[0].getModifiers())
+                || !captures[0].trySetAccessible() || captures[0].get(callback) != owner) return null;
+        Object contents = readMachineMenuField(ItemStackHandler.class, "stacks", handler);
+        if (contents == null || contents.getClass() != NonNullList.class || handler.getSlots() != size) return null;
+        return new Leaf(handler, Kind.HANDLER, size, owner, contents);
+    }
+
     /** Brandon's handler owns its inherited stack list; validators and prevStack are outside that list. */
     static Leaf draconicMachineLeaf(BlockEntity owner, Object store, int expectedSize)
             throws ReflectiveOperationException {
@@ -371,6 +404,37 @@ public final class OwnedBackingProof {
     static Inspection entityProof(Object owner, Container container, Container bodyArmor,
             Consumer<Throwable> reporter) {
         return new Inspection(owner, reporter, container, bodyArmor, Field::get, null, false);
+    }
+
+    static final int CRATE_CART_CELLS = 27;
+
+    /** The cart route has already resolved this owner in the current world. Its crate is not a placed block. */
+    static Result crateCartContents(Entity cart, BlockEntity crate, String crateClass)
+            throws ReflectiveOperationException {
+        if (!(crate instanceof RandomizableContainerBlockEntity storage)
+                || !crate.getClass().getName().equals(crateClass)
+                || crate.isRemoved() || storage.getLootTable() != null) {
+            return refused(Refusal.UNKNOWN_STORE);
+        }
+        Object contents = readCrateCartField(crate.getClass(), "inventory", NonNullList.class, crate);
+        if (contents == null || contents.getClass() != NonNullList.class
+                || ((NonNullList<?>) contents).size() != CRATE_CART_CELLS
+                || storage.getContainerSize() != CRATE_CART_CELLS) {
+            return refused(Refusal.UNKNOWN_STORE);
+        }
+        Leaf leaf = new Leaf(crate, Kind.CONTAINER, CRATE_CART_CELLS, cart, contents);
+        var cells = new ArrayList<Cell>(CRATE_CART_CELLS);
+        for (int index = 0; index < CRATE_CART_CELLS; index++) cells.add(new Cell(leaf, index));
+        return new Result(cells, null);
+    }
+
+    static Object readCrateCartField(Class<?> owner, String name, Class<?> type, Object instance)
+            throws ReflectiveOperationException {
+        Field field = owner.getDeclaredField(name);
+        if (field.getType() != type || Modifier.isStatic(field.getModifiers()) || !field.trySetAccessible()) {
+            throw new IllegalAccessException(owner.getName() + "." + name);
+        }
+        return field.get(instance);
     }
 
     @FunctionalInterface

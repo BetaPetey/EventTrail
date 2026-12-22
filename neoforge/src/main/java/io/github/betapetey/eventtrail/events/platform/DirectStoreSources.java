@@ -1,6 +1,7 @@
 package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
+import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -156,6 +157,44 @@ final class DirectStoreSources {
     }
 
     private record EnderShelfStore(Field field, ItemStackHandler handler, List<Object> identity) {
+    }
+
+    enum MysticalPedestal {
+        INFUSION("InfusionPedestal", "infusion_pedestal"),
+        AWAKENING("AwakeningPedestal", "awakening_pedestal");
+
+        private static final String MOD = "com.blakebr0.mysticalagriculture.";
+        private final String blockClass;
+        private final String tileClass;
+        private final ResourceLocation blockId;
+
+        MysticalPedestal(String classStem, String blockPath) {
+            this.blockClass = MOD + "block." + classStem + "Block";
+            this.tileClass = MOD + "tileentity." + classStem + "TileEntity";
+            this.blockId = ResourceLocation.fromNamespaceAndPath("mysticalagriculture", blockPath);
+        }
+
+        static MysticalPedestal of(Block block) {
+            String name = block.getClass().getName();
+            if (INFUSION.blockClass.equals(name)) return INFUSION;
+            if (AWAKENING.blockClass.equals(name)) return AWAKENING;
+            return null;
+        }
+
+        OwnedBackingProof.Leaf backing(Block block, BlockEntity holder, Layout layout)
+                throws ReflectiveOperationException {
+            if (!blockId.equals(BuiltInRegistries.BLOCK.getKey(block))
+                    || !tileClass.equals(holder.getClass().getName()) || holder instanceof Container
+                    || layout.refused() || layout.candidates().size() != 1) return null;
+            Candidate candidate = layout.candidates().getFirst();
+            Field field = candidate.field();
+            if (candidate.shape() != Shape.HANDLER || field.getDeclaringClass() != holder.getClass()
+                    || !field.getName().equals("inventory") || !Modifier.isPrivate(field.getModifiers())
+                    || !Modifier.isFinal(field.getModifiers())) return null;
+            Object value = field.get(holder);
+            if (value == null || value.getClass() != field.getType()) return null;
+            return OwnedBackingProof.cucumberLeaf(holder, value, 1);
+        }
     }
 
     private DirectStoreSources() {

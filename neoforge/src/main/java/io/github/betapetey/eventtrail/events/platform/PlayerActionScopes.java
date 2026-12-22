@@ -427,7 +427,34 @@ public final class PlayerActionScopes {
                 : original.getAsBoolean();
     }
 
-    /** Observes rotor and altar custody around the server game mode's exact call in the packet's own use scope. */
+    /** Wraps the sole native add call in either Mystical Agriculture pedestal's item use. */
+    public static boolean observeMysticalPedestalEjection(Level level, Entity entity, BlockState state,
+            BlockPos position, Player actor, InteractionHand hand, BooleanSupplier original) {
+        Open open = active();
+        DirectStoreActions.Watch watch = open == null ? null : open.directStore;
+        DirectStoreActions.MysticalPedestalUse pedestal = watch == null ? null : watch.mysticalPedestal;
+        boolean offered = false;
+        if (pedestal != null) {
+            try {
+                pedestal.noteCommand();
+                if (actor == watch.player && level == watch.level && hand == pedestal.hand
+                        && actor == useOnPlayerAt(level, position)) {
+                    offered = pedestal.offer(watch, entity, state);
+                }
+            } catch (Throwable failure) {
+                report("pedestal ejection start", failure);
+            }
+        }
+        boolean accepted = false;
+        try {
+            accepted = original.getAsBoolean();
+            return accepted;
+        } finally {
+            if (offered) pedestal.endAdd(accepted);
+        }
+    }
+
+    /** Observes native custody around the server game mode's exact call in the packet's own use scope. */
     public static ItemInteractionResult observeRotorBlockUse(BlockState state, ItemStack stack, Level level,
             Player actor, InteractionHand hand, BlockHitResult hit, BlockItemUse original) {
         Open open = active();
@@ -453,7 +480,32 @@ public final class PlayerActionScopes {
                 report("altar use start", failure);
             }
         }
-        ItemInteractionResult result = original.use(state, stack, level, actor, hand, hit);
+        var pedestal = watch == null ? null : watch.mysticalPedestal;
+        boolean pedestalEntered = false;
+        if (pedestal != null) {
+            try {
+                boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
+                        && actor == watch.player && actor == useOnPlayerAt(level, hit.getBlockPos());
+                pedestalEntered = pedestal.enter(watch, state, stack, hand, admitted);
+            } catch (Throwable failure) {
+                report("pedestal use start", failure);
+            }
+        }
+        ItemInteractionResult result;
+        try {
+            result = original.use(state, stack, level, actor, hand, hit);
+        } finally {
+            if (pedestalEntered) pedestal.endUse();
+        }
+        if (pedestalEntered) {
+            try {
+                boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
+                        && open == active() && actor == useOnPlayerAt(level, hit.getBlockPos());
+                pedestal.complete(watch, result, admitted);
+            } catch (Throwable failure) {
+                report("pedestal use completion", failure);
+            }
+        }
         if (altarEntered) {
             try {
                 boolean admitted = !level.isClientSide() && !CommandPresence.inCommand()
@@ -894,6 +946,10 @@ public final class PlayerActionScopes {
         if (watch != null && watch.frameStore != null) {
             watch.frameStore.actionEntryCount = open.frameActionCommandCount;
             watch.frameStore.commandAtEntry |= open.frameActionInCommand;
+        }
+        if (watch != null && watch.mysticalPedestal != null) {
+            watch.mysticalPedestal.commandAtScopeEntry(open.frameActionInCommand,
+                    open.frameActionCommandCount != watch.commandAtBegin);
         }
     }
 
@@ -2561,6 +2617,9 @@ public final class PlayerActionScopes {
             if (entity instanceof ItemEntity item) {
                 DirectStoreActions.noteFrameJoin(blockStoreWatch(open), item, event.getLevel(),
                         open.frame.foreign() || open.frame.suspended());
+                if (event.isCanceled() && open.directStore != null && open.directStore.mysticalPedestal != null) {
+                    open.directStore.mysticalPedestal.cancelJoin();
+                }
             }
             if (entity instanceof ItemEntity item) {
                 joined(open.frame, event.getLevel(), false,

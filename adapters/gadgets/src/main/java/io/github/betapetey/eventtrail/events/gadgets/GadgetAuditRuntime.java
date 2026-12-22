@@ -6,6 +6,7 @@ import io.github.betapetey.eventtrail.audit.AuditRecord;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidenceCapturer;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.BlockAuditPreimage;
@@ -32,6 +33,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -199,6 +201,12 @@ public final class GadgetAuditRuntime {
      */
     static Attach attachChecked(Candidate candidate, BlockEntity placeholder,
             BlockState semanticSource, BlockState expectedTarget, Kind kind) {
+        return attachChecked(candidate, placeholder, semanticSource, expectedTarget, kind, null);
+    }
+
+    /** Cut-Paste render-data provenance, checked before the native terminal call. */
+    static Attach attachChecked(Candidate candidate, BlockEntity placeholder, BlockState semanticSource,
+            BlockState expectedTarget, Kind kind, BooleanSupplier renderDataMatches) {
         if (candidate == null || placeholder == null || expectedTarget == null || semanticSource == null || kind == null) return Attach.REFUSED;
         Authority authority = candidate.authority();
         BlockAuditPreimage before = candidate.preimage();
@@ -208,7 +216,7 @@ public final class GadgetAuditRuntime {
                 || (kind == Kind.PLACE ? !semanticSource.isAir() : !before.blockState().equals(semanticSource))
                 || (kind == Kind.BREAK && (!expectedTarget.isAir() || before.blockState().isAir()))
                 || (kind != Kind.BREAK && expectedTarget.isAir())) return Attach.REFUSED;
-        Ticket ticket = new Ticket(authority, before, placeholder, expectedTarget, kind, candidate.frame());
+        Ticket ticket = new Ticket(authority, before, placeholder, expectedTarget, kind, candidate.frame(), renderDataMatches);
         // Count, lifetime and a conservative retained metadata charge are independent bounds.
         long weight = before.blockEntityEvidence().canonicalSnbt().map(s -> 4L * s.length() + 65536L).orElse(0L);
         UUID player = authority.player().getUUID();
@@ -224,7 +232,14 @@ public final class GadgetAuditRuntime {
     }
     public static Claim beginCommit(BlockEntity placeholder) {
         Ticket ticket = PENDING.take(placeholder);
-        return ticket == null ? null : new Claim(ticket);
+        if (ticket == null) return null;
+        try {
+            boolean contentsProven = ticket.renderDataMatches == null || ticket.renderDataMatches.getAsBoolean();
+            return contentsProven || ticket.target.hasBlockEntity() ? new Claim(ticket, contentsProven) : null;
+        } catch (RuntimeException | LinkageError failure) {
+            AdapterFailSafe.report(ticket.authority.key, "bridge:GadgetAuditRuntime.beginCommit", failure);
+            return null;
+        }
     }
     /**
      * The terminal commit of a claimed effect. GADGET-DELAYED: returns whether its action was handed to storage (true
@@ -260,7 +275,9 @@ public final class GadgetAuditRuntime {
             Supplier<AuditRecord> placeRow = ticket.kind != Kind.BREAK && !after.isAir()
                     ? () -> GadgetBlockEvidenceNormalizer.committed(now, AuditAction.BLOCK_PLACE, authority.actor,
                             physical.dimensionId(), physical.position(), after,
-                            BlockEntityEvidenceCapturer.capture(authority.level(), ticket.before.position(), manager.canAcceptAuditWrite()))
+                            claim.contentsProven
+                                    ? BlockEntityEvidenceCapturer.capture(authority.level(), ticket.before.position(), manager.canAcceptAuditWrite())
+                                    : BlockEntityEvidence.failed())
                     : null;
             publishCommitted(manager::tryLogAll, breakRow, placeRow);
             return true;
@@ -470,10 +487,17 @@ public final class GadgetAuditRuntime {
     }
     private record Lifecycle(AdapterKey key, Runnable tick, Runnable clear, Consumer<UUID> logout) {}
     public record Candidate(Authority authority, BlockAuditPreimage preimage, AuditBlockLocations.Frame frame) {}
-    private record Ticket(Authority authority, BlockAuditPreimage before, BlockEntity placeholder, BlockState target, Kind kind, AuditBlockLocations.Frame frame) {}
+    private record Ticket(Authority authority, BlockAuditPreimage before, BlockEntity placeholder, BlockState target,
+                          Kind kind, AuditBlockLocations.Frame frame, BooleanSupplier renderDataMatches) {}
     public static final class Claim {
-        private final Ticket ticket; private boolean finished;
-        private Claim(Ticket ticket) { this.ticket = ticket; }
+        private final Ticket ticket;
+        private final boolean contentsProven;
+        private boolean finished;
+
+        private Claim(Ticket ticket, boolean contentsProven) {
+            this.ticket = ticket;
+            this.contentsProven = contentsProven;
+        }
         public Authority authority() { return ticket.authority; }
         public BlockAuditPreimage preimage() { return ticket.before; }
         public BlockState expectedTarget() { return ticket.target; }

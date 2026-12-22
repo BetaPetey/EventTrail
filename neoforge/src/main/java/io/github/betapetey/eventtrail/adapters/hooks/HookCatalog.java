@@ -345,6 +345,8 @@ public final class HookCatalog {
         // changed member never stops the part reader.
         one(rows, PARTS_INTEGRATED_DYNAMICS_PLACE,
                 "integrated.IntegratedPartPlacementMixin");
+        one(rows, AdapterKey.INTEGRATED_DIRECT_MACHINES,
+                "integrated.IntegratedDryingBasinClickMixin", "integrated.IntegratedSqueezerClickMixin");
         // My Nether's Delight: the packet bracket and Blazier food transfers.
         one(rows, MY_NETHERS_DELIGHT,
                 "mynethersdelight.MyNethersDelightBlazierBlockMixin",
@@ -466,6 +468,8 @@ public final class HookCatalog {
                 "draconicevolution.DraconicEnderCollectionReceiptMixin");
         one(rows, AdapterKey.DRACONIC_RECEPTACLE, "draconicevolution.DraconicReceptacleMixin");
         one(rows, AdapterKey.MCJTYLIB_MODULE_INSTALL, "mcjtylib.McjtylibModuleInstallMixin");
+        one(rows, AdapterKey.MYSTICAL_AGRICULTURE_PEDESTALS, "mysticalagriculture.AwakeningPedestalEjectMixin",
+                "mysticalagriculture.InfusionPedestalEjectMixin");
         // Actually Additions: the Traveler's Sack's ground pickup (row actuallyadditions#5).
         one(rows, AdapterKey.ACTUALLYADDITIONS, "actuallyadditions.ActuallyAdditionsSackPickupMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();

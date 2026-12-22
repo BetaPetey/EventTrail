@@ -193,7 +193,9 @@ public enum AdapterKey {
     MCJTYLIB_MODULE_INSTALL(Kind.BRIDGE, "mcjtylib", "RFTools module installation"),
     WAYSTONES_MODIFIERS(Kind.MENU, "waystones", "Waystones modifiers"),
     ACTUALLYADDITIONS(Kind.BRIDGE, "actuallyadditions", "Actually Additions"),
-    FRAMED_BLOCKS(Kind.MENU, "framedblocks", "FramedBlocks");
+    FRAMED_BLOCKS(Kind.MENU, "framedblocks", "FramedBlocks"),
+    MYSTICAL_AGRICULTURE_PEDESTALS(Kind.BRIDGE, "mysticalagriculture", "Mystical Agriculture Pedestals"),
+    INTEGRATED_DIRECT_MACHINES(Kind.BRIDGE, "integrateddynamics", "Integrated Dynamics direct machines");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

@@ -1,6 +1,8 @@
 package io.github.betapetey.eventtrail.inventory.adapters.ae2;
 
+import appeng.helpers.WirelessTerminalMenuHost;
 import appeng.menu.me.common.MEStorageMenu;
+import appeng.menu.me.items.PatternEncodingTermMenu;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -9,22 +11,22 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuAdapterContext;
 import io.github.betapetey.eventtrail.inventory.spi.MenuAccessTarget;
 import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
+import net.minecraft.server.level.ServerPlayer;
 
 import java.util.Optional;
 
 /**
- * Exact AE2WTLib 19.5.1 ownership for its wireless crafting terminal.
+ * Exact AE2WTLib 19.5.1 ownership for the wireless crafting and pattern encoding terminals.
  *
- * <p>Optional addon classes are named only by string. Keeping them out of
- * signatures and imports is an invariant: a server without AE2WTLib must be
- * able to load EventTrail normally. No advance contract check is made; the two
- * facts this adapter relies on (the terminal menu is an AE2 storage menu at its
- * known name, and its host is an AE2 wireless terminal host) are looked up by
- * name once per JVM, at the first AE2 menu this adapter sees. If either is not
- * found, AE2WTLib is switched off until restart with one warning naming it,
- * instead of every terminal action going unrecorded silently.</p>
+ * <p>The optional addon types are named by string. The crafting terminal
+ * keeps its first-use compatibility probe. Encoding checks the live menu
+ * and host against the corresponding AE2 types.</p>
  */
 public final class Ae2WtlibMenuAdapter implements MenuTransactionAdapter {
+    static final String ADAPTER_ID = "ae2wtlib-19.5.1-exact-operation";
+    public static final String WET_MENU = "de.mari_023.ae2wtlib.wet.WETMenu";
+    static final String WET_MENU_HOST = "de.mari_023.ae2wtlib.wet.WETMenuHost";
+    static final String WET_LABEL = "Wireless Pattern Encoding Terminal";
     static final String WCT_MENU = Ae2MenuAdapter.AE2WTLIB_WCT_MENU;
     static final String WCT_MENU_HOST = "de.mari_023.ae2wtlib.wct.WCTMenuHost";
     static final String AE2_WIRELESS_HOST = "appeng.helpers.WirelessTerminalMenuHost";
@@ -41,7 +43,7 @@ public final class Ae2WtlibMenuAdapter implements MenuTransactionAdapter {
 
     @Override
     public String adapterId() {
-        return "ae2wtlib-19.5.1-exact-operation";
+        return ADAPTER_ID;
     }
 
     @Override
@@ -51,10 +53,17 @@ public final class Ae2WtlibMenuAdapter implements MenuTransactionAdapter {
 
     @Override
     public AdapterMatch match(MenuAdapterContext context) {
-        if (context == null || !(context.menu() instanceof MEStorageMenu)) {
+        if (context == null || context.menu() == null) {
             return AdapterMatch.NO_MATCH;
         }
-        return decide(classifyMenuClassName(context.menu().getClass().getName()), Probe.MISSING);
+        String menuClass = context.menu().getClass().getName();
+        AdapterMatch byName = classifyMenuClassName(menuClass);
+        if (WET_MENU.equals(menuClass)) {
+            return context.menu() instanceof PatternEncodingTermMenu ? byName : AdapterMatch.AMBIGUOUS;
+        }
+        return context.menu() instanceof MEStorageMenu
+                ? decide(byName, Probe.MISSING)
+                : AdapterMatch.NO_MATCH;
     }
 
     @Override
@@ -67,23 +76,36 @@ public final class Ae2WtlibMenuAdapter implements MenuTransactionAdapter {
         if (match(context) != AdapterMatch.SUPPORTED) {
             return Optional.empty();
         }
-        // WCTMenuHost counts as wireless only when it is a real AE2 wireless
-        // host at use (resolveProvenTarget); target attribution therefore comes
-        // from current operation evidence, never an owner, placer, or
-        // last-player heuristic. match is SUPPORTED only after the first-use
-        // probe found WCTMenuHost to be such a host.
+        if (WET_MENU.equals(context.menu().getClass().getName())) {
+            return hasEncodingHost(context)
+                    ? Ae2MenuAdapter.resolveProvenTarget(context, WET_LABEL)
+                    : Optional.empty();
+        }
         return Ae2MenuAdapter.resolveProvenTarget(context, LABEL);
     }
 
     @Override
     public Optional<MenuAccessTarget> resolveContainerAccessTarget(
             MenuAdapterContext context) {
-        if (match(context) != AdapterMatch.SUPPORTED) return Optional.empty();
+        // The existing linked-access evidence belongs to the crafting terminal.
+        if (match(context) != AdapterMatch.SUPPORTED
+                || !WCT_MENU.equals(context.menu().getClass().getName())) {
+            return Optional.empty();
+        }
         return Ae2MenuAdapter.resolveProvenAccessTarget(context, LABEL);
     }
 
+    private static boolean hasEncodingHost(MenuAdapterContext context) {
+        MEStorageMenu menu = (MEStorageMenu) context.menu();
+        return context.player() instanceof ServerPlayer player
+                && player.containerMenu == menu
+                && menu.getTarget() instanceof WirelessTerminalMenuHost<?> host
+                && WET_MENU_HOST.equals(host.getClass().getName())
+                && host.getPlayer() == player;
+    }
+
     static AdapterMatch classifyMenuClassName(String menuClassName) {
-        return WCT_MENU.equals(menuClassName)
+        return WCT_MENU.equals(menuClassName) || WET_MENU.equals(menuClassName)
                 ? AdapterMatch.SUPPORTED
                 : AdapterMatch.NO_MATCH;
     }
