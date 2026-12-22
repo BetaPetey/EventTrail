@@ -191,6 +191,16 @@ public final class ExplosionAuditSession {
         return Optional.of(new Candidate(this, immutablePosition, operationState));
     }
 
+    /**
+     * For an admitted hit on one part of a machine that goes as a whole: the part stays the block examined and counted,
+     * the machine's main block at {@code main} becomes the one a row may be listed for. Every hit part gets its own try,
+     * so a machine that outlasts one hit is still listed when a later hit takes it.
+     */
+    public Candidate ofMachine(Candidate part, BlockPos main, BlockState mainState) {
+        if (part == null || !part.consume(this)) throw new IllegalArgumentException("Not an open hit of this explosion");
+        return new Candidate(this, main.immutable(), mainState);
+    }
+
     /** Completes one exact callback after the original block implementation returned normally. */
     public Optional<CommittedBlockEvidence> complete(
             Candidate candidate,

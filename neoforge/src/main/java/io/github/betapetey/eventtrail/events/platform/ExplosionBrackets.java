@@ -68,6 +68,11 @@ final class ExplosionBrackets {
         LocationFrame frame(BlockPos position);
 
         BlockAuditPreimage preimage(BlockPos position, BlockState liveState);
+
+        /** The main block of the standing machine that the block at {@code position} is a part of, or null. */
+        default BlockPos machineOf(BlockPos position, BlockState liveState) {
+            return null;
+        }
     }
 
     /** The part of a captured location frame the commit needs. */
@@ -385,6 +390,8 @@ final class ExplosionBrackets {
      * The capture before one block call (formerly ExplosionMixin.java:135-165): copy the position, read the live
      * state, begin the block in the session, capture its location frame and its preimage. {@code operationState} is
      * the state the game's own call works on (vanilla), or null for a mod call, which works on the live state.
+     * A hit on one part of a standing machine captures the machine's main block: the hit takes the whole machine, and
+     * that is one block to a player.
      */
     static ExplosionRemovalAudit.Ticket capture(
             Frame frame,
@@ -394,20 +401,26 @@ final class ExplosionBrackets {
             BlockState operationState,
             BooleanSupplier writeRoom) {
         BlockPos copy = position.immutable();
+        BlockPos part = null;
+        BlockState partState = null;
         ResourceLocation dimension = null;
         ExplosionAuditSession.Candidate candidate = null;
         LocationFrame location = null;
         BlockAuditPreimage preimage = null;
         try {
             BlockState liveState = world.state(copy);
+            BlockState hitState = operationState == null ? liveState : operationState;
             dimension = world.dimensionId();
-            candidate = session.begin(
-                            dimension,
-                            copy,
-                            liveState,
-                            operationState == null ? liveState : operationState,
-                            writeRoom.getAsBoolean())
-                    .orElse(null);
+            candidate = session.begin(dimension, copy, liveState, hitState, writeRoom.getAsBoolean()).orElse(null);
+            // Only an admitted hit asks for its machine: a stopped or full explosion does no more work for it.
+            BlockPos main = candidate == null ? null : world.machineOf(copy, liveState);
+            if (main != null) {
+                part = copy;
+                partState = liveState;
+                copy = main.immutable();
+                liveState = world.state(copy);
+                candidate = session.ofMachine(candidate, copy, liveState);
+            }
             if (candidate != null) {
                 location = world.frame(copy);
                 if (location != null) preimage = world.preimage(copy, liveState);
@@ -421,8 +434,11 @@ final class ExplosionBrackets {
         }
         if (candidate == null) return ExplosionRemovalAudit.Ticket.EMPTY;
         if (frame != null) frame.openTickets++;
-        return new ExplosionRemovalAudit.Ticket(
+        ExplosionRemovalAudit.Ticket ticket = new ExplosionRemovalAudit.Ticket(
                 frame, session, world, dimension, copy, candidate, location, preimage, null);
+        ticket.part = part;
+        ticket.partBefore = partState;
+        return ticket;
     }
 
     /**
@@ -457,13 +473,19 @@ final class ExplosionBrackets {
             LocationFrame committedFrame = ticket.location;
             // A2-44: the row joins this explosion's one action; nothing is handed to storage until it ends.
             // MAJOR-1: proven destroyed but no current location = destroyed without a row or count.
-            session.complete(ticket.candidate, ticket.preimage, ticket.world.state(ticket.position))
-                    .ifPresent(evidence -> {
-                        if (key != null) ticket.frame.accounted.put(key, ticket.frame.kind);
-                        committedFrame.currentLocation().ifPresentOrElse(
-                                location -> session.list(evidence, location),
-                                session::unlisted);
-                    });
+            var destroyed = session.complete(
+                    ticket.candidate, ticket.preimage, ticket.world.state(ticket.position));
+            destroyed.ifPresent(evidence -> {
+                if (key != null) ticket.frame.accounted.put(key, ticket.frame.kind);
+                committedFrame.currentLocation().ifPresentOrElse(
+                        location -> session.list(evidence, location),
+                        session::unlisted);
+            });
+            // The part went and its machine still stands: no row for the machine, and the count says "at least".
+            if (destroyed.isEmpty() && ticket.part != null
+                    && BlockIdentity.blockDiffers(ticket.partBefore, ticket.world.state(ticket.part))) {
+                session.unlisted();
+            }
         } catch (RuntimeException | LinkageError failure) {
             session.stop(ExplosionAuditSession.StopReason.EVIDENCE_PROCESSING_FAILURE);
             LOGGER.error(

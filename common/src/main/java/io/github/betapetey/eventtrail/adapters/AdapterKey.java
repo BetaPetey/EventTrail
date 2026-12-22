@@ -198,7 +198,8 @@ public enum AdapterKey {
     INTEGRATED_DIRECT_MACHINES(Kind.BRIDGE, "integrateddynamics", "Integrated Dynamics direct machines"),
     /** Draconic Evolution #11 M: the reactor meltdown's own block-removal process. */
     DRACONIC_REACTOR_MELTDOWN(Kind.BRIDGE, "draconicevolution", "Draconic Evolution reactor meltdown"),
-    MEKANISM_BIN(Kind.BRIDGE, "mekanism", "Mekanism Bin");
+    MEKANISM_BIN(Kind.BRIDGE, "mekanism", "Mekanism Bin"),
+    CREATE_ADDITION(Kind.BRIDGE, "createaddition", "Create Crafts & Additions Rolling Mill");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

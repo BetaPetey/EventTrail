@@ -48,6 +48,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
     /** The hooks on vanilla and NeoForge classes only: always handed to Mixin. */
     static final Set<String> CORE_HOOKS = Set.of(
             "AbstractContainerMenuItemOverrideMixin",
+            "ArmorStandSwapItemMixin",
             "ArrowPickupMixin",
             "BeingHurtStackMixin",
             "CommandEngineCreditMixin",
@@ -63,7 +64,9 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "FakePlayerEngineCreditMixin",
             "FramedSourceCarrierMixin",
             "FramedSourceHurtMixin",
+            "InventoryAddMixin",
             "ItemEntityMixin",
+            "ItemStackConsumeMixin",
             "LastHitProofMixin",
             "LaunchEvidenceCarrierMixin",
             "LaunchImpactMixin",
@@ -84,6 +87,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "PlayerActionScopeUseTickMixin",
             "PlayerAttackFrameMixin",
             "PlayerInputFrameMixin",
+            "PlayerInteractOnMixin",
             "PlayerRemoveForcedCloseDropMixin",
             "PrimedTntActionEvidenceMixin",
             "ProjectileActionEvidenceMixin",

@@ -1,6 +1,7 @@
 package io.github.betapetey.eventtrail.inventory.adapters;
 
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
+import io.github.betapetey.eventtrail.inventory.core.NamedMachineStores;
 import io.github.betapetey.eventtrail.inventory.core.OpeningPlayerSlots;
 import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
 import io.github.betapetey.eventtrail.inventory.spi.MenuAdapterContext;
@@ -78,6 +79,12 @@ public final class StandardPhysicalMenuAdapter implements MenuTransactionAdapter
             };
         }
         return InventorySlotRole.STORAGE;
+    }
+
+    /** Only a named result cell counts; its ingredients stay in the block when the screen closes. */
+    @Override
+    public boolean isWorldGridCraftOutput(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
+        return context != null && slot != null && NamedMachineStores.isCraftOutput(slot);
     }
 
     /** The spawner's separate one-cell handler is the fuel store at menu row 1. */

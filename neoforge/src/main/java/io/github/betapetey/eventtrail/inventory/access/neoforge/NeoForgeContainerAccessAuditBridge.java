@@ -19,6 +19,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.UnaryOperator;
 
 /** Thin NeoForge lifecycle owner for loader-neutral container-access sessions. */
 public final class NeoForgeContainerAccessAuditBridge {
@@ -96,6 +97,17 @@ public final class NeoForgeContainerAccessAuditBridge {
     public static void observeOpen(
             ServerPlayer player, AbstractContainerMenu menu,
             ContainerAccessTargetSnapshot target, BooleanSupplier currentAuthority, Runnable onAuthorityLost) {
+        observeOpen(player, menu, target, currentAuthority, onAuthorityLost, UnaryOperator.identity());
+    }
+
+    /**
+     * As above, for a store that may move while it is open: {@code closingTarget} gives the CLOSE row's target, or null
+     * when the store's place is no longer known. Then there is no CLOSE row.
+     */
+    public static void observeOpen(
+            ServerPlayer player, AbstractContainerMenu menu,
+            ContainerAccessTargetSnapshot target, BooleanSupplier currentAuthority, Runnable onAuthorityLost,
+            UnaryOperator<ContainerAccessTargetSnapshot> closingTarget) {
         if (!observesOpen(player, menu) || target == null) return;
         // af-2: a skipped OPEN row is counted here once; the caller only reaches this after its own gate passed.
         if (!EventTrailManager.getInstance().admitCaptureWithWriteCapacity()) return;
@@ -105,7 +117,7 @@ public final class NeoForgeContainerAccessAuditBridge {
                 player.getUUID(), player.getGameProfile().getName(), synthetic);
         ContainerAccessSessionTracker.OpenResult result = SESSIONS.open(
                 actor, menu, target, System.currentTimeMillis(), currentAuthority,
-                onAuthorityLost == null ? () -> { } : onAuthorityLost);
+                onAuthorityLost == null ? () -> { } : onAuthorityLost, closingTarget);
         if (result.evidence().isEmpty()) return;
 
         if (!emit(result.evidence().orElseThrow())) {

@@ -89,6 +89,12 @@ public record ContainerAccessTargetSnapshot(
         return new BlockPos(x, y, z);
     }
 
+    /** The same store at another block of the same dimension. */
+    public ContainerAccessTargetSnapshot at(BlockPos position) {
+        return new ContainerAccessTargetSnapshot(dimensionId, position.getX(), position.getY(), position.getZ(),
+                displayLabel, technicalTargetId, providerId, accessKind, backingContextKind, backingReference);
+    }
+
     private static String boundedRequired(String value, String field, int limit) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(field + " must not be blank");

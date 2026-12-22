@@ -9,6 +9,7 @@ import io.github.betapetey.eventtrail.commands.investigation.PageWindow;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import io.github.betapetey.eventtrail.events.block.ExplosionPartTag;
 import io.github.betapetey.eventtrail.events.item.ItemAuditPayloadCodec;
+import io.github.betapetey.eventtrail.events.platform.UnverifiedMoves;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessPayloadCodec;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransferPayload;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransferPayloadCodec;
@@ -327,7 +328,9 @@ public final class AuditEntryPresenter {
         ContainerTransferPayloadCodec.DecodeResult decoded =
                 ContainerTransferPayloadCodec.decode(transfer.encodedPayload());
         Optional<String> graveText = Optional.empty();
+        boolean unverifiedStore = false;
         if (decoded.successful() && transferMatches(decoded.payload(), transfer)) {
+            unverifiedStore = UnverifiedMoves.PROVIDER_ID.equals(decoded.payload().providerId());
             String capturedName = capturedItemName(decoded.payload());
             if (capturedName != null) {
                 parts.add(thing(capturedName, itemId, RowPart.Role.OBJECT));
@@ -359,6 +362,7 @@ public final class AuditEntryPresenter {
         // Plan G8: the transfer's backing reference gets a hover only when it is a registry ID (never a wrong ID).
         parts.add(thing(EventTrailTextBounds.containerTargetDisplayName(record.subject().presentationIdentity()),
                 record.subject().technicalIdentity(), RowPart.Role.CONTAINER));
+        if (unverifiedStore) parts.add(new RowPart.Note(AuditActionPresentationCatalog.STORE_NOT_VERIFIED_SUFFIX));
         if (loss && actions.inventoryFullLoss(record)) parts.add(new RowPart.Note(INVENTORY_FULL_NOTE));
         if (trash) parts.add(new RowPart.Note(TRASH_NOTE));
     }

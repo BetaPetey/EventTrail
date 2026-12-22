@@ -211,7 +211,13 @@ public final class IntegratedDirectMachineActions {
         boolean taking = custody != null && custody.canReceive(inventory, stack)
                 && !custody.before[custody.selected].isEmpty();
         original.call();
-        if (taking) custody.captureReceipt();
+        if (taking) {
+            custody.captureReceipt();
+            // In creative this very call throws away what does not fit: it left the machine by this click all the same.
+            if (custody.receipt != null && custody.actor.hasInfiniteMaterials() && stack.isEmpty()) {
+                custody.received = custody.stored.getCount();
+            }
+        }
     }
 
     private boolean canReceive(Inventory receiving, ItemStack stack) {
@@ -274,8 +280,8 @@ public final class IntegratedDirectMachineActions {
             return;
         }
 
-        // A native add can consume the input without giving the player all of it (including in creative).
-        // If the same source stays in the cell, any uncommitted remainder remains there.
+        // A native add can take the input without giving the player all of it. In creative the whole input counts (see
+        // add above); any other missing part is a gap. If the same source stays in the cell, any uncommitted remainder remains there.
         int remaining = after.isEmpty() ? 0 : after.getCount();
         int debit = stored.getCount() - remaining;
         if ((!cellWritten && after != source) || (cellWritten && !after.isEmpty())

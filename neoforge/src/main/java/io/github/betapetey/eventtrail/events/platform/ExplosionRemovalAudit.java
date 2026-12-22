@@ -4,6 +4,7 @@ import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.BlockAuditPreimage;
+import io.github.betapetey.eventtrail.events.evidence.DigitalMinerParts;
 import io.github.betapetey.eventtrail.events.evidence.ExplosionAuditSession;
 import io.github.betapetey.eventtrail.events.evidence.ExplosionPartPublisher;
 import io.github.betapetey.eventtrail.events.evidence.ExplosionParts;
@@ -342,6 +343,11 @@ public final class ExplosionRemovalAudit {
                     liveState,
                     EventTrailManager.getInstance().canAcceptAuditWrite());
         }
+
+        @Override
+        public BlockPos machineOf(BlockPos position, BlockState liveState) {
+            return DigitalMinerParts.standingMachine(level, position, liveState);
+        }
     }
 
     // ----- value types ----------------------------------------------------------------------------------------------
@@ -375,6 +381,9 @@ public final class ExplosionRemovalAudit {
         final BlockAuditPreimage preimage;
         /** GF-BLOCKIDENTITY MINOR-1: the state before one wind-burst block call (watch only, no session). */
         final BlockState watchBefore;
+        /** The hit part and its state before the call when {@link #position} is its machine's main block, or null. */
+        BlockPos part;
+        BlockState partBefore;
         boolean done;
 
         Ticket(ExplosionBrackets.Frame frame,

@@ -112,6 +112,9 @@ final class DirectStoreSources {
     private static final String KITCHEN_ENTITY = "net.blay09.mods.cookingforblockheads.block.entity.";
     private static final String NEST_BLOCK = "net.blay09.mods.farmingforblockheads.block.ChickenNestBlock";
     private static final String NEST_HOLDER = "net.blay09.mods.farmingforblockheads.block.entity.ChickenNestBlockEntity";
+    private static final String TROUGH_BLOCK = "net.blay09.mods.farmingforblockheads.block.FeedingTroughBlock";
+    private static final String TROUGH_HOLDER =
+            "net.blay09.mods.farmingforblockheads.block.entity.FeedingTroughBlockEntity";
     private static final String BALM_CONTAINER = "net.blay09.mods.balm.api.container.";
     private static final String CYCLIC_BLOCK = "com.lothrazar.cyclic.block.";
     private static final String CYCLIC_SHELF = CYCLIC_BLOCK + "endershelf.";
@@ -435,6 +438,14 @@ final class DirectStoreSources {
         return holder != null && holder.getClass().getName().equals(NEST_HOLDER);
     }
 
+    static boolean feedingTroughBlock(Block block) {
+        return block != null && block.getClass().getName().equals(TROUGH_BLOCK);
+    }
+
+    static boolean feedingTroughHolder(BlockEntity holder) {
+        return holder != null && holder.getClass().getName().equals(TROUGH_HOLDER);
+    }
+
     /**
      * Cooking for Blockheads 21.1.24 and Farming for Blockheads 21.1.14 construct these exact Balm 21.0.66 stores.
      * The anonymous container's enclosing instance must be the clicked owner, including an inherited Cabinet.
@@ -451,7 +462,7 @@ final class DirectStoreSources {
             case KITCHEN_ENTITY + "FridgeBlockEntity" -> 27;
             case KITCHEN_ENTITY + "OvenBlockEntity" -> 20;
             case KITCHEN_ENTITY + "ToasterBlockEntity", KITCHEN_ENTITY + "ToolRackBlockEntity" -> 2;
-            case NEST_HOLDER -> 1;
+            case NEST_HOLDER, TROUGH_HOLDER -> 1;
             default -> 0;
         };
         if (slots == 0) return null;

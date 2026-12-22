@@ -25,16 +25,8 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.animal.Wolf;
-import net.minecraft.world.entity.animal.allay.Allay;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
-import net.minecraft.world.entity.animal.horse.Horse;
-import net.minecraft.world.entity.animal.horse.Llama;
-import net.minecraft.world.entity.animal.horse.TraderLlama;
-import net.minecraft.world.entity.decoration.ArmorStand;
-import net.minecraft.world.entity.decoration.GlowItemFrame;
 import net.minecraft.world.entity.decoration.ItemFrame;
-import net.minecraft.world.entity.monster.piglin.Piglin;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -84,17 +76,11 @@ import java.util.function.Predicate;
  * stacks changed, the player's inventory exactly balances that change (exact components, no cursor escrow), the
  * entity binding still holds, the recording policy per direction, and the counted capture gate last.</p>
  *
- * <p>FU-338, a creative deposit: the game keeps a creative player's held stack (the inventory does not pay for the
- * item), so the exact balance fails. Then, for a creative player only, {@link #creativeBalance} proves it with
- * {@link CreativeStoreMoves#prove} over the vanilla held stacks and the clicking hand's stack at begin: one deposit of
- * that exact item, no more than its count, the player's inventory unchanged, only at an entity of an audited exact
- * class ({@link #CREATIVE_PUT_ENTITIES}) and only when no per-mod reader's stacks changed. A creative take-out or a
- * swap the inventory shows is written by the exact balance, as in survival.</p>
+ * <p>When an infinite-materials interaction leaves some movement out of the inventory change, the same exact
+ * balance uses the changes recorded by the game's skip hooks. The per-mod reader guard still applies.</p>
  *
- * <p>Not here (step 0 of FU-240, held): the attack side (an item punched out of a frame or a stand that stays up), a
- * creative deposit at any entity outside the audited classes or into a per-mod reader's stacks (the exact balance
- * fails and nothing is written), an item that falls to the ground (shears, a swap that spawns the old item), and the
- * contents of an entity a player destroys (the kill row carries none). Those write nothing from here.</p>
+ * <p>This watch handles interaction. An item that falls to the ground and the contents of a destroyed entity
+ * are outside its balance.</p>
  *
  * <p>Never throws: every EventTrail failure is caught as a {@link Throwable}, counted and logged under its own rate
  * gate, so the game's call is never affected.</p>
@@ -137,46 +123,9 @@ public final class EntityStoreActions {
     }
 
     /**
-     * FU-338 (Owner D5; the pattern of {@link DirectStoreActions#CREATIVE_PUT_STORES}, Advisor M1): the entities, by
-     * exact class, where a creative player's deposit the inventory does not pay for is proven on the entity side. Each
-     * one's right click puts a one-item copy of the clicking hand's stack into a vanilla slot and then calls
-     * {@code consume(1, player)}, which skips the shrink for a player with infinite materials
-     * (ItemStack.java:1061-1065; {@code hasInfiniteMaterials} is {@code abilities.instabuild}, Player.java:1438-1439;
-     * Player.java:1064-1065 also restores a creative hand's count after the call). Vanilla 1.21.1 as NeoForge
-     * 21.1.247 builds it:
-     * <ul>
-     *     <li>{@link ItemFrame}: ItemFrame.java:342 the hand's stack; :357 {@code setItem(itemstack)}, a one-item copy
-     *     (:242-245 {@code copyWithCount(1)}); :359 {@code consume(1, player)}.</li>
-     *     <li>{@link GlowItemFrame}: extends ItemFrame (GlowItemFrame.java:12) with no interact of its own.</li>
-     *     <li>{@link ArmorStand}: ArmorStand.java:302 the hand's stack; :365-366 for a player with infinite materials,
-     *     an empty stand slot gets {@code copyWithCount(1)} and the hand is not touched.</li>
-     *     <li>{@link Allay}: Allay.java:313 the hand's stack; :322-324 {@code copyWithCount(1)} into its main hand,
-     *     then {@code removeInteractionItem}, :529 {@code consume(1, player)}.</li>
-     *     <li>{@link Piglin}: Piglin.java:259-264 to PiglinAi.mobInteract; PiglinAi.java:541 the hand's stack, :543
-     *     {@code consumeAndReturn(1, player)} (ItemStack.java:1067-1071, a copy then {@code consume}), :544 into its
-     *     off hand (an old off-hand item is spawned, :356-362, and refused as ITEM_DROPPED).</li>
-     *     <li>{@link Wolf}: Wolf.java:417 the hand's stack; :440-442 wolf armour, owner, empty body slot, not a baby:
-     *     {@code setBodyArmorItem(itemstack.copyWithCount(1))}, {@code consume(1, player)}.</li>
-     *     <li>{@link Horse}: Horse.java:142-161 food or an untamed horse is handled there, else
-     *     AbstractHorse.mobInteract; AbstractHorse.java:700 the hand's stack, :707-708 {@code equipBodyArmor},
-     *     :256-261 {@code setBodyArmorItem(copyWithCount(1))}, {@code consume(1, player)}.</li>
-     *     <li>{@link Llama}: a carpet is its body armour (Llama.java:290-292, {@code WOOL_CARPETS}; :285-287 every slot
-     *     usable); it has no mobInteract of its own, so AbstractChestedHorse.java:150-174 (food, an untamed llama or
-     *     a chest handled there) falls to AbstractHorse.mobInteract and the same :707-708 and :256-261 path.</li>
-     *     <li>{@link TraderLlama}: extends Llama (TraderLlama.java:22) with no mobInteract, isBodyArmorItem or
-     *     canUseSlot of its own, so the same path.</li>
-     * </ul>
-     * Every other entity (any mod's, a subclass of one of these) keeps the exact survival balance for a creative player
-     * too: a creative deposit the hand does not show is then not logged there (KL; FU-347: modded subclasses audited
-     * later).
-     */
-    static final Set<Class<?>> CREATIVE_PUT_ENTITIES = Set.of(ItemFrame.class, GlowItemFrame.class, ArmorStand.class,
-            Allay.class, Piglin.class, Wolf.class, Horse.class, Llama.class, TraderLlama.class);
-
-    /**
      * FU-338: why a creative watch's entity-side proof gave no row, by {@link CreativeStoreMoves} outcome;
-     * {@link #CREATIVE_NOT_AUDITED} counts an entity outside the audited classes or a proven move that is not a
-     * deposit; {@link #CREATIVE_READER_CHANGED} counts a per-mod reader's stacks that changed in the click. Each is
+     * {@link #CREATIVE_NOT_AUDITED} counts a watch with no recorded skip; {@link #CREATIVE_READER_CHANGED} counts
+     * a per-mod reader's stacks that changed in the click. Each is
      * also counted UNBALANCED.
      */
     private static final Map<CreativeStoreMoves.Outcome, LongAdder> CREATIVE_REFUSALS =
@@ -380,6 +329,7 @@ public final class EntityStoreActions {
         final Map<InventoryItemIdentity, Long> playerBefore;
         final PhysicalContainerLocationBinding location;
         final long when = System.currentTimeMillis();
+        CreativeSkips.Watch creative;
         boolean ended;
 
         Watch(ServerPlayer player, ServerLevel level, GameType mode, Entity entity, Inventory inventory,
@@ -494,8 +444,10 @@ public final class EntityStoreActions {
             AbstractContainerMenu menu = player.containerMenu;
             Map<InventoryItemIdentity, Long> playerBefore = DirectStoreActions.playerTotals(inventory);
             ItemStack held = hand == null ? ItemStack.EMPTY : player.getItemInHand(hand).copy();
-            return new Watch(player, level, mode, target, inventory, menu, menu.getCarried().copy(), held, vanilla,
+            Watch watch = new Watch(player, level, mode, target, inventory, menu, menu.getCarried().copy(), held, vanilla,
                     readers, playerBefore, location.get());
+            if (mode == GameType.CREATIVE) watch.creative = CreativeSkips.open(player);
+            return watch;
         } catch (DirectStoreSources.Unreadable unreadable) {
             count(Refusal.UNREADABLE);
             return null;
@@ -509,6 +461,7 @@ public final class EntityStoreActions {
     static Refusal finish(Watch watch, ScopeEvidence evidence) {
         if (watch == null || watch.ended) return null;
         watch.ended = true;
+        if (watch.creative != null) watch.creative.close();
         Refusal refusal;
         try {
             refusal = scopeGuards(evidence);
@@ -553,8 +506,9 @@ public final class EntityStoreActions {
                 DirectStoreActions.balance(before, watch.playerBefore, after, playerAfter);
         if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {
             // FU-338 (Owner D5): the scope's guards passed, so no other player's action and no ticket work ran in it.
-            balanced = creativeBalance(CreativeStoreMoves.actor(player, false), watch.held, watch.entity.getClass(),
-                    readersUnchanged, vanillaBeforeTotals, watch.playerBefore, vanillaAfterTotals, playerAfter);
+            balanced = creativeBalance(CreativeStoreMoves.actor(player, false), watch.held,
+                    readersUnchanged, vanillaBeforeTotals, watch.playerBefore, vanillaAfterTotals, playerAfter,
+                    watch.creative == null ? Map.of() : watch.creative.changes());
         }
         if (balanced == null) return Refusal.UNBALANCED;
         List<PhysicalInventoryActionCorrelator.Transfer> transfers = balanced;
@@ -579,21 +533,13 @@ public final class EntityStoreActions {
         return handed ? Refusal.RECORDED : Refusal.FAILED;
     }
 
-    /**
-     * FU-338 (Owner D5): a creative player's deposit the exact balance cannot see (the game kept the held stack),
-     * proven on the entity side by {@link CreativeStoreMoves#prove} with {@code held}, the clicking hand's stack at
-     * begin, over the vanilla held stacks only. Only at an entity whose exact class {@code holder} is in
-     * {@link #CREATIVE_PUT_ENTITIES}, only when every per-mod reader's stacks are unchanged ({@code readersUnchanged}:
-     * readers keep the exact balance), and a deposit of exactly one item only (no take-out with no gain): every
-     * audited vanilla path stores a one-item copy (see {@link #CREATIVE_PUT_ENTITIES}), so any other quantity is not
-     * that path and is refused as OVER_COUNT. Null (counted by cause) when it does not prove. Pure apart from the
-     * counters.
-     */
+    /** Uses the survival balance with the recorded skips, only when the per-mod readers' stacks stayed unchanged. */
     static List<PhysicalInventoryActionCorrelator.Transfer> creativeBalance(
-            CreativeStoreMoves.Actor actor, ItemStack held, Class<?> holder, boolean readersUnchanged,
+            CreativeStoreMoves.Actor actor, ItemStack held, boolean readersUnchanged,
             Map<InventoryItemIdentity, Long> vanillaBefore, Map<InventoryItemIdentity, Long> playerBefore,
-            Map<InventoryItemIdentity, Long> vanillaAfter, Map<InventoryItemIdentity, Long> playerAfter) {
-        if (holder == null || !CREATIVE_PUT_ENTITIES.contains(holder)) {
+            Map<InventoryItemIdentity, Long> vanillaAfter, Map<InventoryItemIdentity, Long> playerAfter,
+            Map<InventoryItemIdentity, Long> skips) {
+        if (skips.isEmpty()) {
             CREATIVE_NOT_AUDITED.increment();
             return null;
         }
@@ -601,21 +547,20 @@ public final class EntityStoreActions {
             CREATIVE_READER_CHANGED.increment();
             return null;
         }
-        CreativeStoreMoves.Proof proof = CreativeStoreMoves.prove(actor, held, vanillaBefore, vanillaAfter,
-                playerBefore, playerAfter, item -> false);
-        if (!proof.proven()) {
-            CREATIVE_REFUSALS.get(proof.outcome()).increment();
-            return null;
+        if (actor == null || actor.mode() != GameType.CREATIVE || !actor.admitted()
+                || actor.removed() || !actor.onServerThread() || actor.otherActionOpen()) return null;
+        var balanced = DirectStoreActions.balance(vanillaBefore, playerBefore, vanillaAfter,
+                CreativeSkips.apply(playerAfter, skips));
+        if (balanced == null) {
+            var proof = CreativeStoreMoves.prove(actor, held, vanillaBefore, vanillaAfter, playerBefore, playerAfter,
+                    item -> skips.getOrDefault(item, 0L) > 0);
+            if (!proof.proven()) CREATIVE_REFUSALS.get(proof.outcome()).increment();
+            else if (proof.transfer().direction() == TransactionDirection.DEPOSIT
+                    && proof.transfer().quantity() > -skips.getOrDefault(proof.transfer().item(), 0L)) {
+                CREATIVE_REFUSALS.get(CreativeStoreMoves.Outcome.OVER_COUNT).increment();
+            }
         }
-        if (proof.transfer().direction() != TransactionDirection.DEPOSIT) {
-            CREATIVE_NOT_AUDITED.increment();
-            return null;
-        }
-        if (proof.transfer().quantity() != 1) {
-            CREATIVE_REFUSALS.get(CreativeStoreMoves.Outcome.OVER_COUNT).increment();
-            return null;
-        }
-        return List.of(proof.transfer());
+        return balanced;
     }
 
     /** Counted outcomes (tests and status). */
@@ -628,10 +573,7 @@ public final class EntityStoreActions {
         return CREATIVE_REFUSALS.get(outcome).sum();
     }
 
-    /**
-     * Creative entity-side proofs refused because the entity's exact class is not audited or the proven move was not
-     * a deposit (tests).
-     */
+    /** Creative entity-side proofs refused because the watch recorded no skip (tests). */
     static long countedCreativeNotAudited() {
         return CREATIVE_NOT_AUDITED.sum();
     }

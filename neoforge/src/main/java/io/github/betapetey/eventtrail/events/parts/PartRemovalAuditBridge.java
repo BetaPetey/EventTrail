@@ -16,6 +16,7 @@ import io.github.betapetey.eventtrail.events.evidence.CommittedBlockEvidence;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.CreativeSkips;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -592,11 +593,20 @@ public final class PartRemovalAuditBridge {
                 return false;
             }
             action.windowOpen = true;
+            if (action.freeUseAtOpen) action.creativeWindow = CreativeSkips.open(action.player);
             return true;
         }
 
         public void closeWindow() {
             action.windowOpen = false;
+            if (action.creativeWindow != null) {
+                action.creativeWindow.close();
+                action.creativeWindow = null;
+            }
+        }
+
+        Map<InventoryItemIdentity, Long> creativeChanges() {
+            return action.creativeWindow == null ? Map.of() : action.creativeWindow.changes();
         }
 
         /** A window started inside another window of this frame. */
@@ -1400,7 +1410,10 @@ public final class PartRemovalAuditBridge {
         /** Abandons a handle whose action could not be opened, and forgets that action if it was set. */
         private void release(PartActionSlot.Handle handle) {
             slot.abandon(handle);
-            if (open != null && open.handle == handle) open = null;
+            if (open != null && open.handle == handle) {
+                open.closeCreativeWatches();
+                open = null;
+            }
         }
 
         /**
@@ -1417,6 +1430,7 @@ public final class PartRemovalAuditBridge {
                 open.reported = true;
                 open.collected.clear();
                 open.inPlaceRows.clear();
+                open.closeCreativeWatches();
                 open = null;
             }
             EventTrailManager.getInstance().countDroppedCaptures(1);
@@ -1473,6 +1487,9 @@ public final class PartRemovalAuditBridge {
             action.savedAtOpen = saveAtOpen(preimage.blockEntityEvidence(),
                     () -> EventTrailNbtUtil.saveBlockEntity(blockEntity));
             armInPlace(action);
+            if (action.freeUseAtOpen && handle.path == PartActionSlot.Path.USE) {
+                action.creative = CreativeSkips.open(player);
+            }
             open = action;
             return action;
         }
@@ -1787,7 +1804,8 @@ public final class PartRemovalAuditBridge {
                 return WriteResult.NOTHING;
             }
             List<ItemStack> planned = PartAdditionLeg.plan(action.before.pieces(), after.pieces(), action.freeUseAtOpen,
-                    action.handItem, action.before.inventory(), inventoryNow.get());
+                    action.handItem, action.before.inventory(), inventoryNow.get(),
+                    action.creative == null ? Map.of() : action.creative.changes());
             if (planned.size() != 1 || appeared.size() != 1) return WriteResult.NOTHING;
 
             PlacementEnd end = verdict.get();
@@ -1966,6 +1984,7 @@ public final class PartRemovalAuditBridge {
             else slot.close(action.handle);
             action.collected.clear();
             action.inPlaceRows.clear();
+            action.closeCreativeWatches();
             if (open == action) open = null;
         }
 
@@ -2055,6 +2074,13 @@ public final class PartRemovalAuditBridge {
         long commandEntriesAtOpen;
         /** Creative mode or the instabuild ability at open: the mod may take nothing from the hand. */
         boolean freeUseAtOpen;
+        CreativeSkips.Watch creative;
+        CreativeSkips.Watch creativeWindow;
+
+        void closeCreativeWatches() {
+            if (creativeWindow != null) creativeWindow.close();
+            if (creative != null) creative.close();
+        }
 
         OpenAction(
                 ReaderSlot row,

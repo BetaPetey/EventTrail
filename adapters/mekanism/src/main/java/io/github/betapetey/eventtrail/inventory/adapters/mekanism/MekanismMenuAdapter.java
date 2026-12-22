@@ -23,6 +23,7 @@ import mekanism.common.inventory.container.MekanismContainer;
 import mekanism.common.inventory.container.slot.ContainerSlotType;
 import mekanism.common.inventory.container.slot.InventoryContainerSlot;
 import mekanism.common.inventory.container.slot.IVirtualSlot;
+import mekanism.common.block.BlockBounding;
 import mekanism.common.inventory.container.tile.DigitalMinerConfigContainer;
 import mekanism.common.inventory.container.tile.FactoryContainer;
 import mekanism.common.inventory.container.tile.MekanismTileContainer;
@@ -41,12 +42,16 @@ import mekanism.common.inventory.slot.UpgradeInventorySlot;
 import mekanism.common.inventory.slot.chemical.ChemicalInventorySlot;
 import mekanism.common.lib.inventory.HashedItem;
 import mekanism.common.registries.MekanismDataComponents;
+import mekanism.common.tile.TileEntityBoundingBlock;
 import mekanism.common.tile.machine.TileEntityDigitalMiner;
 import mekanism.common.tile.machine.TileEntityEnrichmentChamber;
 import mekanism.common.tile.machine.TileEntityEnergizedSmelter;
 import mekanism.common.tile.machine.TileEntityCrusher;
 import mekanism.common.tile.qio.TileEntityQIODriveArray;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -120,12 +125,16 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     private static final String PERSONAL_CHEST_TILE = "mekanism.common.tile.TileEntityPersonalChest";
     private static final String PERSONAL_BARREL_TILE = "mekanism.common.tile.TileEntityPersonalBarrel";
     private static final String QIO_DRIVE_ARRAY_TILE = "mekanism.common.tile.qio.TileEntityQIODriveArray";
+    private static final String INDUCTION_CASING_TILE = "mekanism.common.tile.multiblock.TileEntityInductionCasing";
+    private static final String INDUCTION_PORT_TILE = "mekanism.common.tile.multiblock.TileEntityInductionPort";
     private static final int DRIVE_CELLS = 12;
 
     private static final String ROBIT_MENU_PACKAGE = "mekanism.common.inventory.container.entity.robit.";
     private static final String OPEN_MENU_DESCRIPTOR =
             "(Lnet/minecraft/world/MenuProvider;Ljava/util/function/Consumer;)Ljava/util/OptionalInt;";
     private static final StackWalker OPEN_CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    /** Matched by name, as the tiles above: a build without it only leaves the way back between screens unlogged. */
+    private static final String TILE_BUTTON_PACKET = "mekanism.common.network.to_server.button.PacketTileButtonPress";
 
     private enum RobitScreen {
         MAIN, INVENTORY, SMELTING, CRAFTING, REPAIR
@@ -658,7 +667,7 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     public Optional<Supplier<Optional<StackTransition>>> captureStackTransition(
             MenuAdapterContext context, int clickedIndex, ClickType clickType) {
         if (!isDriveArrayMenu(context) || context.player() == null || context.player().containerMenu != context.menu()
-                || (clickType != ClickType.PICKUP && clickType != ClickType.QUICK_MOVE)
+                || (clickType != ClickType.PICKUP && clickType != ClickType.QUICK_MOVE && clickType != ClickType.THROW)
                 || clickedIndex < 0 || clickedIndex >= context.menu().slots.size()) return Optional.empty();
         var menu = (MekanismTileContainer<?>) context.menu();
         var tile = (TileEntityQIODriveArray) menu.getTileEntity();
@@ -672,8 +681,8 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 || cells.get(clickedDrive) != ((InventoryContainerSlot) clicked).getInventorySlot())) {
             return Optional.empty();
         }
-        boolean pickup = clickType == ClickType.PICKUP;
-        int clickedPlayerSlot = !pickup && clicked.container == inventory ? clicked.getContainerSlot() : -1;
+        int clickedPlayerSlot = clickType == ClickType.QUICK_MOVE && clicked.container == inventory
+                ? clicked.getContainerSlot() : -1;
         if (clickedDrive < 0 && (clickedPlayerSlot < 0 || clickedPlayerSlot >= inventory.getContainerSize())) {
             return Optional.empty();
         }
@@ -696,14 +705,16 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 if (cells.get(index) != tile.getDriveSlots().get(index)) return Optional.empty();
             }
             return previous.transition(cells, inventory, menu.getCarried(),
-                    clickedDrive, clickedPlayerSlot, pickup, originalComponents);
+                    clickedDrive, clickedPlayerSlot, clickType, originalComponents);
         });
     }
 
     private record DriveClick(List<ItemStack> drives, List<ItemStack> liveDrives,
                               List<ItemStack> player, ItemStack cursor) {
         Optional<StackTransition> transition(List<QIODriveSlot> cells, Inventory inventory, ItemStack carried,
-                int clickedDrive, int clickedPlayerSlot, boolean pickup, DataComponentMap originalComponents) {
+                int clickedDrive, int clickedPlayerSlot, ClickType clickType, DataComponentMap originalComponents) {
+            boolean pickup = clickType == ClickType.PICKUP;
+            boolean thrown = clickType == ClickType.THROW;
             int changedDrive = -1;
             for (int index = 0; index < cells.size(); index++) {
                 ItemStack old = drives.get(index);
@@ -717,23 +728,28 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
             if (player.size() != inventory.getContainerSize()) return Optional.empty();
             for (int index = 0; index < player.size(); index++) {
                 if (ItemStack.matches(player.get(index), inventory.getItem(index))) continue;
-                if (pickup || changedPlayerSlot >= 0) return Optional.empty();
+                if (pickup || thrown || changedPlayerSlot >= 0) return Optional.empty();
                 changedPlayerSlot = index;
             }
-            if (!pickup && (changedPlayerSlot < 0 || !ItemStack.matches(cursor, carried))) return Optional.empty();
+            if (!pickup && (!thrown && changedPlayerSlot < 0 || !ItemStack.matches(cursor, carried))) {
+                return Optional.empty();
+            }
 
             ItemStack oldDrive = drives.get(changedDrive);
             ItemStack newDrive = cells.get(changedDrive).getStack();
             if (clickedDrive >= 0 && isSingleDrive(oldDrive) && newDrive.isEmpty()) {
-                ItemStack received = pickup ? carried : inventory.getItem(changedPlayerSlot);
-                boolean receiverWasEmpty = pickup ? cursor.isEmpty() : player.get(changedPlayerSlot).isEmpty();
+                // A thrown drive is on no cell any more. The tracker compares it with the stack that its save left.
+                ItemStack received = thrown ? savedDrive(oldDrive, originalComponents)
+                        : pickup ? carried : inventory.getItem(changedPlayerSlot);
+                boolean receiverWasEmpty = pickup || thrown ? cursor.isEmpty()
+                        : player.get(changedPlayerSlot).isEmpty();
                 // A save mutates the original backing stack before the manual extraction copies it.
                 // The recipient must match that very stack after the save, including all component values.
                 if (receiverWasEmpty && isSingleDrive(received) && originalComponents.equals(received.getComponents())
                         && sameDriveOutsideSave(oldDrive, received, true)) {
                     return proven(PreviousCustody.DEVICE, oldDrive, received);
                 }
-            } else if (oldDrive.isEmpty() && isSingleDrive(newDrive)) {
+            } else if (!thrown && oldDrive.isEmpty() && isSingleDrive(newDrive)) {
                 ItemStack source = pickup ? cursor : player.get(changedPlayerSlot);
                 boolean sourceEmptied = pickup ? carried.isEmpty()
                         : changedPlayerSlot == clickedPlayerSlot && inventory.getItem(changedPlayerSlot).isEmpty();
@@ -749,6 +765,14 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
 
     private static boolean isSingleDrive(ItemStack stack) {
         return stack.getCount() == 1 && stack.getItem() instanceof IQIODriveItem;
+    }
+
+    /** The drive with what its save wrote; any other change of its data makes it differ from the original stack. */
+    private static ItemStack savedDrive(ItemStack previous, DataComponentMap original) {
+        ItemStack saved = previous.copy();
+        saved.set(MekanismDataComponents.DRIVE_METADATA, original.get(MekanismDataComponents.DRIVE_METADATA.get()));
+        saved.set(MekanismDataComponents.DRIVE_CONTENTS, original.get(MekanismDataComponents.DRIVE_CONTENTS.get()));
+        return saved;
     }
 
     private static boolean sameDriveOutsideSave(ItemStack previous, ItemStack received, boolean withdrawal) {
@@ -778,6 +802,43 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                 InventoryItemIdentity.of(received)));
     }
 
+    public static boolean isLiveDigitalMinerForward(ServerLevel level, BlockPos helperPos, BlockEntity helper,
+            BlockPos ownerPos, BlockEntity owner) {
+        return helper instanceof TileEntityBoundingBlock part && owner instanceof TileEntityDigitalMiner
+                && !helperPos.equals(ownerPos) && !part.isRemoved() && !owner.isRemoved()
+                && part.getLevel() == level && owner.getLevel() == level
+                && helperPos.equals(part.getBlockPos()) && ownerPos.equals(owner.getBlockPos())
+                && level.getBlockEntity(helperPos) == part && level.getBlockEntity(ownerPos) == owner
+                && level.getBlockState(helperPos).getBlock() instanceof BlockBounding
+                && part.canRedirectFrom(helperPos) && ownerPos.equals(part.getMainPos());
+    }
+
+    public static boolean isDigitalMinerMainMenuFor(AbstractContainerMenu menu, BlockEntity owner) {
+        return owner instanceof TileEntityDigitalMiner && menu instanceof MekanismTileContainer<?> tileMenu
+                && BUILDER_MAIN_MENU.equals(menu.getClass().getName()) && tileMenu.getTileEntity() == owner;
+    }
+
+    /**
+     * Whether {@code menu} is a screen that Mekanism's own button packet is just opening for one of the machines with such
+     * screens: the settings of a Digital Miner, the frequency of a QIO Drive Array, the stats of an Induction Matrix, or
+     * the way back. The packet's handler must be the direct caller of the server's open, as for the Robit's tabs.
+     */
+    public static boolean isOwnButtonScreen(AbstractContainerMenu menu) {
+        BlockEntity machine = menu instanceof MekanismTileContainer<?> screen ? screen.getTileEntity() : null;
+        if (machine == null || !(machine instanceof TileEntityDigitalMiner)
+                && !hasName(machine.getClass(), QIO_DRIVE_ARRAY_TILE)
+                && !hasName(machine.getClass(), INDUCTION_CASING_TILE)
+                && !hasName(machine.getClass(), INDUCTION_PORT_TILE)) return false;
+        return OPEN_CALLER.walk(frames -> frames.dropWhile(frame -> frame.getDeclaringClass() != ServerPlayer.class
+                        || !frame.getMethodName().equals("openMenu")
+                        || !frame.getDescriptor().equals(OPEN_MENU_DESCRIPTOR))
+                .skip(1).findFirst()
+                .filter(frame -> TILE_BUTTON_PACKET.equals(frame.getDeclaringClass().getName())
+                        && frame.getMethodName().equals("handle")
+                        && frame.getDescriptor().equals("(Lnet/neoforged/neoforge/network/handling/IPayloadContext;)V"))
+                .isPresent());
+    }
+
     private static boolean isDigitalMinerMenu(MenuAdapterContext context) {
         return context != null
                 && context.menu() instanceof MekanismTileContainer<?> tileMenu
@@ -805,8 +866,8 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
                     PERSONAL_BARREL_TILE,
                     "mekanism.common.tile.multiblock.TileEntityDynamicTank",
                     "mekanism.common.tile.multiblock.TileEntityDynamicValve",
-                    "mekanism.common.tile.multiblock.TileEntityInductionCasing",
-                    "mekanism.common.tile.multiblock.TileEntityInductionPort",
+                    INDUCTION_CASING_TILE,
+                    INDUCTION_PORT_TILE,
                     "mekanism.common.tile.multiblock.TileEntityThermalEvaporationController" -> true;
             default -> false;
         };

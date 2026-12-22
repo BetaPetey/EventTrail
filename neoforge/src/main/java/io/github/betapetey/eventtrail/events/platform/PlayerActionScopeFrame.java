@@ -78,6 +78,8 @@ final class PlayerActionScopeFrame {
         BlockState quarkHarvestAfter;
         boolean quarkBreakWritten;
         boolean quarkPlaceWritten;
+        /** A Digital Miner's side block: its break has no row of its own (the machine's main block has it). */
+        boolean minerSide;
 
         Touch(Key key, BlockState before) {
             this.key = key;
@@ -231,6 +233,14 @@ final class PlayerActionScopeFrame {
 
     boolean foreign() {
         return foreign > 0;
+    }
+
+    int foreignDepth() {
+        return foreign;
+    }
+
+    boolean unmaskedMekanismWrite(int foreignDepth) {
+        return foreign == foreignDepth && suspended == 0 && !boneMeal;
     }
 
     /**
@@ -389,6 +399,12 @@ final class PlayerActionScopeFrame {
         touch.growth = boneMeal;
         touches.put(key, touch);
         return touch;
+    }
+
+    /** The state a position had before its first kept change; null when no change was kept there. */
+    BlockState firstState(Key key) {
+        Touch touch = touches.get(key);
+        return touch == null ? null : touch.before;
     }
 
     int touchesNotChecked() {

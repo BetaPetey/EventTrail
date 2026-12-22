@@ -28,6 +28,22 @@ public final class PhysicalInventoryActionRolePolicy {
             Optional<PhysicalInventoryRoleResolver.RoleEscrow> priorEscrow,
             Set<InventorySlotRole> acceptingDepositRoles,
             Set<InventorySlotRole> extractableWithdrawalRoles) {
+        return allows(transfer, clickedRole, clickType, priorEscrow, acceptingDepositRoles,
+                extractableWithdrawalRoles, false);
+    }
+
+    /**
+     * {@code outputAcceptedItem}: every output cell that gained the item had accepted that exact item before the
+     * click, so the cell is an input that was only guessed to be an output.
+     */
+    public static boolean allows(
+            PhysicalInventoryRoleResolver.RoleTransfer transfer,
+            InventorySlotRole clickedRole,
+            ClickType clickType,
+            Optional<PhysicalInventoryRoleResolver.RoleEscrow> priorEscrow,
+            Set<InventorySlotRole> acceptingDepositRoles,
+            Set<InventorySlotRole> extractableWithdrawalRoles,
+            boolean outputAcceptedItem) {
         Objects.requireNonNull(transfer, "transfer");
         Objects.requireNonNull(clickedRole, "clickedRole");
         Objects.requireNonNull(clickType, "clickType");
@@ -36,7 +52,7 @@ public final class PhysicalInventoryActionRolePolicy {
         Objects.requireNonNull(extractableWithdrawalRoles, "extractableWithdrawalRoles");
 
         if (transfer.direction() == TransactionDirection.DEPOSIT
-                && (transfer.role() == InventorySlotRole.MACHINE_OUTPUT
+                && (transfer.role() == InventorySlotRole.MACHINE_OUTPUT && !outputAcceptedItem
                 || transfer.role() == InventorySlotRole.MACHINE_BYPRODUCT)) {
             return false;
         }

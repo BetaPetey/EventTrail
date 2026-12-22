@@ -68,7 +68,7 @@ public final class WholeMenuPhysicalTargetResolver {
                     .thenComparingInt(position -> position.getY())
                     .thenComparingInt(position -> position.getZ());
 
-    private static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
+    static final Set<String> SLOT_ACCESS = Set.of("getItemHandler", "getSlotIndex", "getItem",
             "set", "setByPlayer", "remove", "safeInsert", "safeTake", "tryRemove");
 
     private static final String MANTLE_WRAPPER_SLOT = "slimeknights.mantle.inventory.WrapperSlot";
@@ -889,8 +889,19 @@ public final class WholeMenuPhysicalTargetResolver {
         }
     }
 
-    private static Optional<OwnedMenu> describeCataclysmMinistrosity(AbstractContainerMenu menu,
-            Inventory inventory, Entity entity, Consumer<Throwable> failureReporter) throws ReflectiveOperationException {
+    /** Still this player's own pet with the same screen and store. Only the screen's reach question now says no. */
+    public static boolean isMinistrosityOutOfReach(AbstractContainerMenu menu, ServerPlayer player, Object owner) {
+        try {
+            return owner instanceof Entity entity && ministrosityStore(menu, player.getInventory(), entity).isPresent()
+                    && !menu.stillValid(player);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            return false;
+        }
+    }
+
+    /** The pet's own store, if this is its owner's open screen over it. */
+    private static Optional<SimpleContainer> ministrosityStore(AbstractContainerMenu menu, Inventory inventory,
+            Entity entity) throws ReflectiveOperationException {
         Class<?> menuType = menu.getClass();
         Class<?> entityType = entity.getClass();
         if (!isCataclysmMinistrosityMenu(menu) || menuType.getSuperclass() != AbstractContainerMenu.class
@@ -905,8 +916,16 @@ public final class WholeMenuPhysicalTargetResolver {
         }
         Object store = OwnedBackingProof.readMachineMenuField(entityType, "miniInventory", pet);
         if (!(store instanceof SimpleContainer inventoryStore) || store.getClass() != SimpleContainer.class
-                || OwnedBackingProof.readMachineMenuField(menuType, "horseContainer", menu) != store
-                || !menu.stillValid(player)) return Optional.empty();
+                || OwnedBackingProof.readMachineMenuField(menuType, "horseContainer", menu) != store) {
+            return Optional.empty();
+        }
+        return Optional.of(inventoryStore);
+    }
+
+    private static Optional<OwnedMenu> describeCataclysmMinistrosity(AbstractContainerMenu menu,
+            Inventory inventory, Entity pet, Consumer<Throwable> failureReporter) throws ReflectiveOperationException {
+        SimpleContainer store = ministrosityStore(menu, inventory, pet).orElse(null);
+        if (store == null || !menu.stillValid(inventory.player)) return Optional.empty();
 
         Slot first = menu.slots.getFirst();
         if (first == null || !first.getClass().getName().equals(CATACLYSM_MINISTROSITY_SLOT)
@@ -926,7 +945,7 @@ public final class WholeMenuPhysicalTargetResolver {
             }
         }
 
-        var proof = OwnedBackingProof.entityProof(pet, inventoryStore, failureReporter).prove(inventoryStore);
+        var proof = OwnedBackingProof.entityProof(pet, store, failureReporter).prove(store);
         if (!proof.accepted() || proof.cells().size() != MINISTROSITY_VISIBLE_CELLS + MINISTROSITY_FIRST_CELL) {
             return Optional.empty();
         }
@@ -1147,9 +1166,12 @@ public final class WholeMenuPhysicalTargetResolver {
             boolean armorSlot = horseEquipment && index == 1;
             boolean cookingPotResult = cookingPot && index == COOKING_POT_RESULT;
             boolean moduleSlot = modules && SecurityCraftOwnedScreens.knownModuleSlot(menu, slot);
+            InventorySlotRole namedRole = owner instanceof BlockEntity && shape == null && !securityCraft
+                    && !cookingPot && !mantleWrapper ? NamedMachineStores.KNOWN.role(slot) : null;
             if (slot.container instanceof Inventory || (!armorSlot
                     && (slot.container == bodyArmor
-                    || (!mantleWrapper && !moduleSlot && !nativeSlotAccess(slot, cookingPotResult))))) {
+                    || (!mantleWrapper && !moduleSlot && namedRole == null
+                            && !nativeSlotAccess(slot, cookingPotResult))))) {
                 return Optional.empty();
             }
             Object store = custodySlot instanceof SlotItemHandler itemSlot
@@ -1158,6 +1180,10 @@ public final class WholeMenuPhysicalTargetResolver {
             boolean namedGhost = shape != null && slot.getClass().getName().equals(shape.ghostSlot());
             if (!result.accepted()) {
                 if (securityCraft || result.refusal() != OwnedBackingProof.Refusal.NO_OWNER_FIELD) return Optional.empty();
+                if (namedRole != null && !namedRole.isRealDeviceCustody()) {
+                    declared.add(new MenuPhysicalBacking.DeclaredSlot(index, slot, namedRole, Optional.empty()));
+                    continue;
+                }
                 boolean ghost = namedGhost ? isMachineFilterSlot(slot, shape)
                         : StandardPhysicalMenuAdapter.classifyOwnedSlot(slot, false) == InventorySlotRole.GHOST_FILTER;
                 if (!ghost) return Optional.empty();
@@ -1200,7 +1226,7 @@ public final class WholeMenuPhysicalTargetResolver {
             int projected = backing.indices.get(cell.index());
             var role = poweredFramingSaw
                     ? (nativeIndex == POWERED_SAW_OUTPUT ? InventorySlotRole.MACHINE_OUTPUT : InventorySlotRole.STORAGE)
-            : cookingPot ? cookingPotRole(index)
+            : cookingPot ? cookingPotRole(index) : namedRole != null ? namedRole
                     : shape == null ? securityCraftRole : shape.slotRoles().get(slot.getClass().getName());
             if (role == null) {
                 role = horseEquipment && index < 2

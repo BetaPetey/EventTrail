@@ -27,6 +27,7 @@ import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.inventory.TransientCraftingContainer;
 import net.minecraft.world.item.ItemStack;
+import net.neoforged.neoforge.common.CommonHooks;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -53,6 +54,7 @@ import java.util.function.Supplier;
 public final class NeoForgeItemDropAuditBridge {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
     private static final ThreadLocal<ActiveOperation> ACTIVE = new ThreadLocal<>();
+    private static final ThreadLocal<RollingMillDelivery> MILL_DELIVERY = new ThreadLocal<>();
     private static final Boundary INACTIVE = new Boundary(null);
     private static final int TWILIGHT_RESULT_SLOT = 1;
     private static final StackWalker DROP_CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
@@ -394,6 +396,115 @@ public final class NeoForgeItemDropAuditBridge {
         return entity;
     }
 
+    static RollingMillDelivery beginRollingMillDelivery(ServerPlayer player, ServerLevel level, ItemStack supplied) {
+        if (MILL_DELIVERY.get() != null || ACTIVE.get() != null) return null;
+        RollingMillDelivery delivery = new RollingMillDelivery(player, level, supplied);
+        MILL_DELIVERY.set(delivery);
+        return delivery;
+    }
+
+    static void endRollingMillDelivery(RollingMillDelivery delivery) {
+        if (MILL_DELIVERY.get() == delivery) MILL_DELIVERY.remove();
+    }
+
+    static void noteRollingMillJoin(ItemEntity entity, Object level, boolean masked) {
+        RollingMillDelivery delivery = MILL_DELIVERY.get();
+        if (delivery == null || delivery.depth != 1 || !delivery.rootOpen || entity == null
+                || entity.getItem() != delivery.supplied) return;
+        if (masked || level != delivery.level || entity.level() != level || delivery.join != null
+                || entity.isAddedToLevel() || delivery.level.getEntity(entity.getUUID()) != null) {
+            delivery.failed = true;
+        } else {
+            delivery.join = entity;
+        }
+    }
+
+    static final class RollingMillDelivery {
+        private static final StackWalker STACK = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+        private static final String STACK_TYPE = "Lnet/minecraft/world/item/ItemStack;";
+        private static final String ENTITY_TYPE = "Lnet/minecraft/world/entity/item/ItemEntity;";
+        private static final String TOSS_DESCRIPTOR =
+                "(Lnet/minecraft/world/entity/player/Player;" + STACK_TYPE + "Z)" + ENTITY_TYPE;
+
+        private final ServerPlayer player;
+        private final ServerLevel level;
+        private final ItemStack supplied;
+        private final ItemStack offered;
+        private int depth;
+        private boolean seen;
+        private boolean rootOpen;
+        private boolean failed;
+        private ItemStack remainder;
+        private ItemEntity join;
+        private ItemEntity admitted;
+
+        private RollingMillDelivery(ServerPlayer player, ServerLevel level, ItemStack supplied) {
+            this.player = player;
+            this.level = level;
+            this.supplied = supplied;
+            this.offered = supplied.copy();
+        }
+
+        private void candidate(Player actor, ItemStack stack) {
+            depth++;
+            if (stack != supplied) return;
+            if (depth != 1 || actor != player || !nativeRoot()) {
+                failed = true;
+                return;
+            }
+            if (seen || stack.isEmpty() || stack.getCount() > offered.getCount()
+                    || !ItemStack.isSameItemSameComponents(offered, stack)) {
+                failed = true;
+                return;
+            }
+            seen = true;
+            rootOpen = true;
+            remainder = stack.copy();
+        }
+
+        private void result(Player actor, ItemEntity entity) {
+            if (depth == 0 || depth-- != 1 || !rootOpen) return;
+            rootOpen = false;
+            if (actor == player && entity == join && worldAdmitted(level, entity)
+                    && entity.getItem() == supplied && ItemStack.matches(remainder, supplied)) {
+                admitted = entity;
+            } else {
+                failed = true;
+            }
+        }
+
+        boolean unresolved() {
+            return failed || depth != 0 || seen && spill().isEmpty();
+        }
+
+        ItemStack spill() {
+            return !failed && depth == 0 && worldAdmitted(level, admitted)
+                    && admitted.getItem() == supplied && ItemStack.matches(remainder, supplied)
+                    ? remainder : ItemStack.EMPTY;
+        }
+
+        /**
+         * The mapped call chain forwards the exact mutable remainder through both Inventory overloads and Player.drop.
+         * Take the nearest CommonHooks frame so a listener's own toss cannot borrow the older delivery on the stack.
+         */
+        private static boolean nativeRoot() {
+            return STACK.walk(frames -> {
+                var route = frames.dropWhile(frame -> !frame(frame, CommonHooks.class,
+                                "onPlayerTossEvent", TOSS_DESCRIPTOR))
+                        .limit(4).toList();
+                return route.size() == 4
+                        && frame(route.get(1), Player.class, "drop", "(" + STACK_TYPE + "Z)" + ENTITY_TYPE)
+                        && frame(route.get(2), Inventory.class, "placeItemBackInInventory", "(" + STACK_TYPE + "Z)V")
+                        && frame(route.get(3), Inventory.class, "placeItemBackInInventory", "(" + STACK_TYPE + ")V");
+            });
+        }
+
+        private static boolean frame(StackWalker.StackFrame frame, Class<?> owner, String name, String descriptor) {
+            return frame.getDeclaringClass() == owner && frame.getMethodName().equals(name)
+                    && frame.getDescriptor().equals(descriptor);
+        }
+    }
+
     static boolean worldAdmitted(ServerLevel level, ItemEntity entity) {
         return entity != null && entity.level() == level && entity.isAddedToLevel() && !entity.isRemoved()
                 && level.getEntity(entity.getUUID()) == entity;
@@ -502,6 +613,16 @@ public final class NeoForgeItemDropAuditBridge {
     public static void observeTossCandidate(
             Player player,
             ItemStack candidateStack) {
+        RollingMillDelivery delivery = MILL_DELIVERY.get();
+        if (delivery != null) {
+            try {
+                delivery.candidate(player, candidateStack);
+            } catch (RuntimeException | LinkageError failure) {
+                delivery.failed = true;
+                logFailure("correlate Rolling Mill toss candidate", failure);
+            }
+        }
+        UniversalContainerTracker.observeCursorToss(player, candidateStack);
         ActiveOperation operation = ACTIVE.get();
         var take = PlayerActionScopes.activeAmendmentsTake();
         if (take != null) {
@@ -544,6 +665,7 @@ public final class NeoForgeItemDropAuditBridge {
      */
     public static void observeTossResult(Player player, ItemEntity entity) {
         NeoForgeItemPickupAuditBridge.observeCommandToss(entity);
+        finishRollingMillToss(player, entity);
         ActiveOperation operation = ACTIVE.get();
         var take = PlayerActionScopes.activeAmendmentsTake();
         if (take != null) {
@@ -609,6 +731,7 @@ public final class NeoForgeItemDropAuditBridge {
      * explicit discard is left to its own rules, as before (its one candidate never gets an observation).
      */
     public static void observeTossFailure(Player player) {
+        finishRollingMillToss(player, null);
         var take = PlayerActionScopes.activeAmendmentsTake();
         if (take != null) take.invalidate();
         ActiveOperation operation = ACTIVE.get();
@@ -623,6 +746,17 @@ public final class NeoForgeItemDropAuditBridge {
         } catch (RuntimeException | LinkageError failure) {
             operation.abortSession();
             logFailure("close a failed item toss", failure);
+        }
+    }
+
+    private static void finishRollingMillToss(Player player, ItemEntity entity) {
+        RollingMillDelivery delivery = MILL_DELIVERY.get();
+        if (delivery == null) return;
+        try {
+            delivery.result(player, entity);
+        } catch (RuntimeException | LinkageError failure) {
+            delivery.failed = true;
+            logFailure("correlate Rolling Mill toss result", failure);
         }
     }
 

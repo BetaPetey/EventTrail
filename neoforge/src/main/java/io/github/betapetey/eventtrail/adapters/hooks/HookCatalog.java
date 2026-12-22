@@ -187,6 +187,7 @@ public final class HookCatalog {
                 "create.CreateToolboxEquipMixin",
                 "create.CreateToolboxDisposeMixin",
                 "create.CreateTableClothUseMixin");
+        one(rows, AdapterKey.CREATE_ADDITION, "createaddition.CreateAdditionRollingMillReturnMixin");
         one(rows, SOPHISTICATED_STORAGE_CREATE,
                 "create.SophisticatedMountedMenuCarrierMixin",
                 "create.SophisticatedMountedOpenPacketMixin");
@@ -387,6 +388,8 @@ public final class HookCatalog {
         // Snow! Real Magic: the left-click on a snow layer that hides a plant (a direct break; no menu opens).
         one(rows, SNOW_REAL_MAGIC, "snowrealmagic.SnowRealMagicAttackMixin");
         one(rows, AdapterKey.MEKANISM_BIN, "mekanism.MekanismBinMixin");
+        one(rows, AdapterKey.MEKANISM, "mekanism.MekanismBoundingDeferredRemovalMixin", "mekanism.MekanismBoundingUseMixin",
+                "mekanism.MekanismMachineScreenMixin");
         // Mekanism (mekanism): the fission meltdown's own block-removal loop, one neutral explosion session.
         one(rows, MEKANISM_MELTDOWN,
                 "mekanism.MekanismMeltdownMixin");

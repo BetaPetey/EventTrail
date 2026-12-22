@@ -672,6 +672,11 @@ public final class OwnedBackingProof {
                 kind = Kind.HANDLER;
                 size = handler.getSlots();
                 contents = readField(ItemStackHandler.class, "stacks", handler);
+            } else if (machineShape == null && owner instanceof BlockEntity && value instanceof ItemStackHandler named
+                    && NamedMachineStores.KNOWN.namesStore(named, owner)) {
+                kind = Kind.HANDLER;
+                size = named.getSlots();
+                contents = readField(ItemStackHandler.class, "stacks", named);
             } else if (value instanceof SimpleContainer container
                     && isPlainLeaf(container, SimpleContainer.class, CONTAINER_ACCESS, owner)) {
                 kind = Kind.CONTAINER;

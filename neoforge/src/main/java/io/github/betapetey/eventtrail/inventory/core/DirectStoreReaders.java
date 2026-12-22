@@ -9,6 +9,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.fml.ModList;
+import net.neoforged.neoforge.items.ItemStackHandler;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Modifier;
@@ -32,7 +33,9 @@ public final class DirectStoreReaders {
     }
 
     static final List<Spec> SPECS = List.of(new Spec(AdapterKey.SUPPLEMENTARIES,
-            "io.github.betapetey.eventtrail.inventory.adapters.supplementaries.SupplementariesNoticeBoardReader"));
+            "io.github.betapetey.eventtrail.inventory.adapters.supplementaries.SupplementariesNoticeBoardReader"),
+            new Spec(AdapterKey.CREATE_ADDITION,
+                    "io.github.betapetey.eventtrail.inventory.adapters.createaddition.CreateAdditionRollingMillReader"));
 
     record Registered(AdapterKey key, String site, DirectStoreReader reader) {
         Registered {
@@ -44,8 +47,20 @@ public final class DirectStoreReaders {
 
     public enum Rule { CONSUMED_VESSEL, ITEM_AND_COUNT, DESTROYED_TAKE, VANISH_OWNER }
 
+    /** The two live owning handlers and all ten physical cells, including empty cells. */
+    public record RollingMill(ItemStackHandler input, ItemStackHandler output, List<ItemStack> cells) {
+        public RollingMill {
+            cells = cells.stream().map(ItemStack::copy).toList();
+        }
+    }
+
     public record Store(BlockPos position, BlockEntity holder, List<ItemStack> stacks, Set<Rule> rules,
-                        Set<Item> vessels, Item handedOnVanish) {
+                        Set<Item> vessels, Item handedOnVanish, RollingMill rollingMill) {
+        public Store(BlockPos position, BlockEntity holder, List<ItemStack> stacks, Set<Rule> rules,
+                     Set<Item> vessels, Item handedOnVanish) {
+            this(position, holder, stacks, rules, vessels, handedOnVanish, null);
+        }
+
         public Store {
             if (position == null) throw new InvalidStore("null-position");
             if (stacks == null) throw new InvalidStore("null-stacks");

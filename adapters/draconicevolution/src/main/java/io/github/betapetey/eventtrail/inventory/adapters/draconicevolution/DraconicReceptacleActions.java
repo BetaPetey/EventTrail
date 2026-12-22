@@ -20,6 +20,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
+import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -298,7 +299,7 @@ public final class DraconicReceptacleActions {
         if (current == null || !manager.admitCapture()) return;
         BlockPos pos = current.position();
         String dim = current.dimensionId().toString();
-        var target = ContainerTarget.block(dim, pos, KEY.displayName(), BackingContextKind.WORLD_BLOCK,
+        var target = ContainerTarget.block(dim, pos, DisplayNameResolver.blockDisplayName(block), BackingContextKind.WORLD_BLOCK,
                 dim + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + "|" + BLOCK_ID);
         var evidence = new InventoryTransactionEvidence(when, actor.getUUID(), actor.getGameProfile().getName(),
                 false, NEXT_ACTION.incrementAndGet(), 1L, direction, InventoryItemIdentity.of(moved), quantity,

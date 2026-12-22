@@ -378,6 +378,56 @@ public final class PhysicalInventoryActionCorrelator {
         return Result.accepted(transfers, nextEscrow);
     }
 
+    /**
+     * One action whose only change is that exactly {@code quantity} of {@code item} left the cursor. The caller holds
+     * the proof that the player tossed that stack. It settles like stowing the same items: the escrowed part is a
+     * withdrawal and the rest of the escrow stays on the cursor. Any other change is refused.
+     */
+    public static Result correlateCursorToss(
+            Snapshot before,
+            Snapshot after,
+            Optional<CursorEscrow> priorEscrow,
+            InventoryItemIdentity item,
+            long quantity) {
+        Objects.requireNonNull(before, "before");
+        Objects.requireNonNull(after, "after");
+        Objects.requireNonNull(priorEscrow, "priorEscrow");
+        Objects.requireNonNull(item, "item");
+        if (quantity <= 0L || !before.device().equals(after.device()) || !before.player().equals(after.player())) {
+            return Result.rejected(FailureReason.NON_CONSERVING_ACTION);
+        }
+        return correlateTossAsStowed(before, after, priorEscrow, item, quantity);
+    }
+
+    /**
+     * One drop-key press whose only change is that exactly {@code quantity} of {@code item} left the side of the
+     * pressed cell. The caller holds the proof that the player tossed that stack. From the device it settles like a
+     * shift-click into the player's inventory. From the player's own cell nothing crossed, so there is no transfer.
+     */
+    public static Result correlateCellToss(
+            Snapshot before,
+            Snapshot after,
+            InventoryItemIdentity item,
+            long quantity,
+            boolean playersOwnCell) {
+        Objects.requireNonNull(before, "before");
+        Objects.requireNonNull(after, "after");
+        Objects.requireNonNull(item, "item");
+        if (quantity <= 0L || !before.cursor().isEmpty() || !after.cursor().isEmpty()
+                || !(playersOwnCell ? before.device().equals(after.device()) : before.player().equals(after.player()))) {
+            return Result.rejected(FailureReason.NON_CONSERVING_ACTION);
+        }
+        return correlateTossAsStowed(before, after, Optional.empty(), item, quantity);
+    }
+
+    /** The exact comparison holds only if the tossed items are all that is missing. */
+    private static Result correlateTossAsStowed(Snapshot before, Snapshot after, Optional<CursorEscrow> priorEscrow,
+            InventoryItemIdentity item, long quantity) {
+        Map<InventoryItemIdentity, Long> stowed = new HashMap<>(after.player());
+        stowed.merge(item, quantity, Long::sum);
+        return correlateComponentExact(before, new Snapshot(after.device(), stowed, after.cursor()), priorEscrow);
+    }
+
     /** A capture or wrapped action failure produces no evidence and clears escrow. */
     public static Result captureFailed() {
         return Result.rejected(FailureReason.CAPTURE_FAILED);
@@ -580,6 +630,41 @@ public final class PhysicalInventoryActionCorrelator {
         if (escrow.isEmpty() || consumed == 0L) return escrow;
         long left = subtract(escrow.orElseThrow().quantity(), consumed);
         return left == 0L ? Optional.empty() : Optional.of(new CursorEscrow(escrow.orElseThrow().item(), left));
+    }
+
+    /** After accounting for the observed receiver, every other captured inventory must match. */
+    public static boolean stashReceiverIsOnlyInventoryChange(Snapshot before, Snapshot after, boolean playerSlot,
+            InventoryItemIdentity receiverBefore, InventoryItemIdentity receiverAfter) {
+        var changedBefore = playerSlot ? before.player() : before.device();
+        var changedAfter = playerSlot ? after.player() : after.device();
+        var otherBefore = playerSlot ? before.device() : before.player();
+        var otherAfter = playerSlot ? after.device() : after.player();
+        return otherBefore.equals(otherAfter) && changedBefore.containsKey(receiverBefore)
+                && changedAfter.containsKey(receiverAfter)
+                && withoutOne(changedBefore, receiverBefore).equals(withoutOne(changedAfter, receiverAfter));
+    }
+
+    private static Map<InventoryItemIdentity, Long> withoutOne(
+            Map<InventoryItemIdentity, Long> totals, InventoryItemIdentity item) {
+        var residual = new HashMap<>(totals);
+        residual.computeIfPresent(item, (key, count) -> count == 1L ? null : count - 1L);
+        return residual;
+    }
+
+    public record StashedCursor(Optional<CursorEscrow> remaining, long settled) {
+    }
+
+    /** Reduce loose-item escrow only by the proven quantity, or keep an emptied source box's shell in escrow. */
+    public static StashedCursor settleStashedCursor(Optional<CursorEscrow> prior,
+            InventoryItemIdentity source, long offered, InventoryItemIdentity sourceBoxAfter, long moved) {
+        if (prior.isEmpty()) return new StashedCursor(prior, 0L);
+        CursorEscrow escrow = prior.orElseThrow();
+        if (!escrow.item().equals(source) || escrow.quantity() > offered) return null;
+        if (sourceBoxAfter != null) {
+            return new StashedCursor(Optional.of(new CursorEscrow(sourceBoxAfter, escrow.quantity())), 0L);
+        }
+        long settled = Math.min(moved, escrow.quantity());
+        return new StashedCursor(reduced(prior, settled), settled);
     }
 
     private static long subtract(long left, long right) {

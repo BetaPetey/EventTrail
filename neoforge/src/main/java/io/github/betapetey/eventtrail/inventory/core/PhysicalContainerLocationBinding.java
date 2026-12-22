@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** Native backing authority kept separately from each immutable physical action location. */
 public final class PhysicalContainerLocationBinding {
@@ -23,6 +24,8 @@ public final class PhysicalContainerLocationBinding {
     private final BooleanSupplier currentBacking;
     private final boolean moving;
     private final String stableContextKey;
+    /** The block a followed entity is in now. Null for every backing that must stay where it was opened. */
+    private Supplier<BlockPos> entityPosition;
     private boolean nativeAuthorityValid = true;
 
     private PhysicalContainerLocationBinding(Level level, ContainerTarget nativeTarget,
@@ -49,6 +52,17 @@ public final class PhysicalContainerLocationBinding {
                 false, nativeTarget.stableContextKey());
         return result.currentTarget().isPresent() ? Optional.of(result) : Optional.empty();
     }
+
+    /** As {@link #captureEntity}, for an entity that may move while it is open. Each target names its block then. */
+    public static Optional<PhysicalContainerLocationBinding> captureMovingEntity(Level level,
+            ContainerTarget nativeTarget, BooleanSupplier entityGuard, Supplier<BlockPos> entityPosition) {
+        if (entityPosition == null) return Optional.empty();
+        var result = captureEntity(level, nativeTarget, entityGuard);
+        result.ifPresent(binding -> binding.entityPosition = entityPosition);
+        return result;
+    }
+
+    public boolean followsEntity() { return entityPosition != null; }
 
     static Optional<PhysicalContainerLocationBinding> capture(Level level, ContainerTarget nativeTarget,
             List<?> ownershipMembers, BooleanSupplier currentBacking,
@@ -105,7 +119,12 @@ public final class PhysicalContainerLocationBinding {
         if (!nativeAuthorityValid) return Optional.empty();
         try {
             if (!currentBacking.getAsBoolean()) return invalidate();
-            if (nativeTarget.backingContextKind() == BackingContextKind.ENTITY_BOUND) return Optional.of(nativeTarget);
+            if (nativeTarget.backingContextKind() == BackingContextKind.ENTITY_BOUND) {
+                BlockPos now = entityPosition == null ? nativeTarget.accessPosition() : entityPosition.get().immutable();
+                return Optional.of(now.equals(nativeTarget.accessPosition()) ? nativeTarget
+                        : ContainerTarget.block(nativeTarget.dimensionId(), now, nativeTarget.label(),
+                                BackingContextKind.ENTITY_BOUND, stableContextKey));
+            }
             var anchors = new HashSet<BlockPos>();
             AuditLocation access = null;
             for (Member member : members) {
@@ -137,6 +156,11 @@ public final class PhysicalContainerLocationBinding {
     }
 
     public boolean belongsTo(Level expectedLevel) { return level == expectedLevel; }
+
+    /** A block of this store was broken or replaced. Always false for an entity's store. */
+    public boolean blockGone() {
+        return members.stream().anyMatch(member -> member.block().isRemoved());
+    }
 
     /** Original access becomes permanently uncloseable after any observed authority/pose loss. */
     public BooleanSupplier accessGuard() {

@@ -7,6 +7,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.function.BooleanSupplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Loader-neutral exact-menu lifecycle tracker.
@@ -83,6 +84,19 @@ public final class ContainerAccessSessionTracker {
             ContainerAccessActor actor, Object exactMenuIdentity,
             ContainerAccessTargetSnapshot target, long timestamp, BooleanSupplier currentAuthority,
             Runnable onAuthorityLost) {
+        return open(actor, exactMenuIdentity, target, timestamp, currentAuthority, onAuthorityLost,
+                UnaryOperator.identity());
+    }
+
+    /**
+     * As above, for a store that may move while it is open: {@code closingTarget} gives the CLOSE row's target, or null
+     * when the store's place is no longer known. Then there is no CLOSE row.
+     */
+    public synchronized OpenResult open(
+            ContainerAccessActor actor, Object exactMenuIdentity,
+            ContainerAccessTargetSnapshot target, long timestamp, BooleanSupplier currentAuthority,
+            Runnable onAuthorityLost, UnaryOperator<ContainerAccessTargetSnapshot> closingTarget) {
+        Objects.requireNonNull(closingTarget, "closingTarget");
         Objects.requireNonNull(actor, "actor");
         Objects.requireNonNull(exactMenuIdentity, "exactMenuIdentity");
         Objects.requireNonNull(target, "target");
@@ -105,12 +119,12 @@ public final class ContainerAccessSessionTracker {
         UUID sessionId = Objects.requireNonNull(sessionIds.get(), "sessionIds supplied null");
         Session accepted = new Session(
                 actor, exactMenuIdentity, sessionId, target, Math.max(0L, timestamp), currentAuthority,
-                onAuthorityLost);
+                onAuthorityLost, closingTarget);
         sessions.put(actor.playerId(), accepted);
         opened++;
         return new OpenResult(
                 outcome,
-                Optional.of(accepted.evidence(ContainerAccessPhase.OPEN, accepted.openedAt)));
+                Optional.of(accepted.evidence(ContainerAccessPhase.OPEN, accepted.openedAt, target)));
     }
 
     /**
@@ -133,15 +147,20 @@ public final class ContainerAccessSessionTracker {
             }
             sessions.remove(playerId);
             boolean authority;
+            ContainerAccessTargetSnapshot closing = current.target;
             try {
                 authority = current.currentAuthority.getAsBoolean();
+                if (authority) {
+                    closing = current.closingTarget.apply(current.target);
+                    authority = closing != null;
+                }
             } catch (RuntimeException | LinkageError invalidAuthority) {
                 authority = false;
             }
             if (authority) {
                 closed++;
                 return Optional.of(current.evidence(
-                        ContainerAccessPhase.CLOSE, Math.max(current.openedAt, timestamp)));
+                        ContainerAccessPhase.CLOSE, Math.max(current.openedAt, timestamp), closing));
             }
             abandoned++;
             authorityLost = current.onAuthorityLost;
@@ -231,10 +250,12 @@ public final class ContainerAccessSessionTracker {
             ContainerAccessTargetSnapshot target,
             long openedAt,
             BooleanSupplier currentAuthority,
-            Runnable onAuthorityLost) {
-        private ContainerAccessEvidence evidence(ContainerAccessPhase phase, long timestamp) {
+            Runnable onAuthorityLost,
+            UnaryOperator<ContainerAccessTargetSnapshot> closingTarget) {
+        private ContainerAccessEvidence evidence(
+                ContainerAccessPhase phase, long timestamp, ContainerAccessTargetSnapshot at) {
             return new ContainerAccessEvidence(
-                    timestamp, openedAt, sessionId, phase, actor, target);
+                    timestamp, openedAt, sessionId, phase, actor, at);
         }
     }
 }

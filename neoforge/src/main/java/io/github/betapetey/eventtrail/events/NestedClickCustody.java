@@ -1,6 +1,7 @@
 package io.github.betapetey.eventtrail.events;
 
 import io.github.betapetey.eventtrail.inventory.action.ItemShellContents;
+import io.github.betapetey.eventtrail.inventory.action.ItemShellContents.StashShell;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator.CustodyDomain;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryRoleResolver;
@@ -12,6 +13,8 @@ import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -128,6 +131,45 @@ final class NestedClickCustody {
                 nested, rolesBefore, rolesAfter, priorRoleEscrow, clickedRole);
         if (!roles.accepted()) return Outcome.refused("ROLES_" + roles.failureReason().name());
         return new Outcome(Optional.of(nested.result()), Optional.of(roles), "NONE");
+    }
+
+    record StashReceipt(Map<InventoryItemIdentity, Long> moved, boolean sourceWasBox) {
+    }
+
+    /**
+     * Only a handled clicked-receiver override with both committed receipts proves a stash. Compare all units and
+     * components from each endpoint independently; a partial match cannot settle either one.
+     */
+    static StashReceipt resolveStash(ItemClickOverrideProof.StashSlot slot, ItemClickOverrideProof.Proof proof) {
+        if (!slot.permitsClick() || !ItemShellContents.sameStashShell(slot.shell(), slot.receiver(), proof.clickedAfter())) {
+            return null;
+        }
+        var received = added(slot.receiverContents(), ItemShellContents.stashContents(slot.shell(), proof.clickedAfter()));
+        if (received == null || received.isEmpty()) return null;
+        ItemStack source = slot.source();
+        ItemStack left = proof.carriedAfter();
+        boolean sourceWasBox = slot.shell() == StashShell.SHULKER_BOX
+                && ItemShellContents.stashShell(source) == StashShell.SHULKER_BOX;
+        Map<InventoryItemIdentity, Long> removed;
+        if (sourceWasBox) {
+            if (!ItemShellContents.sameStashShell(StashShell.SHULKER_BOX, source, left)) return null;
+            removed = added(ItemShellContents.stashContents(StashShell.SHULKER_BOX, left), slot.sourceContents());
+        } else {
+            long shrink = (long) source.getCount() - left.getCount();
+            if (shrink <= 0L || (!left.isEmpty() && !ItemStack.isSameItemSameComponents(source, left))) return null;
+            removed = Map.of(InventoryItemIdentity.of(source), shrink);
+        }
+        return received.equals(removed) ? new StashReceipt(received, sourceWasBox) : null;
+    }
+
+    private static Map<InventoryItemIdentity, Long> added(
+            Map<InventoryItemIdentity, Long> before, Map<InventoryItemIdentity, Long> after) {
+        if (before == null || after == null) return null;
+        Map<InventoryItemIdentity, Long> result = new HashMap<>(after);
+        before.forEach((item, count) -> result.merge(item, -count, Math::addExact));
+        if (result.values().stream().anyMatch(count -> count < 0L)) return null;
+        result.values().removeIf(count -> count == 0L);
+        return Map.copyOf(result);
     }
 
     static Optional<PhysicalInventoryRoleResolver.RoleTransfer> escrowLeftTheCursor(

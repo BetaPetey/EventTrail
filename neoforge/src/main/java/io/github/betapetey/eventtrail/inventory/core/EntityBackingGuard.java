@@ -13,9 +13,25 @@ import java.util.function.LongSupplier;
 public final class EntityBackingGuard {
     private EntityBackingGuard() {}
 
+    /** The authority ends for good once the entity leaves the target's block. */
     public static BooleanSupplier capture(ContainerTarget target, ServerLevel level, Entity entity,
             LongSupplier runtimeGeneration, BooleanSupplier adapterEnabled, BooleanSupplier playerCurrent,
             BooleanSupplier backingCurrent, Consumer<Throwable> reportFailure) {
+        return capture(target, level, entity, runtimeGeneration, adapterEnabled, playerCurrent, backingCurrent,
+                reportFailure, false);
+    }
+
+    /** The authority follows the same live entity from block to block in the same level. */
+    public static BooleanSupplier captureMoving(ContainerTarget target, ServerLevel level, Entity entity,
+            LongSupplier runtimeGeneration, BooleanSupplier adapterEnabled, BooleanSupplier playerCurrent,
+            BooleanSupplier backingCurrent, Consumer<Throwable> reportFailure) {
+        return capture(target, level, entity, runtimeGeneration, adapterEnabled, playerCurrent, backingCurrent,
+                reportFailure, true);
+    }
+
+    private static BooleanSupplier capture(ContainerTarget target, ServerLevel level, Entity entity,
+            LongSupplier runtimeGeneration, BooleanSupplier adapterEnabled, BooleanSupplier playerCurrent,
+            BooleanSupplier backingCurrent, Consumer<Throwable> reportFailure, boolean mayMove) {
         if (target == null || level == null || entity == null || target.accessKind() != AccessKind.PHYSICAL
                 || target.backingContextKind() != BackingContextKind.ENTITY_BOUND || !target.hasAccessPosition()) {
             return () -> false;
@@ -35,7 +51,8 @@ public final class EntityBackingGuard {
                     if (!valid) return false;
                     try {
                         valid = runtimeGeneration.getAsLong() == generation && adapterEnabled.getAsBoolean()
-                                && playerCurrent.getAsBoolean() && currentEntity(level, entity, uuid, position)
+                                && playerCurrent.getAsBoolean()
+                                && currentEntity(level, entity, uuid, mayMove ? entity.blockPosition() : position)
                                 && backingCurrent.getAsBoolean();
                     } catch (RuntimeException | LinkageError | StackOverflowError failure) {
                         valid = false;

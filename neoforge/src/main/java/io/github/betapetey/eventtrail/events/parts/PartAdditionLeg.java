@@ -1,5 +1,6 @@
 package io.github.betapetey.eventtrail.events.parts;
 
+import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
@@ -10,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Matches newly occupied slots to the player's inventory loss or free-use hand item. */
+/** Matches newly occupied slots to the player's inventory loss or a recorded free use. */
 final class PartAdditionLeg {
     private PartAdditionLeg() {
     }
@@ -35,9 +36,12 @@ final class PartAdditionLeg {
 
     static List<ItemStack> plan(
             List<PartReader.Piece> before, List<PartReader.Piece> after, boolean freeUse, Item handAtOpen,
-            List<ItemStack> inventoryBefore, List<ItemStack> inventoryAfter) {
+            List<ItemStack> inventoryBefore, List<ItemStack> inventoryAfter,
+            Map<InventoryItemIdentity, Long> creativeSkips) {
         Map<Item, Long> losses = lossByItem(inventoryBefore, inventoryAfter);
         List<ItemStack> deposits = new ArrayList<>();
+        boolean skippedHandUse = freeUse && handAtOpen != null && creativeSkips.entrySet().stream().anyMatch(
+                skip -> skip.getValue() < 0 && skip.getKey().stackWithCount(1).getItem() == handAtOpen);
         boolean usedHandProof = false;
         for (PartReader.Piece piece : appeared(before, after)) {
             ItemStack stack = piece.item();
@@ -46,7 +50,7 @@ final class PartAdditionLeg {
             long available = losses.getOrDefault(item, 0L);
             if (available > 0) {
                 losses.put(item, available - 1);
-            } else if (freeUse && !usedHandProof && item == handAtOpen) {
+            } else if (skippedHandUse && !usedHandProof && item == handAtOpen) {
                 usedHandProof = true;
             } else {
                 continue;

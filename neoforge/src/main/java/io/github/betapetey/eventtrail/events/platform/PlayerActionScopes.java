@@ -10,8 +10,10 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.BlockAuditPreimage;
+import io.github.betapetey.eventtrail.events.evidence.DigitalMinerParts;
 import io.github.betapetey.eventtrail.events.evidence.ExplosionAuditSession;
 import io.github.betapetey.eventtrail.events.evidence.ExplosionSplitLimits;
+import io.github.betapetey.eventtrail.events.evidence.PlayerBreakAuditSession.MekanismBreak;
 import io.github.betapetey.eventtrail.events.evidence.ScopeBlockEvidenceNormalizer;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
@@ -165,6 +167,7 @@ public final class PlayerActionScopes {
     static final String SNEAK_DETAIL = "sneak retrieval";
 
     private static final ThreadLocal<Open> ACTIVE = new ThreadLocal<>();
+    private static final ThreadLocal<MekanismDestroy> MEKANISM_DESTROY = new ThreadLocal<>();
     /** Open scopes on every thread: the hot paths read this first and return at once when it is zero. */
     private static final AtomicInteger OPEN = new AtomicInteger();
     private static final AtomicLong NEXT_SESSION = new AtomicLong();
@@ -277,6 +280,11 @@ public final class PlayerActionScopes {
                 outer.ticketWorkBegin();
             } else {
                 outer.foreignBegin();
+                Open open = active();
+                if (open != null && open.frame == outer && open.directStore != null) {
+                    // A nested action that closes again without writing a block leaves no other mark.
+                    open.directStore.foreignSeen = true;
+                }
             }
         }
 
@@ -490,6 +498,11 @@ public final class PlayerActionScopes {
             } catch (Throwable failure) {
                 report("pedestal use start", failure);
             }
+        }
+        try {
+            if (watch != null) DirectStoreActions.enterBlockUse(watch, level, hit.getBlockPos(), actor);
+        } catch (Throwable failure) {
+            report("block use start", failure);
         }
         ItemInteractionResult result;
         try {
@@ -2267,6 +2280,76 @@ public final class PlayerActionScopes {
         return false;
     }
 
+    /** A nested destroy owns its own admission, even when an outer player's scope is masked around it. */
+    public static final class MekanismDestroy {
+        private final MekanismBreak removal;
+        private final Open outer;
+        private final int foreignDepth;
+
+        private MekanismDestroy(MekanismBreak removal, Open outer) {
+            this.removal = removal;
+            this.outer = outer;
+            foreignDepth = outer == null ? 0 : outer.frame.foreignDepth();
+        }
+
+        private boolean unmasked(Level level) {
+            return active() == outer && (outer == null || outer.frame.unmaskedMekanismWrite(foreignDepth))
+                    && !externallyMasked(level);
+        }
+    }
+
+    public static MekanismDestroy enterMekanismDestroy(MekanismBreak removal) {
+        MekanismDestroy previous = MEKANISM_DESTROY.get();
+        if (removal != null) MEKANISM_DESTROY.set(new MekanismDestroy(removal, active()));
+        else if (previous != null) MEKANISM_DESTROY.remove();
+        return previous;
+    }
+
+    public static void leaveMekanismDestroy(MekanismDestroy previous, Level level, boolean destroySucceeded) {
+        MekanismDestroy current = MEKANISM_DESTROY.get();
+        if (previous == null) MEKANISM_DESTROY.remove();
+        else MEKANISM_DESTROY.set(previous);
+        if (current == null || current.outer == null) return;
+        try {
+            BlockPos unproven = current.removal.unprovenScopeWrite(destroySucceeded);
+            if (unproven != null) current.outer.frame.own(new PlayerActionScopeFrame.Key(level, unproven));
+        } catch (Throwable failure) {
+            report("Mekanism break scope", failure);
+        }
+    }
+
+    public static boolean unmaskedMekanismDestroy(Level level) {
+        MekanismDestroy current = MEKANISM_DESTROY.get();
+        return current != null && current.unmasked(level);
+    }
+
+    /**
+     * The exact native Level.removeBlock call inside BlockBounding.playerDestroy: only what happens in it is the
+     * harvested side's own removal. The same removal run earlier by other work never lends its player the machine.
+     */
+    public static boolean observeMekanismHarvestRemoval(Level level, Player player, BlockPos helper,
+                                                        BooleanSupplier original) {
+        MekanismDestroy current = MEKANISM_DESTROY.get();
+        if (current == null || !current.unmasked(level) || !current.removal.beginHarvest(level, player, helper)) {
+            return original.getAsBoolean();
+        }
+        try {
+            return original.getAsBoolean();
+        } finally {
+            current.removal.endHarvest();
+        }
+    }
+
+    /** The exact native Level.removeBlock call inside BlockBounding.onRemove. */
+    public static boolean observeMekanismDeferredRemoval(Level level, BlockPos main, BlockPos helper,
+                                                          BlockState state, BlockState replacement,
+                                                          boolean movedByPiston, BooleanSupplier original) {
+        MekanismDestroy current = MEKANISM_DESTROY.get();
+        if (current == null || !current.removal.handlesDeferred(level)) return original.getAsBoolean();
+        return current.removal.observeDeferred(main, helper, state, replacement,
+                !movedByPiston && current.unmasked(level), original);
+    }
+
     // ----- the observer and its masks -------------------------------------------------------------------------------
 
     /**
@@ -2289,6 +2372,12 @@ public final class PlayerActionScopes {
                 return;
             }
             if (open.frame.quarkHarvestOnly) return;
+            MekanismDestroy mekanism = MEKANISM_DESTROY.get();
+            if (mekanism != null && mekanism.removal.beforeWrite(level, position, newState, mekanism.unmasked(level),
+                    open.frame.foreign() ? null : open.player)) {
+                open.frame.own(key);
+                return;
+            }
             boolean touched = open.frame.touched(key);
             boolean foreign = open.frame.foreign();
             if (touched || foreign) {
@@ -2302,16 +2391,43 @@ public final class PlayerActionScopes {
             if (externallyMasked(level)) return;
             BlockState before = level.getBlockState(position);
             if (before == newState) return;
+            boolean minerSide = minerSide(open, level, position, before);
             PlayerActionScopeFrame.Touch touch = open.frame.touch(key, before);
+            touch.minerSide = minerSide;
             captureTouch(open, level, position, touch);
         } catch (Throwable failure) {
             report("touch", failure);
         }
     }
 
+    /** Whether {@code before} is a side block of a Digital Miner that still stands or that this action removed. */
+    private static boolean minerSide(Open open, Level level, BlockPos position, BlockState before) {
+        if (!DigitalMinerParts.isSide(before)) return false;
+        MekanismDestroy destroy = MEKANISM_DESTROY.get();
+        if (destroy != null && destroy.removal.breaksSideAt(level, position)) return true;
+        return DigitalMinerParts.belongsToMiner(level, position, main ->
+                destroy != null && destroy.removal.minerAt(level, main)
+                        || DigitalMinerParts.isMiner(open.frame.firstState(new PlayerActionScopeFrame.Key(level, main))));
+    }
+
+    /** Whether a planned place is a side block that a Digital Miner, standing now, set around itself. */
+    private static boolean placedMinerSide(PlayerActionScopeFrame.Planned planned) {
+        if (planned.outcome() != PlayerActionScopeRules.Outcome.PLACE
+                && planned.outcome() != PlayerActionScopeRules.Outcome.SWAP) return false;
+        return DigitalMinerParts.isSide(planned.after()) && DigitalMinerParts.belongsToMiner(
+                (Level) planned.touch().key.level(), planned.touch().key.position(), main -> false);
+    }
+
     private static void captureTouch(Open open, Level level, BlockPos position, PlayerActionScopeFrame.Touch touch) {
         BlockState before = touch.before;
         touch.locationFrame = AuditBlockLocations.capture(level, position).orElse(null);
+        if (touch.minerSide) {
+            // The machine already took this block's tile: reading it here would make a new one in the level.
+            touch.preimage = new BlockAuditPreimage(System.currentTimeMillis(), level.dimension().location(), position,
+                    before, CanonicalBlockStateSnapshot.capture(before), BlockEntityEvidence.absent());
+            touch.script = scriptDetail();
+            return;
+        }
         touch.preimage = BlockAuditPreimage.capture(System.currentTimeMillis(), level, position, before,
                 EventTrailManager.getInstance().canAcceptAuditWrite());
         if (open.frame.kind.isUse() && before.hasBlockEntity()) touch.contents = heldStacks(level, position, before);
@@ -2906,6 +3022,8 @@ public final class PlayerActionScopes {
         Map<AuditRecord, BlockPos> rowPositions = open.ticket == null ? null : new IdentityHashMap<>();
         for (PlayerActionScopeFrame.Planned planned : plan.rows()) {
             PlayerActionScopeFrame.Touch touch = planned.touch();
+            if (touch.minerSide && planned.outcome() == PlayerActionScopeRules.Outcome.BREAK) continue;
+            if (placedMinerSide(planned)) continue;
             Optional<AuditLocation> location = location(touch);
             if (location.isEmpty() || !(touch.preimage instanceof BlockAuditPreimage preimage)) {
                 LOCATION_WITHHELD.increment();

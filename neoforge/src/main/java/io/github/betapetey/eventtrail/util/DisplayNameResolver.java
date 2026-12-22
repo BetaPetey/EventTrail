@@ -7,7 +7,10 @@ import io.github.betapetey.eventtrail.events.block.BlockEffectPayloadCodec;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.StringUtil;
@@ -17,6 +20,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.WrittenBookContent;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.server.ServerLifecycleHooks;
 import org.apache.logging.log4j.LogManager;
@@ -47,7 +51,8 @@ import java.util.regex.Pattern;
  * inside {@code catch (Throwable)}, so no item method here throws: the capture
  * paths that call it (drop, pickup, transfer identity) rely on that.
  *
- * Block names keep the older lookup unchanged for now (item-names design 2.8):
+ * Block names keep the older lookup for now (item-names design 2.8), except that
+ * a block with no item form is named by the block itself, never "Air":
  * dedicated servers do not necessarily have client language tables loaded into
  * Component.translatable(...).getString(), so the block path also reads each
  * mod's en_us.json directly.
@@ -134,7 +139,7 @@ public final class DisplayNameResolver {
 
         try {
             String descriptionId = block.getDescriptionId();
-            if (descriptionId != null && !descriptionId.isBlank()) {
+            if (descriptionId != null && !descriptionId.isBlank() && !borrowsAirName(block, descriptionId)) {
                 String namespace = namespaceFromTranslationKey(descriptionId);
                 String translated = translation(namespace, descriptionId);
                 if (usable(translated, descriptionId)) return translated;
@@ -146,19 +151,78 @@ public final class DisplayNameResolver {
         } catch (Throwable ignored) {}
 
         try {
+            // The air item means the block has no item form: "Air" is not its name.
             Item item = block.asItem();
-            if (item != null) {
+            if (item != null && item != Items.AIR) {
                 String itemName = legacyItemNameForBlockLabel(item);
                 if (itemName != null && !itemName.isBlank()) return itemName;
             }
         } catch (Throwable ignored) {}
 
         try {
-            String fallback = normalizeDisplayText(block.getName().getString());
-            if (fallback != null && !fallback.isBlank()) return fallback;
+            Component name = block.getName();
+            String key = name.getContents() instanceof TranslatableContents translatable ? translatable.getKey() : null;
+            Component readable = withReadableKeys(block, name);
+            if (readable != null) {
+                String fallback = normalizeDisplayText(readable.getString());
+                if (usable(fallback, key)) return fallback;
+            }
         } catch (Throwable ignored) {}
 
-        return id == null ? null : prettify(id.getPath());
+        if (id == null) return null;
+        try {
+            // A block with its own description never reached its registry key in the server language above.
+            String canonicalKey = "block." + id.getNamespace() + "." + id.getPath();
+            String component = normalizeDisplayText(Component.translatable(canonicalKey).getString());
+            if (usable(component, canonicalKey)) return component;
+        } catch (Throwable ignored) {}
+
+        // No usable translation anywhere: the registry path reads better than a raw key.
+        return prettify(id.getPath());
+    }
+
+    /**
+     * True when a block other than air is named by air's own key. A block that takes its description from its item
+     * (as wall heads and wall banners do) gets that key when it has no item form.
+     */
+    private static boolean borrowsAirName(Block block, String key) {
+        return block != Blocks.AIR && Blocks.AIR.getDescriptionId().equals(key);
+    }
+
+    /**
+     * A block's own name with every translation key in it given text, however deeply the key is wrapped: by the server
+     * language, by the key's own fallback text, or by the mod's English table. Literal text is kept as it is. Null when
+     * any key has none of these, or is air's borrowed key, so that a raw key is never part of a name.
+     */
+    private static Component withReadableKeys(Block block, Component component) {
+        MutableComponent readable;
+        if (component.getContents() instanceof TranslatableContents translatable) {
+            String key = translatable.getKey();
+            if (borrowsAirName(block, key)) return null;
+            Object[] arguments = translatable.getArgs().clone();
+            for (int index = 0; index < arguments.length; index++) {
+                if (arguments[index] instanceof Component argument) {
+                    arguments[index] = withReadableKeys(block, argument);
+                    if (arguments[index] == null) return null;
+                }
+            }
+            if (translatable.getFallback() != null || Language.getInstance().has(key)) {
+                readable = Component.translatableWithFallback(key, translatable.getFallback(), arguments);
+            } else {
+                // The server language has no text for this key; the mod's own English table may.
+                String translated = translation(namespaceFromTranslationKey(key), key);
+                if (!usable(translated, key)) return null;
+                readable = Component.literal(translated);
+            }
+        } else {
+            readable = MutableComponent.create(component.getContents());
+        }
+        for (Component sibling : component.getSiblings()) {
+            Component child = withReadableKeys(block, sibling);
+            if (child == null) return null;
+            readable.append(child);
+        }
+        return readable;
     }
 
     /**

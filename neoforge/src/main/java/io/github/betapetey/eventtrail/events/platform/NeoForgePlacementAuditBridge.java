@@ -7,6 +7,7 @@ import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidenceCapturer;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.CommittedPlacementEvidence;
+import io.github.betapetey.eventtrail.events.evidence.DigitalMinerParts;
 import io.github.betapetey.eventtrail.events.evidence.PlacementAuditSession;
 import io.github.betapetey.eventtrail.events.evidence.PlacementEvidenceNormalizer;
 import io.github.betapetey.eventtrail.events.evidence.PlacementItemProvenance;
@@ -179,7 +180,8 @@ public final class NeoForgePlacementAuditBridge {
                 operation.session.abort();
                 return;
             }
-            List<BlockSnapshot> snapshots = event.getReplacedBlockSnapshots();
+            List<BlockSnapshot> replaced = event.getReplacedBlockSnapshots();
+            List<BlockSnapshot> snapshots = withoutMinerSides(operation.level, replaced);
             SelectedSnapshots<BlockSnapshot> selected =
                     selectMultiSnapshots(snapshots, trackMultiBlockPlace);
             if (selected.snapshots().isEmpty()) {
@@ -188,7 +190,7 @@ public final class NeoForgePlacementAuditBridge {
             }
             accept(
                     operation,
-                    trackMultiBlockPlace
+                    trackMultiBlockPlace && !(snapshots.size() == 1 && replaced.size() > 1)
                             ? PlacementAuditSession.EventKind.MULTI
                             : PlacementAuditSession.EventKind.SINGLE,
                     selected.snapshots(),
@@ -197,6 +199,16 @@ public final class NeoForgePlacementAuditBridge {
             operation.session.abort();
             logFailure("observe multi-place candidates", failure);
         }
+    }
+
+    /** A Digital Miner is one placed machine: its 17 side blocks, set by the machine itself, have no row. */
+    private static List<BlockSnapshot> withoutMinerSides(ServerLevel level, List<BlockSnapshot> snapshots) {
+        if (snapshots == null || snapshots.isEmpty() || snapshots.getFirst() == null) return snapshots;
+        BlockPos main = snapshots.getFirst().getPos();
+        if (!DigitalMinerParts.isMiner(level.getBlockState(main))) return snapshots;
+        return snapshots.stream().filter(snapshot -> snapshot == null
+                || !DigitalMinerParts.inFootprint(main, snapshot.getPos())
+                || !DigitalMinerParts.isSide(level.getBlockState(snapshot.getPos()))).toList();
     }
 
     /**

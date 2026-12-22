@@ -16,6 +16,7 @@ import java.util.Objects;
 public final class AuditActionPresentationCatalog {
     /** Own-slot screens "opened" line: appended to the open and close label of a row marked "items not tracked". */
     public static final String ITEMS_NOT_TRACKED_SUFFIX = " (items not tracked)";
+    public static final String STORE_NOT_VERIFIED_SUFFIX = " (store not verified)";
     /**
      * GF-TRASHTARGET (Question 15): ordinary trash rows say "put into trash" or "taken from trash".
      * An explicit loss deposit into a trash target says "destroyed". Neither reads as a block's container.

@@ -466,6 +466,23 @@ public final class PhysicalInventoryRoleResolver {
         }
     }
 
+    public record StashRoles(Optional<RoleEscrow> remaining, Optional<InventorySlotRole> settledRole) {
+    }
+
+    /** Keeps the original device role on any cursor units that remain after the stash. */
+    public static StashRoles settleStashRoles(
+            Optional<PhysicalInventoryActionCorrelator.CursorEscrow> prior,
+            Optional<RoleEscrow> priorRole,
+            PhysicalInventoryActionCorrelator.StashedCursor settled) {
+        if (prior.isEmpty() && priorRole.isEmpty()) return new StashRoles(Optional.empty(), Optional.empty());
+        if (prior.isEmpty() || priorRole.isEmpty()) return null;
+        var aggregate = prior.orElseThrow();
+        var role = priorRole.orElseThrow();
+        if (!aggregate.item().equals(role.item()) || aggregate.quantity() != role.quantity()) return null;
+        return new StashRoles(settled.remaining().map(left -> new RoleEscrow(left.item(), left.quantity(), role.role())),
+                settled.settled() == 0L ? Optional.empty() : Optional.of(role.role()));
+    }
+
     /** Role provenance carried with aggregate cursor escrow between actions. */
     public record RoleEscrow(
             InventoryItemIdentity item,

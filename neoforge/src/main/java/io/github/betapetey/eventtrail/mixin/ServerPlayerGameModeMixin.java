@@ -3,6 +3,8 @@ package io.github.betapetey.eventtrail.mixin;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
+import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
@@ -10,6 +12,7 @@ import io.github.betapetey.eventtrail.events.platform.PlayerActionScopes;
 import io.github.betapetey.eventtrail.events.evidence.BlockAuditPreimage;
 import io.github.betapetey.eventtrail.events.evidence.BlockEvidenceNormalizer;
 import io.github.betapetey.eventtrail.events.evidence.PlayerBreakAuditSession;
+import io.github.betapetey.eventtrail.events.evidence.PlayerBreakAuditSession.MekanismBreak;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.parts.PartRemovalAuditBridge;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
@@ -53,6 +56,8 @@ abstract class ServerPlayerGameModeMixin {
     private PlayerBreakAuditSession eventtrail$activeBreak;
     @Unique
     private AuditBlockLocations.Frame eventtrail$breakFrame;
+    @Unique
+    private MekanismBreak eventtrail$mekanismBreak;
 
     @WrapOperation(
             method = "useItemOn(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;"
@@ -97,6 +102,19 @@ abstract class ServerPlayerGameModeMixin {
         this.eventtrail$breakFrame = frame;
         this.eventtrail$activeBreak = session;
 
+        MekanismBreak previousMekanism = this.eventtrail$mekanismBreak;
+        MekanismBreak mekanism = null;
+        try {
+            mekanism = session.watchMekanism(this.level);
+            // Without the bounding-block hooks a harvested side's machine is the ordinary scope's to record.
+            if (!AdapterFailSafe.active(AdapterKey.MEKANISM)) mekanism = null;
+        } catch (RuntimeException failure) {
+            EVENTTRAIL_LOGGER.error("Could not capture the Mekanism break target at {} ({})", position,
+                    EventTrailDiagnostics.safeFailureSummary(failure));
+        }
+        this.eventtrail$mekanismBreak = mekanism;
+        PlayerActionScopes.MekanismDestroy previousDestroy = PlayerActionScopes.enterMekanismDestroy(mekanism);
+
         boolean completedNormally = false;
         boolean destroySucceeded = false;
         try {
@@ -106,10 +124,21 @@ abstract class ServerPlayerGameModeMixin {
         } finally {
             this.eventtrail$activeBreak = previous;
             this.eventtrail$breakFrame = previousFrame;
+            this.eventtrail$mekanismBreak = previousMekanism;
+            PlayerActionScopes.leaveMekanismDestroy(previousDestroy, this.level, completedNormally && destroySucceeded);
             if (!completedNormally) {
                 session.abort();
             } else {
                 eventtrail$finishBreak(session, position, destroySucceeded, frame);
+                if (mekanism != null) {
+                    try {
+                        boolean accepted = destroySucceeded && frame != null && frame.isCurrent();
+                        mekanism.complete(accepted).ifPresent(entry -> EventTrailManager.getInstance().log(entry));
+                    } catch (RuntimeException failure) {
+                        EVENTTRAIL_LOGGER.error("Could not finalize the Mekanism machine break at {} ({})", position,
+                                EventTrailDiagnostics.safeFailureSummary(failure));
+                    }
+                }
             }
         }
     }
@@ -208,6 +237,11 @@ abstract class ServerPlayerGameModeMixin {
             }
         }
 
+        MekanismBreak mekanism = this.eventtrail$mekanismBreak;
+        if (mekanism != null && preimage != null && player == this.player && PlayerActionScopes.unmaskedMekanismDestroy(level)) {
+            session.admitMekanism(mekanism, level, player, state, canHarvest);
+        }
+
         // Parts A: a part removal inside the mod's call is bracketed only after the existing checks passed and a
         // preimage exists, outside the try above, so the bridge can never abort or skip the existing break row.
         PartRemovalAuditBridge.Removal parts = (session != null && preimage != null)
@@ -238,6 +272,14 @@ abstract class ServerPlayerGameModeMixin {
         } finally {
             // After the existing result, on every path (recheck-02 R2-1); it catches every throwable itself.
             parts.finish(removed);
+        }
+        if (mekanism != null) {
+            try {
+                mekanism.finishInitial(removed);
+            } catch (RuntimeException failure) {
+                EVENTTRAIL_LOGGER.error("Could not retain the Mekanism machine removal at {} ({})", position,
+                        EventTrailDiagnostics.safeFailureSummary(failure));
+            }
         }
         return removed;
     }

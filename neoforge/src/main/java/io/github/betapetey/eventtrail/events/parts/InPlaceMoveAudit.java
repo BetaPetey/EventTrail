@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.events.parts;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.platform.CreativeSkips;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
@@ -252,7 +253,7 @@ public final class InPlaceMoveAudit {
             return refusal;
         }
         if (frame.dropped()) return null;
-        Map<InventoryItemIdentity, Long> change = observed.get();
+        Map<InventoryItemIdentity, Long> change = CreativeSkips.apply(observed.get(), frame.creativeChanges());
         if (!mirrors.test(change)) {
             count(key, site, MISMATCH, frame);
             return MISMATCH;
