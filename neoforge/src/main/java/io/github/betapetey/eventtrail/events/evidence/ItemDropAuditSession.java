@@ -18,7 +18,7 @@ public final class ItemDropAuditSession {
     private final long timestamp;
     private final ActorProvenance actor;
     private final ResourceLocation inputDimension;
-    private final ItemStack expectedStack;
+    private ItemStack expectedStack;
 
     private PendingEvidence pending;
     private boolean candidateSeen;
@@ -69,6 +69,17 @@ public final class ItemDropAuditSession {
 
     public ResourceLocation inputDimension() {
         return inputDimension;
+    }
+
+    /**
+     * The drop key on a screen's cell asks for one item or for all, but the cell decides what it gives: a crafting
+     * result always leaves whole. {@code taken} is the stack the game itself took out of the clicked cell for this
+     * throw. It sets the expected count if it is the item the input named and no more than the cell showed.
+     */
+    public void takenFromTheCell(ItemStack taken, int shown) {
+        if (closed || invalid || candidateSeen || taken == null || taken.isEmpty() || taken.getCount() > shown
+                || !ItemStack.isSameItemSameComponents(taken, expectedStack)) return;
+        expectedStack = taken.copy();
     }
 
     /**

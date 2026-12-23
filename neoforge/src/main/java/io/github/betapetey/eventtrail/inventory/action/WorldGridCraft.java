@@ -4,9 +4,11 @@ import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCo
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryRoleResolver.RoleSnapshot;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
+import io.github.betapetey.eventtrail.inventory.view.BoundedMenuInventoryView.CapturedSlot;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -48,6 +50,62 @@ public final class WorldGridCraft {
             return refused("discard-changed");
         }
         return classify(probe, before, after, rolesBefore, rolesAfter, false, discarded);
+    }
+
+    /**
+     * For a named screen whose shift-click hands over the shown result and uses nothing up: the player's inventory
+     * gained exactly the shown stack, and nothing else changed anywhere.
+     */
+    public static Result classifyFreeQuickMove(Probe probe, Snapshot before, Snapshot after) {
+        try {
+            if (!deltas(before.device(), after.device()).isEmpty()
+                    || !deltas(before.cursor(), after.cursor()).isEmpty()) return refused("more-changed");
+            return deltas(before.player(), after.player()).equals(Map.of(probe.result(), probe.countBefore()))
+                    ? new Result(true, probe.countBefore(), "") : refused("not-the-shown-result");
+        } catch (RuntimeException malformed) {
+            return refused("malformed");
+        }
+    }
+
+    /**
+     * A shift-click whose whole result went into the block's own cells, because the player had no room: what the player
+     * holds is unchanged, storage cells gained only the shown result, and an ingredient was used up. The count is what
+     * those cells gained. A result that was an ingredient too would make that count unsure, so it is refused.
+     */
+    public static Result classifyKept(Probe probe, Snapshot before, Snapshot after, List<CapturedSlot> cellsBefore,
+                                      List<CapturedSlot> cellsAfter, boolean allowPartial) {
+        try {
+            if (probe.singleTake() || !before.player().equals(after.player())
+                    || !before.cursor().equals(after.cursor())) return refused("not-kept");
+            if (cellsBefore.size() != cellsAfter.size()) return refused("cells-changed");
+            long kept = 0L;
+            boolean ingredientUsed = false;
+            for (int index = 0; index < cellsBefore.size(); index++) {
+                CapturedSlot was = cellsBefore.get(index);
+                CapturedSlot is = cellsAfter.get(index);
+                if (was.equals(is)) continue;
+                if (was.role() != InventorySlotRole.STORAGE || is.role() != InventorySlotRole.STORAGE) {
+                    return refused("other-role-changed");
+                }
+                boolean wasResult = was.item().filter(probe.result()::equals).isPresent();
+                boolean isResult = is.item().filter(probe.result()::equals).isPresent();
+                if (wasResult && (!isResult || is.count() < was.count())) return refused("result-used-up");
+                if (isResult) {
+                    if (was.item().isPresent() && !wasResult) return refused("result-in-place-of-an-ingredient");
+                    kept = Math.addExact(kept, is.count() - was.count());
+                } else if (was.item().isPresent() && (!was.item().equals(is.item()) || is.count() < was.count())) {
+                    ingredientUsed = true;
+                }
+            }
+            if (kept <= 0L) return refused("nothing-kept");
+            if (!ingredientUsed) return refused("nothing-used-up");
+            if (!allowPartial && kept % probe.countBefore() != 0L) return refused("partial-craft");
+            return new Result(true, kept, "");
+        } catch (ArithmeticException overflow) {
+            return refused("count-overflow");
+        } catch (RuntimeException malformed) {
+            return refused("malformed");
+        }
     }
 
     private static Result classify(Probe probe, Snapshot before, Snapshot after, RoleSnapshot rolesBefore,

@@ -81,9 +81,13 @@ public final class NeoForgeItemDropAuditBridge {
         return proof;
     }
 
-    /** Observes only the THROW branch's use of the exact result of its native Slot.safeTake. */
+    /**
+     * Observes only the THROW branch's use of the exact result of its native Slot.safeTake: for the drop row of any
+     * screen's cell, and for a Cannon Boat's own proof.
+     */
     public static ItemEntity cannonBoatThrow(AbstractContainerMenu menu, int slot, int button,
             Player player, ItemStack extracted, Supplier<ItemEntity> original) {
+        takenForTheThrow(menu, slot, button, player, extracted);
         CannonBoatThrow proof = ACTIVE_CANNON_BOAT_THROW.get();
         if (proof == null || !proof.matches(menu, slot, button, player)) return original.get();
         if (proof.seen) {
@@ -109,6 +113,19 @@ public final class NeoForgeItemDropAuditBridge {
             return result;
         } finally {
             proof.nativeStack = null;
+        }
+    }
+
+    private static void takenForTheThrow(
+            AbstractContainerMenu menu, int slot, int button, Player player, ItemStack extracted) {
+        ActiveOperation operation = ACTIVE.get();
+        ThrownCell cell = operation == null ? null : operation.thrownCell;
+        if (cell == null || operation.player != player || cell.menu != menu || cell.slot != slot
+                || cell.button != button) return;
+        try {
+            operation.session.takenFromTheCell(extracted, cell.shown);
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("read the thrown stack", failure);
         }
     }
 
@@ -248,7 +265,8 @@ public final class NeoForgeItemDropAuditBridge {
         ItemStack expected = source.copyWithCount(count);
         StockToss stockToss = clickType == ClickType.THROW && action != null
                 ? stockToss(player, menu, slot, action, source, expected) : null;
-        return beginExplicitDiscard(player, expected, stockToss);
+        return beginExplicitDiscard(player, expected, stockToss, clickType == ClickType.THROW
+                ? new ThrownCell(menu, slot, button, source.getCount()) : null);
     }
 
     private static StockToss stockToss(
@@ -409,13 +427,14 @@ public final class NeoForgeItemDropAuditBridge {
     private static Boundary beginExplicitDiscard(
             ServerPlayer player,
             ItemStack expectedStack) {
-        return beginExplicitDiscard(player, expectedStack, null);
+        return beginExplicitDiscard(player, expectedStack, null, null);
     }
 
     private static Boundary beginExplicitDiscard(
             ServerPlayer player,
             ItemStack expectedStack,
-            StockToss stockToss) {
+            StockToss stockToss,
+            ThrownCell thrownCell) {
         ActiveOperation existing = ACTIVE.get();
         existing = stepAside(existing);
         if (existing != null) {
@@ -445,7 +464,8 @@ public final class NeoForgeItemDropAuditBridge {
                     actor.get(),
                     level.dimension().location(),
                     expectedStack);
-            return activate(new ActiveOperation(player, level, session, null, null, stockToss, logWorldDrop));
+            return activate(new ActiveOperation(
+                    player, level, session, null, null, stockToss, thrownCell, logWorldDrop));
         } catch (RuntimeException | LinkageError failure) {
             ACTIVE.remove();
             logFailure("begin explicit item discard", failure);
@@ -1437,6 +1457,9 @@ public final class NeoForgeItemDropAuditBridge {
         }
     }
 
+    /** The one cell that a drop key names, and how many items it showed before the click. */
+    private record ThrownCell(AbstractContainerMenu menu, int slot, int button, int shown) { }
+
     /**
      * One active operation: an explicit discard for one expected stack, or a screen close or scoped window with any
      * number of tosses. Exactly one session is set.
@@ -1448,10 +1471,11 @@ public final class NeoForgeItemDropAuditBridge {
             ForcedCloseDropAuditSession closeSession,
             ForcedCloseIo closeIo,
             StockToss stockToss,
+            ThrownCell thrownCell,
             boolean logWorldDrop) {
         ActiveOperation(ServerPlayer player, ServerLevel level, ItemDropAuditSession session,
                 ForcedCloseDropAuditSession closeSession, ForcedCloseIo closeIo) {
-            this(player, level, session, closeSession, closeIo, null, true);
+            this(player, level, session, closeSession, closeIo, null, null, true);
         }
         private boolean forcedClose() {
             return closeSession != null;

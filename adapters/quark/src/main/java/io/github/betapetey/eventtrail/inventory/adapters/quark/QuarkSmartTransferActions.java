@@ -306,6 +306,12 @@ public final class QuarkSmartTransferActions {
     }
 
     public void finish() {
+        record();
+        // Quark changed the inventory outside the tracker: a stack still held on the mouse is kept, with fresh totals.
+        UniversalContainerTracker.onCommittedPlayerInventoryMutation(player);
+    }
+
+    private void record() {
         if (!smartSeen && refusal == null) return;
         if (commandAtOpen || CommandPresence.inCommand() || CommandEntryCount.count() != commandMark) {
             refuse("command during Quark Smart Deposit");

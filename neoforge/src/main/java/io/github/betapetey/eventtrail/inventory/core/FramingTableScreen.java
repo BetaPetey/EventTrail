@@ -102,14 +102,21 @@ public final class FramingTableScreen {
             BoundedMenuInventoryView.Capture before, BoundedMenuInventoryView.Capture after,
             PhysicalInventoryActionCorrelator.Snapshot playerBefore, PhysicalInventoryActionCorrelator.Snapshot playerAfter) {
         if (before.slots().equals(after.slots())) return Optional.empty();
+        Map<InventoryItemIdentity, Long> given = given(playerBefore, playerAfter);
+        if (given.size() != 1 || given.values().iterator().next() != after.slots().getFirst().count()) return Optional.empty();
+        var first = before.slots().getFirst();
+        return Optional.of(new PutFramed(
+                first.item().map(item -> Map.of(item, (long) first.count())).orElse(Map.of()), given));
+    }
+
+    /** The items that left the player and the mouse in a click. */
+    static Map<InventoryItemIdentity, Long> given(PhysicalInventoryActionCorrelator.Snapshot playerBefore,
+            PhysicalInventoryActionCorrelator.Snapshot playerAfter) {
         Map<InventoryItemIdentity, Long> given = new HashMap<>(playerBefore.player());
         playerBefore.cursor().forEach((item, count) -> given.merge(item, count, Long::sum));
         playerAfter.player().forEach((item, count) -> given.merge(item, -count, Long::sum));
         playerAfter.cursor().forEach((item, count) -> given.merge(item, -count, Long::sum));
         given.values().removeIf(count -> count <= 0L);
-        if (given.size() != 1 || given.values().iterator().next() != after.slots().getFirst().count()) return Optional.empty();
-        var first = before.slots().getFirst();
-        return Optional.of(new PutFramed(
-                first.item().map(item -> Map.of(item, (long) first.count())).orElse(Map.of()), Map.copyOf(given)));
+        return Map.copyOf(given);
     }
 }

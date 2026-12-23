@@ -228,6 +228,8 @@ public final class PlayerActionScopes {
         boolean infinityDrillBreak;
         /** GF-VANILLA-ENTITY: the entity-store watch of the clicked entity, or null. */
         EntityStoreActions.Watch entityStore;
+        /** The clicked Create Toolbox or Backtank as the item it becomes, or null. */
+        CreateHandPickup handPickup;
         /** GF-PICKUP-DIRECT: the click's kept takes, in order. */
         final List<PlayerActionScopePickups.Taken> taken = new ArrayList<>();
         /** GF-PICKUP-DIRECT: takes over the cap, counted and never credited. */
@@ -413,6 +415,7 @@ public final class PlayerActionScopes {
             Scope scope = open(PlayerActionScopeRules.Kind.USE_ON, player, clicked, packet.getHand(), null);
             if (scope instanceof Open open) open.useOnHand = packet.getHand();
             watchDirectStore(scope, clicked, packet.getHand());
+            watchHandPickup(scope, clicked, false);
             return scope;
         } catch (Throwable failure) {
             report("open", failure);
@@ -1098,11 +1101,33 @@ public final class PlayerActionScopes {
             // GF-DIRECTSTORE: a left click's start only (abort and stop destroy never begin a direct store).
             if (action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
                 watchDirectStore(scope, packet.getPos(), InteractionHand.MAIN_HAND);
+                watchHandPickup(scope, packet.getPos(), true);
             }
             return scope;
         } catch (Throwable failure) {
             report("open", failure);
             return NOOP;
+        }
+    }
+
+    private static void watchHandPickup(Scope scope, BlockPos clicked, boolean punch) {
+        if (!(scope instanceof Open open)) return;
+        try {
+            open.handPickup = CreateHandPickup.begin(open.player, clicked, punch);
+        } catch (Throwable failure) {
+            report("hand pickup", failure);
+        }
+    }
+
+    /** The clicked Toolbox or Backtank that this very click put into the player's inventory; never in a break. */
+    private static PlayerActionScopeGains.Grant handPickupGrant(Open open, PlayerActionScopeFrame.Touch touch) {
+        if (open.handPickup == null || open.frame.hadBreakSession() || !open.frame.isClicked(touch.key)) return null;
+        try {
+            ItemStack taken = open.handPickup.taken();
+            return taken == null ? null : new PlayerActionScopeGains.Grant(touch, taken, 1);
+        } catch (Throwable failure) {
+            report("hand pickup end", failure);
+            return null; // the break row stands
         }
     }
 
@@ -3260,7 +3285,10 @@ public final class PlayerActionScopes {
                 case BREAK -> {
                     groups.add(List.of(row(open, touch, AuditAction.BLOCK_BREAK, location.get(), touch.before,
                             preimage, null, now)));
-                    if (withdrawalCandidate(open, touch)) {
+                    PlayerActionScopeGains.Grant pickedUp = handPickupGrant(open, touch);
+                    if (pickedUp != null) {
+                        packed = pickedUp;
+                    } else if (withdrawalCandidate(open, touch)) {
                         // A packed chest is not a loose-gain candidate: its own takes are the packed stacks and the
                         // box, so the allocator never matches a loose gain to it.
                         PlayerActionScopeGains.Grant packing =
@@ -3313,7 +3341,8 @@ public final class PlayerActionScopes {
                 for (AuditRecord row : groups.getLast()) rowPositions.put(row, position);
             }
         }
-        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> looseGains = packed != null && quarkReceiptStillHeld(open)
+        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> looseGains = packed != null
+                && (open.handPickup != null || quarkReceiptStillHeld(open))
                 ? PlayerActionScopeGains.reservePackedReceipt(gains, packed.sample()) : gains;
         groups.addAll(withdrawals(open, vanished, looseGains, packedStacks, packed, now));
         groups.addAll(directPickups(open, plan, vanished, looseGains, now));

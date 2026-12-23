@@ -2041,7 +2041,8 @@ public final class DirectStoreActions {
      * Both must hold: it falls out of that very player, at his exact place between his feet and his eyes (no other
      * player stands in the same place), and either the game's own give or drop call makes it fall ({@link #givesPlayer})
      * or it is the very stack object the clicked store held when he clicked. An equal item that something else drops
-     * beside him is neither. A failed read is "no", so the rule for the block's own drops still stands.
+     * beside him is neither. A failed read is "no", so the rule for the block's own drops still stands. A Placed Item can
+     * throw its own stack out at that same place, so there the mod's own give must make it fall ({@link #placedItemGiven}).
      */
     private static boolean handedOver(Watch watch, ItemEntity item, Object level) {
         try {
@@ -2050,6 +2051,7 @@ public final class DirectStoreActions {
                     || !fallsFrom(item.getX(), item.getY(), item.getZ(), player.getX(), player.getY(), player.getEyeY(),
                     player.getZ())) return false;
             if (!wasStored(watch.before, item.getItem()) && !GIVER.walk(DirectStoreActions::givesPlayer)) return false;
+            if (DirectStoreSources.placedItem(watch.blockEntity) && !GIVER.walk(DirectStoreActions::placedItemGiven)) return false;
             for (ServerPlayer other : watch.level.players()) {
                 if (other != player && other.getX() == player.getX() && other.getZ() == player.getZ()) return false;
             }
@@ -2108,6 +2110,23 @@ public final class DirectStoreActions {
         }
         return false;
     }
+
+    /**
+     * Whether the innermost entity add on this stack is Brandon's Core giving a player a stack: givePlayerStack, by its own
+     * drop call. A Placed Item hands one stack over only this way. A click on its plate throws the stacks out through the
+     * block's own drop call (TilePlacedItem.onBroken), and that is no hand-over wherever they land.
+     */
+    static boolean placedItemGiven(java.util.stream.Stream<StackWalker.StackFrame> stack) {
+        var frames = stack.filter(frame -> Level.class.isAssignableFrom(frame.getDeclaringClass())
+                || !hookFrame(frame.getClassName())).dropWhile(frame ->
+                !Level.class.isAssignableFrom(frame.getDeclaringClass())).dropWhile(frame ->
+                Level.class.isAssignableFrom(frame.getDeclaringClass())).limit(2).toList();
+        return frames.size() == 2
+                && frames.get(0).getClassName().equals(PLACED_ITEM_GIVER) && frames.get(0).getMethodName().equals("dropItemNoDelay")
+                && frames.get(1).getClassName().equals(PLACED_ITEM_GIVER) && frames.get(1).getMethodName().equals("givePlayerStack");
+    }
+
+    private static final String PLACED_ITEM_GIVER = "com.brandon3055.brandonscore.utils.InventoryUtils";
 
     /**
      * The game enters the clicked block's own use call: ServerPlayerGameMode asks BlockState.useItemOn and, when that
@@ -2453,8 +2472,9 @@ public final class DirectStoreActions {
         if (watch == null || watch.ended) return null;
         watch.vanishing = true;
         boolean placedItem = watch.answer == null;
-        // A click on the plate itself throws everything out: only what the game handed to him is his take.
-        if (placedItem && !watch.spills.entries.isEmpty() && !watch.spills.allHanded()) watch.spills.overflowed = true;
+        // A click on the plate itself throws everything out: only the one stack the game handed to him is his take.
+        if (placedItem && !watch.spills.entries.isEmpty()
+                && (watch.spills.entries.size() > 1 || !watch.spills.allHanded())) watch.spills.overflowed = true;
         Refusal result = finish(watch, evidence);
         if (placedItem && lastItemUnproven(watch, result)) {
             UniversalContainerTracker.reportUnattributableAction(null, "Last item of a block that went with it");
@@ -2877,8 +2897,8 @@ public final class DirectStoreActions {
             if (watch.spillAccepted) balanced = spillBalance(storeBefore, watch.playerBefore, storeAfter, playerAfter,
                     watch.spills);
             watch.lostUnseen = balanced == null && watch.expected.mode() == GameType.CREATIVE
-                    && watch.spills.entries.isEmpty() && CreativeCopyStores.lostUnseen(watch.block, storeBefore,
-                    watch.playerBefore, storeAfter, moved);
+                    && watch.spills.entries.isEmpty() && CreativeCopyStores.lostUnseen(watch.block, watch.useOn, watch.held,
+                    storeBefore, watch.playerBefore, storeAfter, moved);
             if (balanced == null) return clothItem.isEmpty()
                     ? recordUnverified(watch, playerAfter, Refusal.UNBALANCED) : Refusal.UNBALANCED;
             transfers = balanced;

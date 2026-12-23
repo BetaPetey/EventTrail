@@ -9,6 +9,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.animal.horse.AbstractHorse;
 import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.TransientCraftingContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -800,11 +801,14 @@ public final class OwnedBackingProof {
         /**
          * NeoForge's own store, laid over a list the block keeps its items in. Some screens make such a store each
          * time they open. The store is then nobody's field, but each of its cells is a cell of the block's own list.
+         * One named crafting table puts its list into vanilla's grid instead.
          */
         private Leaf ownListLeaf(Object value) throws ReflectiveOperationException, Rejected {
-            if (value.getClass() != ItemStackHandler.class || entityContainer != null || kitchen != null
+            boolean grid = NamedMachineStores.isGridOfAKeptList(value, owner);
+            if (!grid && value.getClass() != ItemStackHandler.class || entityContainer != null || kitchen != null
                     || machineShape != null || securityCraftModules || !(owner instanceof BlockEntity block)
-                    || !(readField(ItemStackHandler.class, "stacks", value) instanceof NonNullList<?> list)
+                    || !((grid ? readField(TransientCraftingContainer.class, "items", value)
+                            : readField(ItemStackHandler.class, "stacks", value)) instanceof NonNullList<?> list)
                     || list.getClass() != NonNullList.class || !holdsList(block, list)) {
                 throw new Rejected(Refusal.NO_OWNER_FIELD);
             }

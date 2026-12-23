@@ -41,11 +41,13 @@ import java.util.function.Supplier;
 /**
  * Quark's Insert, Smart Deposit, Extract and Restock buttons and keys: one packet, one {@code Transfer.execute()}.
  * What that call moved is read in the player's own inventory and in the block or blocks behind the open screen; only
- * the blocks get rows. The one case {@link QuarkSmartTransferActions} proves move by move (Smart Deposit into a single
- * vanilla chest) stays with it, and this class writes nothing for it.
+ * the blocks get rows. With no block behind the screen (an Ender Chest, a chest boat or minecart, a box held in the
+ * hand) the call is one tracker action, and gets the rows a click there gets. The one case
+ * {@link QuarkSmartTransferActions} proves move by move (Smart Deposit into a single vanilla chest) stays with it, and
+ * this class writes nothing for it.
  *
- * <p>No row and one gap when the screen has no proved block behind it, when what moved does not balance, when a block
- * does not hold the items in its own saved data, or when a command ran inside the call.</p>
+ * <p>No row and one gap when neither a proved block nor a tracked screen is behind it, when what moved does not
+ * balance, when a block does not hold the items in its own saved data, or when a command ran inside the call.</p>
  */
 public final class QuarkTransferButtonActions {
     private static final String HANDLER = "org.violetmoon.quark.base.handler.InventoryTransferHandler";
@@ -78,6 +80,8 @@ public final class QuarkTransferButtonActions {
         final long when = System.currentTimeMillis();
         long commandMark;
         boolean commandAtStart;
+        /** The screen is open and usable, and no block or blocks show it. */
+        boolean noBlock;
     }
 
     private QuarkTransferButtonActions() {
@@ -124,6 +128,20 @@ public final class QuarkTransferButtonActions {
             original.run();
             return;
         }
+        UniversalContainerTracker.ActionToken screen = before.noBlock
+                ? UniversalContainerTracker.beforeScreenTransfer(AdapterKey.QUARK, before.player, before.menu)
+                : null;
+        if (screen != null) {
+            boolean ran = false;
+            try {
+                original.run();
+                ran = true;
+            } finally {
+                if (!ran) UniversalContainerTracker.screenTransferFailed(screen);
+            }
+            UniversalContainerTracker.afterScreenTransfer(before.player, before.menu, screen);
+            return;
+        }
         BlockPos first = before.blocks.isEmpty() ? null : before.blocks.get(0).getBlockPos();
         BlockPos second = before.blocks.size() < 2 ? null : before.blocks.get(1).getBlockPos();
         try (DirectStoreClaims.Claim one = DirectStoreClaims.claim(before.level, first);
@@ -135,6 +153,8 @@ public final class QuarkTransferButtonActions {
                 AdapterFailSafe.report(AdapterKey.QUARK, SITE + ".after", failure);
             }
         }
+        // Quark changed the inventory outside the tracker: a stack still held on the mouse is kept, with fresh totals.
+        UniversalContainerTracker.onCommittedPlayerInventoryMutation(before.player);
     }
 
     private static Reading before(Player actor, String receiver, Supplier<List<String>> callers) {
@@ -152,7 +172,11 @@ public final class QuarkTransferButtonActions {
         reading.menu = player.containerMenu;
         reading.totals.add(BalancedTransferWriter.totals(player.getInventory()));
         var target = screens.resolve(reading.menu, player.getInventory(), reading.level).orElse(null);
-        if (target == null || !reading.menu.stillValid(player)) return reading;
+        if (!reading.menu.stillValid(player)) return reading;
+        if (target == null) {
+            reading.noBlock = true;
+            return reading;
+        }
         for (BlockEntity block : target.ownershipMembers()) {
             // Reading an unrolled loot chest would roll it with no player.
             if (!(block instanceof Container container) || !current(reading.level, block)

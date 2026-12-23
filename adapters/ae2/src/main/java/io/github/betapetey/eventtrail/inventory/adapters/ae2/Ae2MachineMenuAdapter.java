@@ -13,9 +13,14 @@ import appeng.api.stacks.GenericStack;
 import appeng.api.upgrades.IUpgradeableObject;
 import appeng.blockentity.AEBaseInvBlockEntity;
 import appeng.blockentity.crafting.MolecularAssemblerBlockEntity;
+import appeng.blockentity.misc.InscriberBlockEntity;
 import appeng.blockentity.misc.InterfaceBlockEntity;
+import appeng.blockentity.misc.VibrationChamberBlockEntity;
+import appeng.blockentity.spatial.SpatialIOPortBlockEntity;
 import appeng.blockentity.storage.DriveBlockEntity;
+import appeng.blockentity.storage.IOPortBlockEntity;
 import appeng.blockentity.storage.MEChestBlockEntity;
+import appeng.blockentity.storage.SkyChestBlockEntity;
 import appeng.helpers.InterfaceLogicHost;
 import appeng.helpers.externalstorage.GenericStackInv;
 import appeng.helpers.patternprovider.PatternProviderLogicHost;
@@ -39,6 +44,8 @@ import appeng.menu.implementations.StorageBusMenu;
 import appeng.menu.implementations.VibrationChamberMenu;
 import appeng.menu.slot.AppEngSlot;
 import appeng.menu.slot.FakeSlot;
+import appeng.menu.slot.MolecularAssemblerPatternSlot;
+import appeng.menu.slot.OutputSlot;
 import appeng.menu.slot.RestrictedInputSlot;
 import appeng.parts.AEBasePart;
 import appeng.parts.misc.InterfacePart;
@@ -64,7 +71,10 @@ import net.minecraft.world.level.block.entity.BlockEntity;
  * Physical click backing for the Interface, Pattern Provider, ME Drive, ME Chest, Sky Chest, IO Port,
  * Inscriber, Condenser, Vibration Chamber, Molecular Assembler, Quantum Network Bridge,
  * Spatial IO Port, import and export buses, Storage Bus, and Formation Plane screens.
- * The tracker admits only AE2's own Interface, ME Drive and ME Chest cell screens, each proven whole below.
+ * The tracker admits only AE2's own Interface, ME Drive and ME Chest cell screens, and the Inscriber, IO Port,
+ * Molecular Assembler, Vibration Chamber, Sky Chest and Spatial IO Port, each proven whole below. The Condenser stays
+ * out: its input cell destroys the item inside the click and always reads empty, and the same click can fill its
+ * output, so what the player moved can't be read from its cells.
  *
  * <p>{@link Ae2MachineMenuProof} checks custody. This adapter maps each physical slot to its
  * inventory (or the config wrapper's delegate) and the container slot index. Ae2MachineMenuProofTest
@@ -142,7 +152,8 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         Class<?> screen = menu.getClass();
         if (screen == InterfaceMenu.class && !proveInterfaceCells((InterfaceMenu) menu, context, host, views)
                 || screen == DriveMenu.class && !proveDriveCells(host, views)
-                || screen == MEChestMenu.class && !proveChestCell(host, owned, views)) {
+                || screen == MEChestMenu.class && !proveChestCell(host, owned, views)
+                || machineBlock(screen) != null && !proveMachineCells(screen, host, views)) {
             return shapeFailed();
         }
         var description = Ae2MachineMenuProof.describe(blockEntity, owned, views);
@@ -340,6 +351,79 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         owned.clear();
         owned.add(new Owned(cells, 1, ignored -> cells.getStackInSlot(CHEST_CELL)));
         return true;
+    }
+
+    /** What the slot of one machine cell must be: AE2's own slot class and the meaning AE2 gives it. */
+    private record CellSlot(Class<?> slot, Semantic semantic) {}
+
+    /** The one block each of these screens belongs to; null for every other screen. */
+    private static Class<?> machineBlock(Class<?> screen) {
+        if (screen == InscriberMenu.class) return InscriberBlockEntity.class;
+        if (screen == IOPortMenu.class) return IOPortBlockEntity.class;
+        if (screen == MolecularAssemblerMenu.class) return MolecularAssemblerBlockEntity.class;
+        if (screen == VibrationChamberMenu.class) return VibrationChamberBlockEntity.class;
+        if (screen == SkyChestMenu.class) return SkyChestBlockEntity.class;
+        if (screen == SpatialIOPortMenu.class) return SpatialIOPortBlockEntity.class;
+        return null;
+    }
+
+    /** AE2 19.2.20's own layout of these screens; null for a cell that layout does not have. */
+    private static CellSlot machineCell(Class<?> screen, int cell) {
+        if (screen == InscriberMenu.class) {
+            return switch (cell) {
+                case 0 -> new CellSlot(AppEngSlot.class, Semantic.INSCRIBER_PLATE_TOP);
+                case 1 -> new CellSlot(AppEngSlot.class, Semantic.INSCRIBER_PLATE_BOTTOM);
+                case 2 -> new CellSlot(AppEngSlot.class, Semantic.MACHINE_INPUT);
+                case 3 -> new CellSlot(OutputSlot.class, Semantic.MACHINE_OUTPUT);
+                default -> null;
+            };
+        }
+        if (screen == IOPortMenu.class) return cell < 12 ? inputOrOutput(cell < 6) : null;
+        if (screen == MolecularAssemblerMenu.class) {
+            if (cell < 9) return new CellSlot(MolecularAssemblerPatternSlot.class, Semantic.MACHINE_CRAFTING_GRID);
+            if (cell == 9) return inputOrOutput(false);
+            return cell == 10 ? new CellSlot(RestrictedInputSlot.class, Semantic.ENCODED_PATTERN) : null;
+        }
+        if (screen == VibrationChamberMenu.class) return cell == 0 ? inputOrOutput(true) : null;
+        if (screen == SkyChestMenu.class) return cell < 36 ? new CellSlot(AppEngSlot.class, Semantic.STORAGE) : null;
+        return screen == SpatialIOPortMenu.class && cell < 2 ? inputOrOutput(cell == 0) : null;
+    }
+
+    private static CellSlot inputOrOutput(boolean input) {
+        return input ? new CellSlot(RestrictedInputSlot.class, Semantic.MACHINE_INPUT)
+                : new CellSlot(OutputSlot.class, Semantic.MACHINE_OUTPUT);
+    }
+
+    /**
+     * AE2's own machine and chest blocks: exactly that block, every cell of its item store in its own slot once, every
+     * upgrade card cell once, and beside them only the player's slots and the network tool's.
+     */
+    private static boolean proveMachineCells(Class<?> screen, Object host, List<View> views) {
+        if (host.getClass() != machineBlock(screen)) return false;
+        InternalInventory cells = ((AEBaseInvBlockEntity) host).getInternalInventory();
+        InternalInventory upgrades = host instanceof IUpgradeableObject upgradeable ? upgradeable.getUpgrades() : null;
+        if (cells == null || cells == upgrades || cells.size() < 1) return false;
+        boolean[] shown = new boolean[cells.size()];
+        boolean[] cards = new boolean[upgrades == null ? 0 : upgrades.size()];
+        int witnessed = 0;
+        int witnessedCards = 0;
+        for (View view : views) {
+            if (view.semantic() == Semantic.UPGRADE) {
+                if (!claimCell(view, upgrades, cards)) return false;
+                witnessedCards++;
+            } else if (view.inventory() != null) {
+                int cell = view.index();
+                if (view.inventory() != cells || cell < 0 || cell >= shown.length || shown[cell]) return false;
+                CellSlot expected = machineCell(screen, cell);
+                if (expected == null || view.slot().getClass() != expected.slot()
+                        || view.semantic() != expected.semantic()) return false;
+                shown[cell] = true;
+                witnessed++;
+            } else if (view.kind() != Kind.PLAYER && (view.kind() != Kind.TOOLBOX || upgrades == null)) {
+                return false;
+            }
+        }
+        return witnessed == shown.length && witnessedCards == cards.length;
     }
 
     /** How many distinct storage cells are shown, or -1 when any other slot than the player's is beside them. */

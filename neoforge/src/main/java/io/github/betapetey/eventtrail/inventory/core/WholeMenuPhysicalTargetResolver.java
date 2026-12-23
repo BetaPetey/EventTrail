@@ -25,6 +25,7 @@ import net.minecraft.world.inventory.HorseInventoryMenu;
 import net.minecraft.world.inventory.NonInteractiveResultSlot;
 import net.minecraft.world.inventory.ResultContainer;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -39,6 +40,7 @@ import net.neoforged.neoforge.items.wrapper.InvWrapper;
 import java.lang.reflect.Modifier;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -50,6 +52,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Resolves one physical inventory from the complete bounded menu instead of
@@ -73,6 +76,9 @@ public final class WholeMenuPhysicalTargetResolver {
 
     private static final String MANTLE_WRAPPER_SLOT = "slimeknights.mantle.inventory.WrapperSlot";
     private static final String CREATE_PACKAGE_PORT = "com.simibubi.create.content.logistics.packagePort.";
+    /** Create's Postbox is one block per dye color. */
+    private static final Set<String> CREATE_POSTBOXES = Arrays.stream(DyeColor.values())
+            .map(color -> "create:" + color.getName() + "_postbox").collect(Collectors.toUnmodifiableSet());
     private static final String FORGEENDERTECH_CONTAINER =
             "com.endertech.minecraft.forge.tiles.TileInventory$AbstractContainer";
     private static final int PACKAGE_PORT_PLAYER_SLOTS = 36;
@@ -370,6 +376,8 @@ public final class WholeMenuPhysicalTargetResolver {
                 described = TackleBoxScreen.describe(menu, playerInventory, owner);
             } else if (FramingTableScreen.isMenu(menu)) {
                 described = FramingTableScreen.describe(menu, playerInventory, owner);
+            } else if (DrawerScreen.isMenu(menu)) {
+                described = DrawerScreen.describe(menu, playerInventory, owner);
             } else {
             boolean poweredFramingSaw = menu.getClass().getName().equals(POWERED_SAW_MENU);
             if (poweredFramingSaw && (level.isClientSide()
@@ -900,13 +908,12 @@ public final class WholeMenuPhysicalTargetResolver {
         if (typeKey == null) return false;
         String blockId = BuiltInRegistries.BLOCK.getKey(block).toString();
         String ownerName = owner.getClass().getName();
-        return switch (blockId) {
-            case "create:white_postbox" -> typeKey.toString().equals("create:package_postbox")
+        if (CREATE_POSTBOXES.contains(blockId)) {
+            return typeKey.toString().equals("create:package_postbox")
                     && ownerName.equals(CREATE_PACKAGE_PORT + "postbox.PostboxBlockEntity");
-            case "create:package_frogport" -> typeKey.toString().equals("create:package_frogport")
-                    && ownerName.equals(CREATE_PACKAGE_PORT + "frogport.FrogportBlockEntity");
-            default -> false;
-        };
+        }
+        return blockId.equals("create:package_frogport") && typeKey.toString().equals("create:package_frogport")
+                && ownerName.equals(CREATE_PACKAGE_PORT + "frogport.FrogportBlockEntity");
     }
 
     /** The interacted object or its vanilla inventory capability must be the owner of every real slot. */

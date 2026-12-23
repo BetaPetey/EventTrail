@@ -37,6 +37,7 @@ import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.action.ItemShellContents;
 import io.github.betapetey.eventtrail.inventory.action.ItemShellContents.StashShell;
+import io.github.betapetey.eventtrail.inventory.core.DrawerScreen;
 import io.github.betapetey.eventtrail.inventory.core.EvidenceKind;
 import io.github.betapetey.eventtrail.inventory.core.FramingTableScreen;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
@@ -242,6 +243,14 @@ public final class UniversalContainerTracker {
             "appeng.menu.implementations.InterfaceMenu",
             "appeng.menu.implementations.DriveMenu",
             "appeng.menu.implementations.MEChestMenu");
+    /** AE2's other machine and chest screens, tracked only when {@link #provenAe2Machine} proves the whole open. */
+    private static final Set<String> AE2_PROVEN_MACHINE_MENUS = Set.of(
+            "appeng.menu.implementations.InscriberMenu",
+            "appeng.menu.implementations.IOPortMenu",
+            "appeng.menu.implementations.MolecularAssemblerMenu",
+            "appeng.menu.implementations.VibrationChamberMenu",
+            "appeng.menu.implementations.SkyChestMenu",
+            "appeng.menu.implementations.SpatialIOPortMenu");
     /** Mekanism's QIO Dashboard, the block and the item, by exact class name for the same reason. */
     private static final Set<String> MEKANISM_DASHBOARDS = Set.of(
             "mekanism.common.inventory.container.tile.QIODashboardContainer",
@@ -897,7 +906,11 @@ public final class UniversalContainerTracker {
         String familyStep = null;
         try {
             MenuAdapterContext contextForSelection = new MenuAdapterContext(menu, player, physical.isPresent());
-            MenuTransactionAdapterRegistry.Selection selection = AE2_MACHINE_MENUS.contains(menu.getClass().getName())
+            MenuTransactionAdapterRegistry.Selection provenAe2 =
+                    AE2_PROVEN_MACHINE_MENUS.contains(menu.getClass().getName())
+                            ? provenAe2Machine(player, menu, clicked, contextForSelection, ae2MachineAdapter) : null;
+            MenuTransactionAdapterRegistry.Selection selection = provenAe2 != null ? provenAe2
+                    : AE2_MACHINE_MENUS.contains(menu.getClass().getName())
                     ? selectAe2Machine(contextForSelection, ae2MachineAdapter)
                     : MEKANISM_DASHBOARDS.contains(menu.getClass().getName())
                     ? selectBeside(contextForSelection, MekanismQioMenuAdapter::new, MekanismQioMenuAdapter.ID,
@@ -1362,6 +1375,38 @@ public final class UniversalContainerTracker {
     private static MenuTransactionAdapterRegistry.Selection selectAe2Machine(
             MenuAdapterContext context, Supplier<MenuTransactionAdapter> adapterFactory) {
         return selectBeside(context, adapterFactory, Ae2MachineMenuAdapter.ID, "AE2 machine adapter");
+    }
+
+    /**
+     * The AE2 machine adapter for one of {@link #AE2_PROVEN_MACHINE_MENUS}, only when the block is the clicked one and
+     * every slot of the screen is proven. Null leaves the screen to its usual handling, so a screen that fails the
+     * proof keeps the "items not tracked" rows it has without this adapter; the failure is counted where it happens.
+     */
+    private static MenuTransactionAdapterRegistry.Selection provenAe2Machine(ServerPlayer player,
+            AbstractContainerMenu menu, RecentTarget clicked, MenuAdapterContext selecting,
+            Supplier<MenuTransactionAdapter> adapterFactory) {
+        MenuTransactionAdapterRegistry.Selection selection = selectAe2Machine(selecting, adapterFactory);
+        if (!selection.selected()) {
+            familySelectionRefused(selection);
+            return null;
+        }
+        MenuTransactionAdapter adapter = selection.adapter();
+        MenuAdapterContext context = new MenuAdapterContext(menu, player, false);
+        try {
+            Optional<MenuPhysicalBlockTarget> block = adapter.resolvePhysicalBlockTarget(context);
+            if (block.isEmpty() || clicked != null && !matchesResolvedPhysicalTarget(clicked, block)) return null;
+            return MenuPhysicalBacking.resolve(menu, player.getInventory(), adapter.adapterId(), () -> {
+                try {
+                    return adapter.describePhysicalBacking(context);
+                } catch (RuntimeException | LinkageError failure) {
+                    adapterFailed(adapter, SITE_OPEN_BACKING, failure);
+                    return Optional.empty();
+                }
+            }).isPresent() ? selection : null;
+        } catch (RuntimeException | LinkageError failure) {
+            adapterFailed(adapter, SITE_OPEN_TARGET, failure);
+            return null;
+        }
     }
 
     /** The mod's second adapter, for the few screens that its registered one can't read. */
@@ -3239,9 +3284,13 @@ public final class UniversalContainerTracker {
                 // GF-NESTED: only after ordinary correlation rejected a click that an item-click
                 // override handled. Every row the first pass writes stays as it is.
                 PhysicalInventoryRoleResolver.Result nestedRoles = null;
-                if (!result.accepted() && FramingTableScreen.isMenu(menu) && !token.commandDuringAction()) {
-                    var put = FramingTableScreen.putFramed(
-                            token.before.device(), after.device(), token.before.custody(), after.custody());
+                if (!result.accepted() && !token.commandDuringAction()
+                        && (FramingTableScreen.isMenu(menu) || DrawerScreen.isMenu(menu))) {
+                    var put = FramingTableScreen.isMenu(menu)
+                            ? FramingTableScreen.putFramed(
+                                    token.before.device(), after.device(), token.before.custody(), after.custody())
+                            : DrawerScreen.putCompacted(
+                                    menu, token.before.device(), after.device(), token.before.custody(), after.custody());
                     if (put.isPresent()) {
                         var cells = put.orElseThrow();
                         var retry = PhysicalInventoryActionCorrelator.correlateExact(
@@ -3279,6 +3328,16 @@ public final class UniversalContainerTracker {
                                 EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64),
                                 nested.reason());
                     }
+                }
+                OptionalLong kept = overrideProof.isPresent() ? OptionalLong.empty()
+                        : craftKeptInTheTable(player, session, token, after, currentTarget.orElseThrow(), adapterFailures);
+                if (kept.isPresent()) {
+                    // The player and the cursor hold what they held, so a take held on the cursor stays as it is.
+                    var transfer = new PhysicalInventoryRoleResolver.RoleTransfer(TransactionDirection.DEPOSIT,
+                            token.resultProbe.result().result(), kept.getAsLong(), InventorySlotRole.STORAGE);
+                    publishTransfers(player, List.of(physicalTransferEvidence(
+                            player, session, token.actionSequence, transfer, currentTarget.orElseThrow())));
+                    return;
                 }
                 boolean cookingPotCommand = WholeMenuPhysicalTargetResolver.isCookingPotMenu(menu)
                         && (token.commandActiveAtCapture || CommandEntryCount.count() != token.commandEntriesMark
@@ -4086,6 +4145,68 @@ public final class UniversalContainerTracker {
         afterSuccessfulMenuAction(player instanceof ServerPlayer sp ? sp : null, menu, token);
     }
 
+    /** The adapters whose own buttons may use the bracket below. Each new caller is added here by name. */
+    private static final Set<AdapterKey> SCREEN_TRANSFER_CALLERS = Set.of(AdapterKey.QUARK);
+
+    /**
+     * Before a mod's button moves items between the player and the open screen without a click: the bracket of a menu
+     * button, so what left and what arrived, and at which block or entity, is what a click in that screen gets. Null
+     * when the caller isn't named, or the screen isn't one the tracker records click by click.
+     */
+    public static ActionToken beforeScreenTransfer(AdapterKey caller, Player player, AbstractContainerMenu menu) {
+        if (caller == null || !SCREEN_TRANSFER_CALLERS.contains(caller)) return null;
+        Session session = player == null ? null : SESSIONS.get(player.getUUID());
+        ActionToken token = beforeMenuButton(player, menu);
+        if (token == null) keepScreenTracked(player, session);
+        return token;
+    }
+
+    /** Ends {@link #beforeScreenTransfer}. A command inside the move leaves one gap and no row. */
+    public static void afterScreenTransfer(Player player, AbstractContainerMenu menu, ActionToken token) {
+        if (token == null) return;
+        try {
+            Session session = token.session;
+            if (session != null && token.commandDuringAction()) {
+                session.actionInProgress = false;
+                session.clearUnresolvedActionEvidence();
+                session.cursorProvenanceLost = true;
+                reportUnattributableAction(session.adapter, "a command ran during a button's item move");
+                return;
+            }
+        } catch (Throwable failure) {
+            entryFailed("screen transfer", token.player, failure);
+            screenTransferFailed(token);
+            return;
+        }
+        afterMenuButton(player, menu, token);
+        keepScreenTracked(token.player, token.session);
+    }
+
+    /** Ends {@link #beforeScreenTransfer} when the move threw: one gap and no row, and the screen stays tracked. */
+    public static void screenTransferFailed(ActionToken token) {
+        menuActionFailed(token);
+        if (token != null) keepScreenTracked(token.player, token.session);
+    }
+
+    /**
+     * An error in a button's item move, or in the readings around it, ended the screen's session. If that same screen
+     * is still open its session goes on with nothing of the failed move in it: the next click reads and proves
+     * everything again, and items already on the cursor stay untraced until it is empty. Never throws.
+     */
+    private static void keepScreenTracked(Player player, Session session) {
+        try {
+            if (session == null || !(player instanceof ServerPlayer actor) || SESSIONS.containsKey(actor.getUUID())
+                    || actor.containerMenu != session.menu || actor.hasDisconnected() || !preparePlayerTracking(actor)
+                    || OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) return;
+            session.clearActionState();
+            session.cursorProvenanceLost = true;
+            session.invalidatedWithWarning = false;
+            SESSIONS.put(actor.getUUID(), session);
+        } catch (Throwable failure) {
+            entryFailed("screen transfer", null, failure);
+        }
+    }
+
     /**
      * GF-WARNINGS r3: on the thread that made {@code token}, an adapter failure, skip or refusal, or a recording gap
      * was counted since then under the session adapter's own key (r4, review-02 MINOR-A: a count for another key
@@ -4741,6 +4862,25 @@ public final class UniversalContainerTracker {
         return true;
     }
 
+    /** The items that the player's shift-click on a result crafted into the block's own cells, or empty. */
+    private static OptionalLong craftKeptInTheTable(
+            ServerPlayer player, Session session, ActionToken token, CapturedActionState after,
+            ContainerTarget currentTarget, long adapterFailures) {
+        MenuResultProbe evidence = token.resultProbe;
+        if (evidence == null || evidence.repairCommit().isPresent() || token.clickType != ClickType.QUICK_MOVE
+                || session.adapter != STANDARD_PHYSICAL || token.commandDuringAction()
+                || player.isSpectator() || EventTrailEventHandler.isFakePlayer(player)) return OptionalLong.empty();
+        BackingContextKind kind = currentTarget.backingContextKind();
+        if (kind != BackingContextKind.WORLD_BLOCK && kind != BackingContextKind.COMPOUND_BLOCK) {
+            return OptionalLong.empty();
+        }
+        var craft = WorldGridCraft.classifyKept(evidence.result(), token.before.custody(), after.custody(),
+                token.before.device().slots(), after.device().slots(),
+                NamedMachineStores.partOfAResultUsesItAllUp(session.menu));
+        return craft.craft() && !adapterFailedSince(adapterFailures)
+                ? OptionalLong.of(craft.crafted()) : OptionalLong.empty();
+    }
+
     private static OptionalLong committedMenuResult(
             ServerPlayer player, Session session, ActionToken token, CapturedActionState after,
             PhysicalInventoryActionCorrelator.Result result, ContainerTarget currentTarget, Optional<ItemStack> toss,
@@ -4763,9 +4903,10 @@ public final class UniversalContainerTracker {
                 && !retainsRobitCraftEscrow(session, token, after, evidence)) {
             return OptionalLong.empty();
         }
-        // The Framing Table uses up what the whole shown stack costs even when only part of it fits.
+        // These tables use up what the whole shown stack costs even when only part of it fits.
         boolean partialQuickMove = session.isAdapterEntityMenu() && evidence.repairCommit().isEmpty()
-                || FramingTableScreen.isMenu(session.menu);
+                || FramingTableScreen.isMenu(session.menu)
+                || session.adapter == STANDARD_PHYSICAL && NamedMachineStores.partOfAResultUsesItAllUp(session.menu);
         WorldGridCraft.Result craft;
         if (token.clickType == ClickType.THROW) {
             // The drop key throws the whole shown result. ThrowClick already matched the toss to the shown item.
@@ -4775,6 +4916,10 @@ public final class UniversalContainerTracker {
         } else {
             craft = WorldGridCraft.classify(probe, token.before.custody(), after.custody(),
                     roleSnapshot(token.before.device()), roleSnapshot(after.device()), partialQuickMove);
+            if (!craft.craft() && token.clickType == ClickType.QUICK_MOVE && session.adapter == STANDARD_PHYSICAL
+                    && NamedMachineStores.shiftClickUsesNothingUp(session.menu)) {
+                craft = WorldGridCraft.classifyFreeQuickMove(probe, token.before.custody(), after.custody());
+            }
         }
         if (!craft.craft() || evidence.repairCommit().isPresent() && craft.crafted() != probe.countBefore()) {
             return OptionalLong.empty();

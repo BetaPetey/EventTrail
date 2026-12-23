@@ -1,7 +1,9 @@
 package io.github.betapetey.eventtrail.inventory.core;
 
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ResultSlot;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.inventory.TransientCraftingContainer;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
@@ -88,6 +90,12 @@ public final class NamedMachineStores {
     private static final String IE_GUI = "blusunrize.immersiveengineering.common.gui.";
     private static final String IE_SLOT = IE_GUI + "IESlot$";
     private static final String IE_BASE = IE_SLOT + "SlotItemHandlerIE";
+    private static final String IE_CIRCUIT_TABLE = IE_GUI + "CircuitTableMenu";
+    // Its crafting table keeps the ingredients in the block. The screen shows them in vanilla's own grid, with
+    // vanilla's own result cell beside it.
+    private static final String IE_CRAFTING_TABLE = IE_GUI + "CraftingTableMenu";
+    private static final String IE_CRAFTING_BLOCK =
+            "blusunrize.immersiveengineering.common.blocks.wooden.CraftingTableBlockEntity";
 
     static final NamedMachineStores KNOWN = new NamedMachineStores(List.of(
             new Store(List.of(TOOLBOX + "ToolboxInventory"), Set.of("insertItem", "setStackInSlot"), "blockEntity"),
@@ -110,6 +118,9 @@ public final class NamedMachineStores {
             new Cell(List.of(IE_GUI + "ClocheMenu$1", IE_SLOT + "NewOutput", IE_BASE), Set.of(),
                     InventorySlotRole.MACHINE_OUTPUT),
             new Cell(List.of(IE_SLOT + "ItemHandlerGhost", IE_BASE), Set.of(), InventorySlotRole.GHOST_FILTER),
+            new Cell(List.of(IE_SLOT + "Tagged", IE_BASE), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(IE_CIRCUIT_TABLE + "$1", IE_SLOT + "NewOutput", IE_BASE), Set.of(),
+                    InventorySlotRole.CRAFTING_OUTPUT),
             new Cell(List.of(DECORATION_BLOCK), Set.of(), InventorySlotRole.STORAGE),
             new Cell(List.of(DECORATION_STORAGE), Set.of(), InventorySlotRole.STORAGE),
             new Cell(List.of(DECORATION_RESULT), Set.of("remove"), InventorySlotRole.CRAFTING_OUTPUT),
@@ -169,9 +180,39 @@ public final class NamedMachineStores {
         }
     }
 
-    /** Whether a screen shows at least one listed slot, or is the screen of a named machine built from many blocks. */
+    /**
+     * The Circuit Table's shift-click hands over the finished board and uses nothing up: only the other ways of
+     * taking it reach the code of Immersive Engineering 12.4.2-194 that takes the parts.
+     */
+    public static boolean shiftClickUsesNothingUp(AbstractContainerMenu menu) {
+        return menu.getClass().getName().equals(IE_CIRCUIT_TABLE);
+    }
+
+    /** Immersive Engineering's crafting table uses a whole craft up even when only a part of the result fits. */
+    public static boolean partOfAResultUsesItAllUp(AbstractContainerMenu menu) {
+        return menu.getClass().getName().equals(IE_CRAFTING_TABLE);
+    }
+
+    /** Vanilla's grid at the one named block that puts its own list into it. */
+    static boolean isGridOfAKeptList(Object store, Object owner) {
+        return store.getClass() == TransientCraftingContainer.class && owner != null
+                && owner.getClass().getName().equals(IE_CRAFTING_BLOCK);
+    }
+
+    /** Vanilla's result cell, when its grid belongs to the screen of Immersive Engineering's crafting table. */
+    private static boolean isResultOfAKeptGrid(Slot slot) throws ReflectiveOperationException {
+        Object grid = OwnedBackingProof.readMachineMenuField(ResultSlot.class, "craftSlots", slot);
+        if (grid == null || grid.getClass() != TransientCraftingContainer.class) return false;
+        Object menu = OwnedBackingProof.readMachineMenuField(TransientCraftingContainer.class, "menu", grid);
+        return menu != null && menu.getClass().getName().equals(IE_CRAFTING_TABLE);
+    }
+
+    /**
+     * Whether a screen shows at least one listed slot, or is the screen of a drawer block or of a named machine built
+     * from many blocks.
+     */
     public static boolean isListedScreen(AbstractContainerMenu menu) {
-        if (MultiblockMachineStores.isListedMenu(menu)) return true;
+        if (MultiblockMachineStores.isListedMenu(menu) || DrawerScreen.isMenu(menu)) return true;
         try {
             for (Slot slot : menu.slots) {
                 if (KNOWN.role(slot) != null || TitaniumMachineStores.shows(slot)) return true;
@@ -210,6 +251,7 @@ public final class NamedMachineStores {
             }
             return null;
         }
+        if (type == ResultSlot.class) return isResultOfAKeptGrid(slot) ? InventorySlotRole.CRAFTING_OUTPUT : null;
         Class<?> base = slot instanceof SlotItemHandler ? SlotItemHandler.class : Slot.class;
         for (Cell cell : cells) {
             if (!matches(type, base, cell.chain())) continue;

@@ -16,8 +16,10 @@ import java.util.Set;
  *
  * <p>Titanium's machine base class keeps one list of the item stores a machine has, its bucket cells and upgrade cells
  * among them, and builds the machine's screen from that list. A store counts only when it is in the list of this very
- * machine, names this very machine as its owner, and is exactly one of Titanium's two store classes. Their overrides
- * repeat NeoForge's insert and extract on the store's own cells. Any other class or override is refused as before.</p>
+ * machine, names no other machine as its owner, and is exactly one of Titanium's two store classes. A store that comes
+ * in with Titanium's lock names an owner only when the mod sets one, which the Potion Brewer does not; the list then
+ * says whose it is. Their overrides repeat NeoForge's insert and extract on the store's own cells. Any other class or
+ * override is refused as before.</p>
  */
 final class TitaniumMachineStores {
     private static final String TITANIUM = "com.hrznstudio.titanium.";
@@ -63,7 +65,8 @@ final class TitaniumMachineStores {
         Class<?> type = store.getClass();
         if (!isStoreClass(type) || !NamedMachineStores.overridesOnly(type, WRITES)) return false;
         Class<?> base = type.getName().equals(STORE) ? type : type.getSuperclass();
-        return OwnedBackingProof.readMachineMenuField(base, "componentHarness", store) == machine;
+        Object named = OwnedBackingProof.readMachineMenuField(base, "componentHarness", store);
+        return named == null || named == machine;
     }
 
     private static boolean isStoreClass(Class<?> type) {
