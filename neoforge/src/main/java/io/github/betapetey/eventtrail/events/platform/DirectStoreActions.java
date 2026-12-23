@@ -2436,8 +2436,12 @@ public final class DirectStoreActions {
                 }
                 if (handlerAfter == null) return Refusal.UNREADABLE;
                 watch.drawersOut = handlerAfter.missing() - watch.handlerBefore.missing();
-                if (!DirectStoreSources.changed(watch.handlerBefore.contents(), handlerAfter.contents())) {
-                    if (!watch.held.isEmpty()) upgrades = watch.handlerBefore.upgradesGained(watch.held, handlerAfter);
+                boolean shownChanged = DirectStoreSources.changed(watch.handlerBefore.contents(), handlerAfter.contents());
+                // The creative vending upgrade itself changes the number of what the drawer already holds.
+                if (!watch.held.isEmpty() && (!shownChanged || DirectStoreSources.vendingUpgrade(watch.held))) {
+                    upgrades = watch.handlerBefore.upgradesGained(watch.held, handlerAfter);
+                }
+                if (!shownChanged) {
                     // An empty drawer pulled out or set back: only the block's own note that it is missing shows it.
                     if (upgrades == 0 && watch.drawersOut == 0 && !unseenMove(watch, handlerAfter, playerAfter)) {
                         handlerAfter = null;
@@ -2453,7 +2457,11 @@ public final class DirectStoreActions {
                     UniversalContainerTracker.reportUnattributableAction(null, "Item handler move during command");
                     return Refusal.BLOCK_CHANGED;
                 }
-                if (watch.foreignSeen) return Refusal.FOREIGN_ACTION;
+                if (watch.foreignSeen) {
+                    watch.commandGap = true;
+                    UniversalContainerTracker.reportUnattributableAction(null, "Item handler move during another player's action");
+                    return Refusal.FOREIGN_ACTION;
+                }
                 // Items moved, but not this block's own saved ones: they are another block's, as at a controller.
                 // An upgrade put into a linked barrel went to the whole group, which this block does not save either.
                 outcome = upgrades > 0 && !handlerAfter.linked() || watch.handlerBefore.ownItemsMoved(handlerAfter)

@@ -838,6 +838,7 @@ public final class NeoForgeItemDropAuditBridge {
         CannonBoatThrow boat = ACTIVE_CANNON_BOAT_THROW.get();
         if (boat != null) boat.returned(player, entity);
         NeoForgeItemPickupAuditBridge.observeCommandToss(entity);
+        NeoForgeItemPickupAuditBridge.observeBossGift(player, entity);
         finishRollingMillToss(player, entity);
         ActiveOperation operation = ACTIVE.get();
         var take = PlayerActionScopes.activeAmendmentsTake();

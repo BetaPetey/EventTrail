@@ -90,6 +90,7 @@ public final class EventTrailMod {
                 event -> GraveTakes.onServerStopped());
         io.github.betapetey.eventtrail.events.platform.PlayerActionScopes.register(NeoForge.EVENT_BUS);
         io.github.betapetey.eventtrail.events.platform.NeoForgeLaunchEvidence.register(NeoForge.EVENT_BUS);
+        io.github.betapetey.eventtrail.events.platform.NeoForgeItemPickupAuditBridge.register(NeoForge.EVENT_BUS);
         NeoForge.EVENT_BUS.register(EventTrailEventHandler.class);
         NeoForge.EVENT_BUS.register(InspectCommand.class);
     }

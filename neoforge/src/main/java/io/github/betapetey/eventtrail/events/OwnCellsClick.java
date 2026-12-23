@@ -33,10 +33,15 @@ final class OwnCellsClick {
     private final ItemStack result;
     /** Null for the screen's own button, where the storage may fill or empty the cells without a report. */
     private final ClickType click;
+    private final int slotIndex;
+    /** Set while a key is pressed over one of the cells that holds the same item as the key's own cell. */
+    private KeySwap swap;
     private final boolean inCommand = CommandPresence.inCommand();
 
-    OwnCellsClick(ServerPlayer player, AbstractContainerMenu menu, OwnCells cells, ItemStack result, ClickType click) {
+    OwnCellsClick(ServerPlayer player, AbstractContainerMenu menu, OwnCells cells, ItemStack result, int slotIndex,
+                  ClickType click) {
         this.cells = cells;
+        this.slotIndex = slotIndex;
         cells.cells().forEach(cell -> stored.add(cell.read().copy()));
         keeper = cells.keeper() == null ? null : cells.keeper().copy();
         for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
@@ -47,6 +52,13 @@ final class OwnCellsClick {
         cursor = menu.getCarried().copy();
         this.result = result.copy();
         this.click = click;
+    }
+
+    /** Tells which hotbar cell, or the off hand, a key press trades with. */
+    void pressed(ServerPlayer player, AbstractContainerMenu menu, int key) {
+        if (click != ClickType.SWAP) return;
+        KeySwap press = KeySwap.of(player, menu, slotIndex, key);
+        if (press != null && cells.cells().stream().anyMatch(cell -> press.isOver(cell.read()))) swap = press;
     }
 
     /**
@@ -61,9 +73,14 @@ final class OwnCellsClick {
             add(inCells, cells.cells().get(cell).read(), 1);
         }
         inCells.values().removeIf(count -> count == 0L);
-        if (inCells.isEmpty() && result.isEmpty()) return Optional.of(reported);
+        if (swap == null && inCells.isEmpty() && result.isEmpty()) return Optional.of(reported);
         Map<InventoryItemIdentity, Long> held = heldChange(player, menu, tossed);
-        if (inCells.isEmpty() && held.isEmpty()) return Optional.of(reported);
+        if (reported.isEmpty() && !commandRan && !inCommand && now.filter(cells::sameAs).isPresent()
+                && traded(inCells, held)) {
+            return Optional.of(List.of(new Transfer(TransactionDirection.DEPOSIT, swap.item(), swap.put()),
+                    take(swap.item(), swap.took())));
+        }
+        if (inCells.isEmpty() && (held.isEmpty() || result.isEmpty())) return Optional.of(reported);
 
         if (commandRan || inCommand || now.filter(cells::sameAs).isEmpty()) return Optional.empty();
         // Carried cells live in their item's own data. If that did not change, the screen writes to an item that is gone.
@@ -72,6 +89,20 @@ final class OwnCellsClick {
             return Optional.empty();
         }
         return result.isEmpty() ? moved(reported, inCells, held) : crafted(reported, inCells, held);
+    }
+
+    /**
+     * Whether a key's stack and the pressed cell's stack of the same item changed places, and nothing else moved. The cells
+     * and the player's items then show only the difference, or no change for stacks of one size.
+     */
+    private boolean traded(Map<InventoryItemIdentity, Long> inCells, Map<InventoryItemIdentity, Long> held) {
+        if (swap == null || !swap.traded()) return false;
+        long more = swap.put() - swap.took();
+        // Carried cells: their item must still be there, and must have changed with them.
+        if (keeper != null && (cells.keeper().isEmpty()
+                || more != 0L && ItemStack.isSameItemSameComponents(keeper, cells.keeper()))) return false;
+        return inCells.equals(more == 0L ? Map.of() : Map.of(swap.item(), more))
+                && held.equals(more == 0L ? Map.of() : Map.of(swap.item(), -more));
     }
 
     private Optional<List<Transfer>> moved(List<Transfer> reported, Map<InventoryItemIdentity, Long> inCells,

@@ -19,6 +19,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidenc
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
 import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
+import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -31,6 +32,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Records stock withdrawals during the synchronous lifetime of a Create order packet. */
@@ -51,6 +53,15 @@ public final class CreateLogisticsActions {
 
     static void order(ServerPlayer player, boolean encodeRequester, Supplier<List<ItemStack>> requested,
             Runnable original) {
+        order(player, encodeRequester, requested, original, null);
+    }
+
+    /**
+     * With {@code held}, nothing is written on return: the caller gets the order's rows to be, to publish only once
+     * its own checks pass. The rows are null when a store that lost goods cannot be named any more.
+     */
+    static void order(ServerPlayer player, boolean encodeRequester, Supplier<List<ItemStack>> requested,
+            Runnable original, Consumer<Supplier<List<InventoryTransactionEvidence>>> held) {
         Packet prior = CURRENT.get();
         Order order = null;
         try {
@@ -73,7 +84,12 @@ public final class CreateLogisticsActions {
         } finally {
             if (prior == null) CURRENT.remove(); else CURRENT.set(prior);
         }
-        if (order != null) write(order);
+        if (order == null) return;
+        if (held == null) write(order);
+        else {
+            Order done = order;
+            held.accept(() -> evidence(done, true));
+        }
     }
 
     public static void packagerPass(PackagerBlockEntity packager, List<?> requests, Runnable original) {
@@ -180,8 +196,8 @@ public final class CreateLogisticsActions {
         BlockEntity owner = level.getBlockEntity(pos);
         if (owner == null) return null;
         String dimension = level.dimension().location().toString();
-        String label = level.getBlockState(pos).getBlock().getName().getString();
-        if (label.isBlank()) label = AdapterKey.CREATE.displayName();
+        String label = DisplayNameResolver.blockDisplayName(level.getBlockState(pos).getBlock());
+        if (label == null || label.isBlank()) label = AdapterKey.CREATE.displayName();
         String key = dimension + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + "|create-stock-order";
         ContainerTarget nativeTarget = ContainerTarget.block(dimension, pos, label, BackingContextKind.WORLD_BLOCK, key);
         return PhysicalContainerLocationBinding.capture(level, nativeTarget, List.of(owner), () -> true)
@@ -196,19 +212,8 @@ public final class CreateLogisticsActions {
             EventTrailManager manager = EventTrailManager.getInstance();
             if (!manager.admitCapture()) return;
             var rows = new ArrayList<AuditRecord>();
-            long sequence = 0;
-            for (Withdrawal withdrawal : order.withdrawals.values()) {
-                ContainerTarget target = withdrawal.store().binding().currentTarget().orElse(null);
-                if (target == null) continue;
-                for (int kind = 0; kind < order.kinds.size(); kind++) {
-                    long amount = withdrawal.amounts()[kind];
-                    if (amount <= 0) continue;
-                    var evidence = new InventoryTransactionEvidence(order.when, player.getUUID(),
-                            player.getGameProfile().getName(), false, order.id, ++sequence, DIRECTION,
-                            InventoryItemIdentity.of(order.kinds.get(kind)), amount, target, PROVIDER,
-                            EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
-                    rows.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite()));
-                }
+            for (InventoryTransactionEvidence evidence : evidence(order, false)) {
+                rows.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite()));
             }
             if (!rows.isEmpty() && !ActionRecordBatch.collect(manager::tryLogAll, batch -> batch.addAll(rows))) {
                 failed("write", new IllegalStateException("Create stock order withdrawal batch was refused"));
@@ -216,6 +221,29 @@ public final class CreateLogisticsActions {
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             failed("write", failure);
         }
+    }
+
+    /** One withdrawal per store and kind. {@code whole}: null instead of leaving out a store that cannot be named. */
+    private static List<InventoryTransactionEvidence> evidence(Order order, boolean whole) {
+        ServerPlayer player = order.player;
+        var rows = new ArrayList<InventoryTransactionEvidence>();
+        long sequence = 0;
+        for (Withdrawal withdrawal : order.withdrawals.values()) {
+            ContainerTarget target = withdrawal.store().binding().currentTarget().orElse(null);
+            if (target == null) {
+                if (whole) return null;
+                continue;
+            }
+            for (int kind = 0; kind < order.kinds.size(); kind++) {
+                long amount = withdrawal.amounts()[kind];
+                if (amount <= 0) continue;
+                rows.add(new InventoryTransactionEvidence(order.when, player.getUUID(),
+                        player.getGameProfile().getName(), false, order.id, ++sequence, DIRECTION,
+                        InventoryItemIdentity.of(order.kinds.get(kind)), amount, target, PROVIDER,
+                        EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE));
+            }
+        }
+        return rows;
     }
 
     private static void failed(String site, Throwable failure) {

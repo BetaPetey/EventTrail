@@ -186,6 +186,8 @@ public final class HookCatalog {
                 "create.CreateOrderRequestMixin",
                 "create.CreateToolboxEquipMixin",
                 "create.CreateToolboxDisposeMixin",
+                "create.CreateToolboxDeliveryMixin",
+                "create.CreateShopCheckoutMixin",
                 "create.CreateTableClothUseMixin");
         one(rows, AdapterKey.CREATE_ADDITION, "createaddition.CreateAdditionRollingMillReturnMixin");
         one(rows, SOPHISTICATED_STORAGE_CREATE,

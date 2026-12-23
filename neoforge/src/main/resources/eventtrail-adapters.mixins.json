@@ -103,6 +103,8 @@
     "create.CreateOrderRequestMixin",
     "create.CreateToolboxEquipMixin",
     "create.CreateToolboxDisposeMixin",
+    "create.CreateToolboxDeliveryMixin",
+    "create.CreateShopCheckoutMixin",
     "create.CreateTableClothUseMixin",
     "create.SophisticatedMountedMenuCarrierMixin",
     "create.SophisticatedMountedOpenPacketMixin",

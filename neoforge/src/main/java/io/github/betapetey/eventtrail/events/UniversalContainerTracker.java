@@ -2632,7 +2632,9 @@ public final class UniversalContainerTracker {
                 || token.commandAtCapture || CommandPresence.inCommand()
                 || CommandEntryCount.count() != token.commandEntriesMark) return false;
         try {
-            var gained = token.guessedOutputs.stream().filter(output -> output.gained(transfer.item()) > 0L).toList();
+            // The cell of a proven trade got the player's stack, also where it now holds no more than before.
+            var gained = token.guessedOutputs.stream().filter(output -> output.slot() == token.tradedCell
+                    || output.gained(transfer.item()) > 0L).toList();
             return !gained.isEmpty() && gained.stream().allMatch(output -> output.accepted().contains(transfer.item()));
         } catch (IllegalArgumentException unidentified) {
             return false;
@@ -2756,7 +2758,7 @@ public final class UniversalContainerTracker {
             Slot slot = menu.getSlot(slotIndex);
             if (session.adapter.isWorldGridCraftOutput(context, slotIndex, slot)) result = slot.getItem();
         }
-        return new OwnCellsClick(player, menu, cells.orElseThrow(), result, clickType);
+        return new OwnCellsClick(player, menu, cells.orElseThrow(), result, slotIndex, clickType);
     }
 
     /**
@@ -2946,16 +2948,19 @@ public final class UniversalContainerTracker {
     }
 
     /**
-     * Captures the selected hotbar or offhand cell or opens the native throw receipt for this click.
-     * Only a proven two-cell Cannon Boat session may use either form of evidence.
+     * What a click needs its button for: in every screen, the hotbar or off-hand cell that a key press trades with; and
+     * for a proven two-cell Cannon Boat session, the native throw receipt.
      */
     public static void beginCannonBoatClick(ActionToken token, int button) {
-        // A click in the player's own inventory has no session, and so no boat.
+        // A click in the player's own inventory has no session, and so no store.
         if (token == null || token.session == null) return;
         try {
-            if (!token.session.isCannonBoat()) return;
-            if (token.clickType == ClickType.SWAP) {
-                token.cannonBoatSwap = CannonBoatSwap.capture(token, button);
+            if (token.ownCells != null) {
+                token.ownCells.pressed(token.player, token.session.menu, button);
+            } else if (token.clickType == ClickType.SWAP) {
+                if (token.clickedRole.isRealDeviceCustody()) {
+                    token.keySwap = KeySwap.of(token.player, token.session.menu, token.clickedSlotIndex, button);
+                }
             } else if (token.isCannonBoatThrow() && (button == 0 || button == 1)) {
                 token.cannonBoatThrow = NeoForgeItemDropAuditBridge.beginCannonBoatThrow(
                         token.player, token.session.menu, token.clickedSlotIndex, button);
@@ -3400,16 +3405,16 @@ public final class UniversalContainerTracker {
 
                 var provenTransition = acceptedTransition;
                 var provenFilterMove = filterMove;
+                var traded = tradedStacks(token, roleResult.transfers());
+                if (traded.isPresent()) token.tradedCell = token.keySwap.slot();
+                var transfers = traded.orElse(roleResult.transfers());
                 // A pattern put into another Autocrafter resolves no transfer of the screen, but is two rows.
                 var patternMoves = session.patternMoves == null
                         ? Optional.of(new AutocrafterPatternMoves.Settled(List.of(), false))
                         : session.patternMoves.settle(token.before.device().slots(), after.device().slots(),
-                                roleResult.transfers(), session.cursorEscrow, result.nextEscrow());
-                var transfers = roleResult.transfers();
-                if (token.cannonBoatSwap != null && overrideProof.isEmpty() && provenTransition == null
-                        && result.nextEscrow().isEmpty() && roleResult.nextEscrow().isEmpty()) {
-                    transfers = token.cannonBoatSwap.fullExchange(token, after).orElse(transfers);
-                }
+                                roleResult.transfers(), session.cursorEscrow, result.nextEscrow())
+                                .map(settled -> traded.isEmpty() ? settled : session.patternMoves.traded(
+                                        settled, token.clickedSlotIndex, token.keySwap));
                 boolean unprovedCannonBoatThrow = token.isCannonBoatThrow()
                         && (!roleResult.transfers().isEmpty()
                         || !result.nextEscrow().equals(session.cursorEscrow)
@@ -4905,64 +4910,32 @@ public final class UniversalContainerTracker {
     }
 
     /**
-     * An unequal exchange of equal-component stacks looks like a single net movement in the custody totals.
-     * Preserve both legs only when the native button's player cell and selected cannon cell trade whole stacks.
+     * The rows of a click in which a key's stack and the clicked cell's stack of the same item changed places: the put
+     * and the take in full, where {@code totals} have only the difference. Empty when that is not proven, or when the
+     * totals show another difference, so that something else moved too.
      */
-    private record CannonBoatSwap(int playerCell, List<ItemStack> inventoryBefore) {
-        private static CannonBoatSwap capture(ActionToken token, int button) {
-            int selected = token.clickedSlotIndex;
-            if (((button < 0 || button > 8) && button != 40) || selected < 0 || selected > 1
-                    || !token.clickedRole.isRealDeviceCustody() || !token.before.custody().cursor().isEmpty()
-                    || token.session.cursorEscrow.isPresent() || token.session.cursorRoleEscrow.isPresent()) {
-                return null;
+    private static Optional<List<PhysicalInventoryRoleResolver.RoleTransfer>> tradedStacks(
+            ActionToken token, List<PhysicalInventoryRoleResolver.RoleTransfer> totals) {
+        KeySwap swap = token.keySwap;
+        // Stacks of one size leave the totals as they were. A command in the click could have done that by itself.
+        if (swap == null || swap.put() == swap.took() && token.commandDuringAction()
+                || !swap.traded()) return Optional.empty();
+        InventoryItemIdentity item = swap.item();
+        List<PhysicalInventoryRoleResolver.RoleTransfer> rows = new ArrayList<>();
+        long difference = 0L;
+        for (var transfer : totals) {
+            if (!transfer.item().equals(item)) {
+                rows.add(transfer);
+                continue;
             }
-            var cells = token.before.device().slots();
-            if (cells.size() != 2) return null;
-            var cannon = cells.get(selected);
-            Inventory inventory = token.player.getInventory();
-            ItemStack stack = inventory.getItem(button);
-            if (stack.isEmpty() || stack.getCount() == cannon.count()
-                    || cannon.item().filter(InventoryItemIdentity.of(stack)::equals).isEmpty()) return null;
-
-            List<ItemStack> contents = new ArrayList<>(inventory.getContainerSize());
-            for (int cell = 0; cell < inventory.getContainerSize(); cell++) {
-                contents.add(inventory.getItem(cell).copy());
-            }
-            return new CannonBoatSwap(button, contents);
+            difference += transfer.direction() == TransactionDirection.DEPOSIT ? transfer.quantity() : -transfer.quantity();
         }
-
-        private Optional<List<PhysicalInventoryRoleResolver.RoleTransfer>> fullExchange(
-                ActionToken token, CapturedActionState after) {
-            if (!after.custody().cursor().isEmpty()) return Optional.empty();
-            var oldCells = token.before.device().slots();
-            var newCells = after.device().slots();
-            int selected = token.clickedSlotIndex;
-            if (newCells.size() != 2 || !oldCells.get(1 - selected).equals(newCells.get(1 - selected))) {
-                return Optional.empty();
-            }
-            var before = oldCells.get(selected);
-            var current = newCells.get(selected);
-            ItemStack playerStack = inventoryBefore.get(playerCell);
-            if (current.backingSlotIndex() != before.backingSlotIndex() || current.role() != before.role()
-                    || !current.item().equals(before.item()) || current.count() != playerStack.getCount()) {
-                return Optional.empty();
-            }
-            Inventory inventory = token.player.getInventory();
-            if (inventory.getContainerSize() != inventoryBefore.size()) return Optional.empty();
-            for (int cell = 0; cell < inventoryBefore.size(); cell++) {
-                ItemStack expected = cell == playerCell
-                        ? before.item().orElseThrow().stackWithCount(before.count()) : inventoryBefore.get(cell);
-                if (!ItemStack.matches(expected, inventory.getItem(cell))) return Optional.empty();
-            }
-
-            var item = before.item().orElseThrow();
-            var role = token.clickedRole;
-            return Optional.of(List.of(
-                    new PhysicalInventoryRoleResolver.RoleTransfer(
-                            TransactionDirection.DEPOSIT, item, playerStack.getCount(), role),
-                    new PhysicalInventoryRoleResolver.RoleTransfer(
-                            TransactionDirection.WITHDRAWAL, item, before.count(), role)));
-        }
+        if (difference != swap.put() - swap.took()) return Optional.empty();
+        rows.add(new PhysicalInventoryRoleResolver.RoleTransfer(
+                TransactionDirection.DEPOSIT, item, swap.put(), token.clickedRole));
+        rows.add(new PhysicalInventoryRoleResolver.RoleTransfer(
+                TransactionDirection.WITHDRAWAL, item, swap.took(), token.clickedRole));
+        return Optional.of(rows);
     }
 
     /** Reconciles only the committed native toss and the matching selected-cell loss. */
@@ -7343,7 +7316,10 @@ public final class UniversalContainerTracker {
         private final ItemStack draconiumShiftSource;
         private final ScannerDragState scannerDragState;
         private final ScannerDragReceipt scannerDragReceipt;
-        private CannonBoatSwap cannonBoatSwap;
+        /** Set while a key is pressed over a real cell that holds the same item as the key's own cell. */
+        private KeySwap keySwap;
+        /** The clicked cell, once that press is proven to have traded the two stacks. */
+        private Slot tradedCell;
         private NeoForgeItemDropAuditBridge.CannonBoatThrow cannonBoatThrow;
         private int cannonBoatThrowButton;
         private boolean cannonBoatClickEnded;
@@ -7476,7 +7452,7 @@ public final class UniversalContainerTracker {
         private Optional<NeoForgeItemDropAuditBridge.CannonBoatToss> endCannonBoatThrow(boolean succeeded) {
             var proof = cannonBoatThrow;
             cannonBoatThrow = null;
-            if (isCannonBoatThrow() || cannonBoatSwap != null) cannonBoatClickEnded = true;
+            if (isCannonBoatThrow() || keySwap != null) cannonBoatClickEnded = true;
             return NeoForgeItemDropAuditBridge.finishCannonBoatThrow(proof, succeeded);
         }
 
@@ -7649,7 +7625,8 @@ public final class UniversalContainerTracker {
                     || (adapter == STANDARD_PHYSICAL && physicalBacking != null && physicalLocation != null
                             && DraconicOwnedMachines.isListedMenu(menu))
                     || (adapter == STANDARD_PHYSICAL && WholeMenuPhysicalTargetResolver.isXnetControllerMenu(menu))
-                    || (adapter == STANDARD_PHYSICAL && physicalBacking != null && NamedMachineStores.isListedScreen(menu))
+                    || (adapter == STANDARD_PHYSICAL && physicalBacking != null
+                            && (NamedMachineStores.isListedScreen(menu) || OwnedBackingProof.readsOwnList(physicalBacking)))
                     || adapterKey(adapter) == AdapterKey.FRAMED_BLOCKS
                     || (adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isReliquaryBeltMenu(menu))
                     || isMcJtyInfuser();

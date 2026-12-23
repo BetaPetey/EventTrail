@@ -83,6 +83,12 @@ public final class NamedMachineStores {
     private static final String DECORATION_STORAGE = DECORATION + "common.gui.DecorationTableMenu$1";
     private static final String DECORATION_RESULT = DECORATION + "common.gui.DecorationTableMenu$3";
 
+    // Immersive Engineering: its slots only ask what may go in or out. The Garden Cloche's answer for one cell
+    // depends on the cell next to it, so what a cell is for can't be read from what it accepts.
+    private static final String IE_GUI = "blusunrize.immersiveengineering.common.gui.";
+    private static final String IE_SLOT = IE_GUI + "IESlot$";
+    private static final String IE_BASE = IE_SLOT + "SlotItemHandlerIE";
+
     static final NamedMachineStores KNOWN = new NamedMachineStores(List.of(
             new Store(List.of(TOOLBOX + "ToolboxInventory"), Set.of("insertItem", "setStackInSlot"), "blockEntity"),
             new Store(List.of(AA + "tile.TileEntityInventoryBase$TileStackHandler", AA + "util.ItemStackHandlerAA"),
@@ -95,6 +101,15 @@ public final class NamedMachineStores {
             new Store(List.of(GADGETS + "customhandler.TemplateManagerHandler"), Set.of("insertItem"), "blockEntity")
     ), List.of(
             new Cell(List.of(TOOLBOX + "ToolboxSlot"), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(IE_SLOT + "Cloche", IE_BASE), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(IE_SLOT + "LogicCircuit", IE_BASE), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(IE_SLOT + "ContainerCallback", IE_BASE), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(IE_GUI + "TurretMenu$GunTurretMenu$1", IE_SLOT + "Bullet", IE_BASE), Set.of(),
+                    InventorySlotRole.STORAGE),
+            new Cell(List.of(IE_SLOT + "NewOutput", IE_BASE), Set.of(), InventorySlotRole.MACHINE_OUTPUT),
+            new Cell(List.of(IE_GUI + "ClocheMenu$1", IE_SLOT + "NewOutput", IE_BASE), Set.of(),
+                    InventorySlotRole.MACHINE_OUTPUT),
+            new Cell(List.of(IE_SLOT + "ItemHandlerGhost", IE_BASE), Set.of(), InventorySlotRole.GHOST_FILTER),
             new Cell(List.of(DECORATION_BLOCK), Set.of(), InventorySlotRole.STORAGE),
             new Cell(List.of(DECORATION_STORAGE), Set.of(), InventorySlotRole.STORAGE),
             new Cell(List.of(DECORATION_RESULT), Set.of("remove"), InventorySlotRole.CRAFTING_OUTPUT),

@@ -107,6 +107,16 @@ public final class BalancedTransferWriter {
                              List<ContainerTarget> targets, String provider) {
         EventTrailManager manager = EventTrailManager.getInstance();
         if (actionId <= 0 || !manager.admitCapture()) return;
+        List<InventoryTransactionEvidence> evidence =
+                evidence(player, when, actionId, sequence, moves, targets, provider);
+        if (evidence.isEmpty()) return;
+        UniversalContainerTracker.publishAction(evidence, true, ContainerTransactionRecordingPolicy::enabled,
+                manager.canAcceptAuditWrite(), manager::tryLogAll);
+    }
+
+    /** {@link #write}'s rows to be, for a caller that publishes them in one action with rows of its own. */
+    public static List<InventoryTransactionEvidence> evidence(ServerPlayer player, long when, long actionId,
+            long sequence, Moves moves, List<ContainerTarget> targets, String provider) {
         List<InventoryTransactionEvidence> evidence = new ArrayList<>();
         moves.moved().forEach((item, change) -> {
             for (TransactionDirection direction : new TransactionDirection[] {
@@ -122,8 +132,6 @@ public final class BalancedTransferWriter {
                 }
             }
         });
-        if (evidence.isEmpty()) return;
-        UniversalContainerTracker.publishAction(evidence, true, ContainerTransactionRecordingPolicy::enabled,
-                manager.canAcceptAuditWrite(), manager::tryLogAll);
+        return evidence;
     }
 }

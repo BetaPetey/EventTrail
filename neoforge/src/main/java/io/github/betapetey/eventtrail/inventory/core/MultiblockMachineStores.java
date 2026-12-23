@@ -53,6 +53,10 @@ final class MultiblockMachineStores {
     private static final String RULED_STORE = IE + "common.util.inventory.SlotwiseItemHandler";
     private static final int PLAYER_CELLS = 36;
 
+    /** Blocks that stand on each other and keep their items in the lowest one. */
+    private static final Set<String> TALL_BLOCKS = Set.of(IE + "common.blocks.metal.ClocheBlockEntity",
+            IE + "common.blocks.metal.TurretGunBlockEntity");
+
     /** {@code shown} counts the cells on the screen: always the first ones, in order. */
     record Machine(Set<String> states, int cells, int shown) {
         Machine(String state, int cells) { this(Set.of(state), cells, cells); }
@@ -118,6 +122,18 @@ final class MultiblockMachineStores {
         var description = new MenuPhysicalBacking.Description(clicked, List.of(backing), declared, true);
         return Optional.of(new Described(new WholeMenuPhysicalTargetResolver.OwnedMenu(description, cells),
                 master.getBlockPos().immutable()));
+    }
+
+    /** The block that keeps the clicked block's items: itself, or the lowest of a tall one. Null when that is gone. */
+    static BlockEntity keeper(BlockEntity clicked, Level level) throws ReflectiveOperationException {
+        if (!TALL_BLOCKS.contains(clicked.getClass().getName())) return clicked;
+        Object lowest = clicked.getClass().getMethod("getGuiMaster").invoke(clicked);
+        if (lowest == clicked) return clicked;
+        if (!(lowest instanceof BlockEntity block) || block.getClass() != clicked.getClass()) return null;
+        BlockPos pos = block.getBlockPos();
+        return level.hasChunkAt(pos)
+                && WholeMenuPhysicalTargetResolver.isCurrentMember(block, level, pos, level.getBlockEntity(pos))
+                ? block : null;
     }
 
     /** The helper of the master this block belongs to right now, or null when the machine is not whole. */

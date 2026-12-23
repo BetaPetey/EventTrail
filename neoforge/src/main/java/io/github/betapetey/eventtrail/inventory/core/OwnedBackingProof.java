@@ -1,5 +1,6 @@
 package io.github.betapetey.eventtrail.inventory.core;
 
+import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBacking;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.NonNullList;
 import net.minecraft.world.Container;
@@ -703,7 +704,7 @@ public final class OwnedBackingProof {
             Object contents;
             boolean moduleStore = securityCraftModules && SecurityCraftOwnedScreens.knownModuleStore(value, owner);
             boolean conduitStore = machineShape == null && EnderIoConduitStore.isKeptBy(value, owner);
-            if (!moduleStore && !conduitStore && !held.containsKey(value)) throw new Rejected(Refusal.NO_OWNER_FIELD);
+            if (!moduleStore && !conduitStore && !held.containsKey(value)) return ownListLeaf(value);
             if (value == bodyArmor) {
                 if (!(owner instanceof AbstractHorse horse) || horse.getBodyArmorAccess() != bodyArmor
                         || bodyArmor.getContainerSize() != 1) throw new Rejected(Refusal.UNKNOWN_STORE);
@@ -794,6 +795,40 @@ public final class OwnedBackingProof {
             var leaf = new Leaf(value, kind, size, owner, contents);
             registerLeaf(leaf);
             return leaf;
+        }
+
+        /**
+         * NeoForge's own store, laid over a list the block keeps its items in. Some screens make such a store each
+         * time they open. The store is then nobody's field, but each of its cells is a cell of the block's own list.
+         */
+        private Leaf ownListLeaf(Object value) throws ReflectiveOperationException, Rejected {
+            if (value.getClass() != ItemStackHandler.class || entityContainer != null || kitchen != null
+                    || machineShape != null || securityCraftModules || !(owner instanceof BlockEntity block)
+                    || !(readField(ItemStackHandler.class, "stacks", value) instanceof NonNullList<?> list)
+                    || list.getClass() != NonNullList.class || !holdsList(block, list)) {
+                throw new Rejected(Refusal.NO_OWNER_FIELD);
+            }
+            if (list.isEmpty() || list.size() > MAX_CELLS) throw new Rejected(Refusal.LIMIT);
+            var leaf = new Leaf(list, Kind.HANDLER, list.size(), owner, list, cell -> (ItemStack) list.get(cell));
+            registerLeaf(leaf);
+            return leaf;
+        }
+
+        private boolean holdsList(BlockEntity block, NonNullList<?> list) throws Rejected {
+            int fields = 0;
+            for (Class<?> at = block.getClass(); at != BlockEntity.class; at = at.getSuperclass()) {
+                for (Field field : at.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers()) || field.getType() != NonNullList.class) continue;
+                    if (++fields > MAX_FIELDS) throw new Rejected(Refusal.LIMIT);
+                    if (!field.trySetAccessible()) throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+                    try {
+                        if (fieldReader.read(field, block) == list) return true;
+                    } catch (IllegalAccessException inaccessible) {
+                        throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+                    }
+                }
+            }
+            return false;
         }
 
         private void registerLeaf(Leaf leaf) throws Rejected {
@@ -903,6 +938,12 @@ public final class OwnedBackingProof {
         } catch (Rejected inaccessible) {
             throw new IllegalAccessException(type.getName() + "." + name);
         }
+    }
+
+    /** Whether a proven screen reads a block's own list through a store that was made for the screen. */
+    public static boolean readsOwnList(MenuPhysicalBacking backing) {
+        return backing.slots().stream().anyMatch(slot -> slot.access()
+                .filter(access -> access.backingIdentity() instanceof NonNullList).isPresent());
     }
 
     static boolean isLive(BlockEntity owner) {

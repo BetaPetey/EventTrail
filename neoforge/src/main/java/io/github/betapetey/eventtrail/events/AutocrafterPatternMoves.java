@@ -115,6 +115,20 @@ final class AutocrafterPatternMoves {
     }
 
     /**
+     * The same click when a key's patterns and this cell's equal ones changed places: a put and a take in full at the
+     * cell's Autocrafter, instead of their difference.
+     */
+    Settled traded(Settled settled, int cell, KeySwap swap) {
+        var block = locate.apply(cellOwners.get(cell)).orElse(null);
+        if (block == null) return new Settled(settled.moves(), true);
+        var moves = new ArrayList<>(settled.moves());
+        moves.removeIf(move -> move.item().equals(swap.item()));
+        moves.add(new Move(TransactionDirection.DEPOSIT, swap.item(), swap.put(), block));
+        moves.add(new Move(TransactionDirection.WITHDRAWAL, swap.item(), swap.took(), block));
+        return new Settled(List.copyOf(moves), settled.unnamed());
+    }
+
+    /**
      * The takes of the patterns still on the cursor when they become the player's without another cell click. Empty
      * when they do not account for {@code quantity} or none of them came from an Autocrafter that can be named.
      */

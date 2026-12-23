@@ -325,6 +325,15 @@ public final class WholeMenuPhysicalTargetResolver {
             if (OwnedBackingProof.hasNamedType(menu.getClass(), FORGEENDERTECH_CONTAINER)) {
                 return Optional.empty();
             }
+            BlockEntity keeper = MultiblockMachineStores.keeper(owner, level);
+            if (keeper == null) return Optional.empty();
+            if (keeper != owner) {
+                BlockPos at = position.immutable();
+                return describeOwned(menu, playerInventory, keeper, OwnedBackingProof.blockProof(keeper, failureReporter),
+                        null, null, null, false, false, false)
+                        .map(owned -> new ResolvedTarget(null, List.of(owner), List.of(at), at,
+                                blockKey(level, keeper.getBlockPos()), BackingContextKind.WORLD_BLOCK, owned));
+            }
             Optional<OwnedMenu> described;
             if (isCookingForBlockheadsMenu(menu)) {
                 return resolveKitchen(menu, playerInventory, level, position, owner, failureReporter);

@@ -388,6 +388,11 @@ final class DirectStoreSources {
 
     /** Storage Drawers' creative upgrade: the drawer always shows the same huge number, whatever goes in or out. */
     private static final String VENDING_UPGRADE = "storagedrawers:creative_vending_upgrade";
+
+    static boolean vendingUpgrade(ItemStack stack) {
+        return InventoryItemIdentity.of(stack).registryId().equals(VENDING_UPGRADE);
+    }
+
     /** That one, and those that let a full drawer or barrel swallow more of what it holds. */
     private static final Set<String> ENDLESS_UPGRADES = Set.of(VENDING_UPGRADE, "storagedrawers:void_upgrade",
             "sophisticatedstorage:void_upgrade", "sophisticatedstorage:advanced_void_upgrade");

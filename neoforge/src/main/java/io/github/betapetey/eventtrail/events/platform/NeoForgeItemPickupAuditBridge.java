@@ -11,6 +11,7 @@ import io.github.betapetey.eventtrail.events.evidence.ItemPickupEvidenceVerifier
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -19,6 +20,9 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.neoforged.bus.api.EventPriority;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.event.entity.player.AdvancementEvent.AdvancementEarnEvent;
 import net.neoforged.neoforge.event.entity.player.ItemEntityPickupEvent;
 import net.neoforged.neoforge.items.IItemHandler;
 import org.apache.logging.log4j.LogManager;
@@ -52,6 +56,16 @@ public final class NeoForgeItemPickupAuditBridge {
      * It is saved with the entity, so a restart, an unloaded chunk and a portal keep it.
      */
     private static final String COMMAND_TOSSED = "eventtrail:command_tossed";
+    private static final ResourceLocation ALL_BOSSES = ResourceLocation.parse("cataclysm:kill_all_bosses");
+    private static final ResourceLocation BOSS_DISC =
+            ResourceLocation.parse("cataclysm:music_disc_the_cataclysmfarer");
+    /** The mark on Cataclysm's fallen gift: the id of the player who earned it. Saved with the entity. */
+    private static final String BOSS_GIFT = "eventtrail:boss_gift";
+    private static final ThreadLocal<BossEarner> BOSS_EARNER = new ThreadLocal<>();
+
+    /** Who is earning {@link #ALL_BOSSES} right now, and in which tick, in case a failing listener hides the end. */
+    private record BossEarner(ServerPlayer player, int tick) {
+    }
 
     private NeoForgeItemPickupAuditBridge() {
     }
@@ -88,6 +102,10 @@ public final class NeoForgeItemPickupAuditBridge {
     public static void pilesMerged(ItemEntity pile, ItemEntity joined) {
         try {
             if (commandTossed(pile) && !commandTossed(joined)) pile.getPersistentData().remove(COMMAND_TOSSED);
+            String gift = pile.getPersistentData().getString(BOSS_GIFT);
+            if (!gift.equals(joined.getPersistentData().getString(BOSS_GIFT))) {
+                pile.getPersistentData().remove(BOSS_GIFT);
+            }
         } catch (RuntimeException | LinkageError failure) {
             logFailure("merge a command's item toss", failure);
         }
@@ -100,6 +118,45 @@ public final class NeoForgeItemPickupAuditBridge {
      */
     static boolean isCommandDelivery(boolean tossedByCommand, UUID target, UUID picker) {
         return tossedByCommand && target != null && target.equals(picker);
+    }
+
+    /** Opens and ends {@link #BOSS_EARNER}: the first and the last to hear that a player earned an advancement. */
+    public static void register(IEventBus bus) {
+        bus.addListener(EventPriority.HIGHEST, false, AdvancementEarnEvent.class, event -> {
+            BOSS_EARNER.remove();
+            if (ALL_BOSSES.equals(event.getAdvancement().id()) && event.getEntity() instanceof ServerPlayer player) {
+                BOSS_EARNER.set(new BossEarner(player, player.server.getTickCount()));
+            }
+        });
+        bus.addListener(EventPriority.LOWEST, false, AdvancementEarnEvent.class, event -> BOSS_EARNER.remove());
+    }
+
+    /**
+     * The Owner, 10:59 AM 12-14: Cataclysm's gift for killing every boss counts as /give for the player who earned it. With
+     * a full inventory the mod lets the disc fall through the player's own drop, so that one toss is marked, inside the
+     * event only, and that player's own pickup of it writes no row. Anyone else's pickup does. Never throws.
+     */
+    static void observeBossGift(Player player, ItemEntity entity) {
+        try {
+            BossEarner earner = BOSS_EARNER.get();
+            if (earner == null || entity == null || player != earner.player
+                    || earner.player.server.getTickCount() != earner.tick
+                    || !isOneBossDisc(entity.getItem())) return;
+            BOSS_EARNER.remove(); // the gift is one disc
+            entity.getPersistentData().putString(BOSS_GIFT, player.getUUID().toString());
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("mark Cataclysm's fallen gift", failure);
+        }
+    }
+
+    /** The mark stays on the entity when a function changes the item in it, so the item must still be the one disc. */
+    private static boolean isBossGift(ItemEntity entity, Player picker) {
+        return entity.getPersistentData().getString(BOSS_GIFT).equals(picker.getUUID().toString())
+                && isOneBossDisc(entity.getItem());
+    }
+
+    private static boolean isOneBossDisc(ItemStack stack) {
+        return stack.getCount() == 1 && BOSS_DISC.equals(BuiltInRegistries.ITEM.getKey(stack.getItem()));
     }
 
     /** Observes only Quark's native call to ItemEntity.playerTouch. It cannot supply a pickup actor or receipt. */
@@ -175,7 +232,7 @@ public final class NeoForgeItemPickupAuditBridge {
                     original,
                     exactPossessionCount(inventory, original),
                     claimPickarangReturn(itemEntity, player, level),
-                    isCommandDelivery(
+                    isBossGift(itemEntity, player) || isCommandDelivery(
                             commandTossed(itemEntity), itemEntity.getTarget(), player.getUUID())));
         } catch (RuntimeException | LinkageError failure) {
             logFailure("capture item-pickup input", failure);
@@ -315,6 +372,7 @@ public final class NeoForgeItemPickupAuditBridge {
                     || !entity.isAlive() || entity.hasPickUpDelay() || serverPlayer.isRemoved()
                     || duringCommand.getAsBoolean()
                     || isCommandDelivery(commandTossed(entity), entity.getTarget(), player.getUUID())
+                    || isBossGift(entity, player)
                     || !livePickup(entity, serverPlayer, level)) {
                 return null;
             }
