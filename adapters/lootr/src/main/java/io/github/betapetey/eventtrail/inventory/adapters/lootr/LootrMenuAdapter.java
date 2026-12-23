@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.inventory.spi.*;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
 import net.minecraft.world.inventory.ChestMenu;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /** Exact Lootr block storage; team storage requires the exact inventory object under Lootr's own resolved key. */
@@ -52,6 +54,13 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
             LootrInventoryBlockEntity.class, field(LootrChestBlockEntity.class, "simpleLootrInstance"),
             LootrBarrelBlockEntity.class, field(LootrBarrelBlockEntity.class, "simpleLootrInstance"),
             LootrShulkerBlockEntity.class, field(LootrShulkerBlockEntity.class, "simpleLootrInstance"));
+    /**
+     * Quark's own two Lootr chest classes, known by name so that a server without Quark loads nothing of it. Each wood
+     * has its own block, so their rows carry the placed block's id. Both inherit the native chest's instance field.
+     */
+    private static final Set<String> QUARK_CHESTS = Set.of(
+            "org.violetmoon.quark.integration.lootr.LootrVariantChestBlockEntity",
+            "org.violetmoon.quark.integration.lootr.LootrVariantTrappedChestBlockEntity");
 
     private final LootrPersonalMode personalMode;
 
@@ -111,9 +120,9 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
                     || inventory.getInfo().getClass() != LootrSavedData.class) return Optional.empty();
             LootrSavedData saved = (LootrSavedData) inventory.getInfo();
             ILootrInfo info = saved.getRedirect();
-            if (info == null || info.getClass() != BaseLootrInfo.class && !PROVIDERS.containsKey(info.getClass())) return Optional.empty();
+            if (info == null || info.getClass() != BaseLootrInfo.class && !knownProvider(info.getClass())) return Optional.empty();
             // Provider UUID/key getters create missing identities. Read only the existing pinned fields.
-            Object infoInstance = info.getClass() == BaseLootrInfo.class ? null : INSTANCES.get(info.getClass()).get(info);
+            Object infoInstance = info.getClass() == BaseLootrInfo.class ? null : instanceField(info.getClass()).get(info);
             UUID providerId = info instanceof BaseLootrInfo base ? base.uuid()
                     : infoInstance == null ? null : (UUID) INFO_UUID.get(infoInstance);
             String key = info instanceof BaseLootrInfo base ? base.cachedKey()
@@ -125,12 +134,12 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
             BlockPos position = info.getInfoPos();
             if (position == null || !player.level().hasChunkAt(position)) return Optional.empty();
             BlockEntity block = player.level().getBlockEntity(position);
-            if (block == null || !PROVIDERS.containsKey(block.getClass())
+            if (block == null || !knownProvider(block.getClass())
                     || info.getClass() != BaseLootrInfo.class && info != block
                     || MenuPhysicalBlockTarget.fromBlockEntity(block, player.level(), info.getInfoDimension()).isEmpty()
                     || !Container.stillValidBlockEntity(block, player)) return Optional.empty();
             ILootrBlockEntity provider = (ILootrBlockEntity) block;
-            Object instance = INSTANCES.get(block.getClass()).get(block);
+            Object instance = instanceField(block.getClass()).get(block);
             if (instance == null || instance.getClass() != SimpleLootrInstance.class
                     || !providerId.equals(INFO_UUID.get(instance))
                     || !key.equals(INFO_KEY.get(instance))
@@ -151,11 +160,29 @@ public final class LootrMenuAdapter implements MenuTransactionAdapter {
                         || slot.getContainerSlot() != cell) return Optional.empty();
             }
             return Optional.of(new Anchor(inventory, saved, map, storage, cache, block,
-                    providerId, inventoryKey, position.immutable(), PROVIDERS.get(block.getClass())));
+                    providerId, inventoryKey, position.immutable(), targetId(block)));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError invalid) {
             AdapterFailSafe.report(AdapterKey.LOOTR, "adapter:LootrMenuAdapter.current", invalid);
             return Optional.empty();
         }
+    }
+
+    private static boolean knownProvider(Class<?> type) {
+        return PROVIDERS.containsKey(type) || quarkChest(type);
+    }
+
+    private static boolean quarkChest(Class<?> type) {
+        return QUARK_CHESTS.contains(type.getName()) && LootrChestBlockEntity.class.isAssignableFrom(type);
+    }
+
+    private static Field instanceField(Class<?> type) {
+        return INSTANCES.get(quarkChest(type) ? LootrChestBlockEntity.class : type);
+    }
+
+    private static String targetId(BlockEntity block) {
+        return quarkChest(block.getClass())
+                ? BuiltInRegistries.BLOCK.getKey(block.getBlockState().getBlock()).toString()
+                : PROVIDERS.get(block.getClass());
     }
 
     @Override

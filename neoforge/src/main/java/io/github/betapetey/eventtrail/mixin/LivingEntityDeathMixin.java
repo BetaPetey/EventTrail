@@ -9,6 +9,7 @@ import io.github.betapetey.eventtrail.events.platform.EntityRemovalKills;
 import io.github.betapetey.eventtrail.events.platform.HeldDeath;
 import io.github.betapetey.eventtrail.events.platform.ItemFinish;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeEntityDeathAuditBridge;
+import io.github.betapetey.eventtrail.events.platform.OwnDeathRoutine;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
@@ -19,7 +20,8 @@ import org.spongepowered.asm.mixin.injection.At;
 
 /**
  * Records non-player living deaths only after the exact die operation commits. A die operation that begins with health
- * left and ends so is held on the mob instead ({@link HeldDeath}).
+ * left and ends so is held on the mob instead ({@link HeldDeath}), and a mob whose own die() never comes here is recorded
+ * around the hit that killed it ({@link OwnDeathRoutine}).
  */
 @Mixin(LivingEntity.class)
 abstract class LivingEntityDeathMixin implements HeldDeath.Carrier {
@@ -54,6 +56,7 @@ abstract class LivingEntityDeathMixin implements HeldDeath.Carrier {
         // removal of the same entity in that frame writes no second row (One Killer). Never throws.
         EntityRemovalKills.dieEntered(self);
         ItemFinish.gameDieEntered(self);
+        OwnDeathRoutine.gameDieEntered(self);
         EntityDeathAuditSession active = this.eventtrail$activeDeathAudit;
         // Inside a die operation that began with health left, a death at 0 health is the ordinary one: it is recorded as
         // usual below, and the outer operation then keeps no evidence of its own.
@@ -146,6 +149,28 @@ abstract class LivingEntityDeathMixin implements HeldDeath.Carrier {
                     .ifPresent(session::accept);
         }
         return canceled;
+    }
+
+    /** The lethal hit's own call of {@code die}, whatever the mob's class: a mob with its own copy never reaches the hooks above. */
+    @WrapOperation(
+            method = "hurt(Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/entity/LivingEntity;die("
+                            + "Lnet/minecraft/world/damagesource/DamageSource;)V"),
+            require = 1,
+            expect = 1,
+            allow = 1)
+    private void eventtrail$watchOwnDeathRoutine(
+            LivingEntity victim,
+            DamageSource source,
+            Operation<Void> original) {
+        OwnDeathRoutine.around(victim, source, () -> original.call(victim, source));
+    }
+
+    @Override
+    public boolean eventtrail$dead() {
+        return this.dead;
     }
 
     @Override

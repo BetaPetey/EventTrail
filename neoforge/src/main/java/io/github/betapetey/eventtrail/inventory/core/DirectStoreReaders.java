@@ -35,7 +35,9 @@ public final class DirectStoreReaders {
     static final List<Spec> SPECS = List.of(new Spec(AdapterKey.SUPPLEMENTARIES,
             "io.github.betapetey.eventtrail.inventory.adapters.supplementaries.SupplementariesNoticeBoardReader"),
             new Spec(AdapterKey.CREATE_ADDITION,
-                    "io.github.betapetey.eventtrail.inventory.adapters.createaddition.CreateAdditionRollingMillReader"));
+                    "io.github.betapetey.eventtrail.inventory.adapters.createaddition.CreateAdditionRollingMillReader"),
+            new Spec(AdapterKey.CREATE,
+                    "io.github.betapetey.eventtrail.inventory.adapters.create.CreateDirectStoreReader"));
 
     record Registered(AdapterKey key, String site, DirectStoreReader reader) {
         Registered {
@@ -54,11 +56,35 @@ public final class DirectStoreReaders {
         }
     }
 
+    /** Identity of the native stores read at entry and again before recording. */
+    public record NativeBacking(Object primary, Object secondary, Object tertiary, int segment) {
+        public NativeBacking {
+            Objects.requireNonNull(primary);
+            Objects.requireNonNull(secondary);
+        }
+
+        public boolean same(NativeBacking other) {
+            return other != null && primary == other.primary && secondary == other.secondary
+                    && tertiary == other.tertiary && segment == other.segment;
+        }
+    }
+
     public record Store(BlockPos position, BlockEntity holder, List<ItemStack> stacks, Set<Rule> rules,
-                        Set<Item> vessels, Item handedOnVanish, RollingMill rollingMill) {
+                        Set<Item> vessels, Item handedOnVanish, RollingMill rollingMill,
+                        NativeBacking nativeBacking) {
         public Store(BlockPos position, BlockEntity holder, List<ItemStack> stacks, Set<Rule> rules,
                      Set<Item> vessels, Item handedOnVanish) {
-            this(position, holder, stacks, rules, vessels, handedOnVanish, null);
+            this(position, holder, stacks, rules, vessels, handedOnVanish, null, null);
+        }
+
+        public Store(BlockPos position, BlockEntity holder, List<ItemStack> stacks, Set<Rule> rules,
+                     Set<Item> vessels, Item handedOnVanish, RollingMill rollingMill) {
+            this(position, holder, stacks, rules, vessels, handedOnVanish, rollingMill, null);
+        }
+
+        public Store(BlockPos position, BlockEntity holder, List<ItemStack> stacks, Set<Rule> rules,
+                     Set<Item> vessels, Item handedOnVanish, NativeBacking nativeBacking) {
+            this(position, holder, stacks, rules, vessels, handedOnVanish, null, nativeBacking);
         }
 
         public Store {

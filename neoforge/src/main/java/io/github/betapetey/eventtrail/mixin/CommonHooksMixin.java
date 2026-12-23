@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.github.betapetey.eventtrail.events.platform.ItemFinish;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlacementAuditBridge;
+import io.github.betapetey.eventtrail.events.platform.OwnDeathRoutine;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.LivingEntity;
@@ -48,7 +49,10 @@ abstract class CommonHooksMixin {
         }
     }
 
-    /** Read only: a mob's own copy of die() asks here too, and its cancelled death is no kill ({@link ItemFinish}). */
+    /**
+     * Read only: a mob's own copy of die() asks here too. Its cancelled death is no kill, and its accepted one is the kill of
+     * the hit around it ({@link ItemFinish}, {@link OwnDeathRoutine}).
+     */
     @WrapMethod(
             method = "onLivingDeath("
                     + "Lnet/minecraft/world/entity/LivingEntity;"
@@ -63,6 +67,7 @@ abstract class CommonHooksMixin {
             Operation<Boolean> original) {
         boolean canceled = original.call(victim, source);
         ItemFinish.deathDecided(victim, canceled);
+        OwnDeathRoutine.deathDecided(victim, source, canceled);
         return canceled;
     }
 

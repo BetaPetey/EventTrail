@@ -20,6 +20,8 @@ import java.util.UUID;
  *
  * <p>Nothing is taken here when</p>
  * <ul>
+ *   <li>the mob was already dead before the call: a hit killed it, and that kill has its own entry
+ *       ({@link OwnDeathRoutine});</li>
  *   <li>the game's own {@code die()} ran for the mob inside the call: that death is the death hook's, whatever it decided,
  *       so there is never a second entry;</li>
  *   <li>the game's death event was asked for the mob and answered cancelled;</li>
@@ -50,6 +52,11 @@ public final class ItemFinish {
 
     /** Runs {@code die}, the item's call of {@code victim.die(source)}, and holds the death if only this frame saw it. */
     public static void around(LivingEntity victim, DamageSource source, Runnable die) {
+        if (HeldDeath.recorded(victim)) {
+            // A hit just killed it (the item's own last hit, say): that kill has its entry, and this is no second one.
+            die.run();
+            return;
+        }
         ItemFinish outer = OPEN.get();
         ItemFinish finish = new ItemFinish(victim);
         OPEN.set(finish);
@@ -68,7 +75,7 @@ public final class ItemFinish {
         }
     }
 
-    /** Called at the head of the game's own {@code LivingEntity.die}. */
+    /** Called at the head of the game's own {@code LivingEntity.die}, and when {@link OwnDeathRoutine} writes the kill. */
     public static void gameDieEntered(LivingEntity entity) {
         ItemFinish finish = OPEN.get();
         if (finish != null && finish.victim == entity) finish.gameDie = true;

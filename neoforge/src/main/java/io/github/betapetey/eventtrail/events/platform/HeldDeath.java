@@ -56,6 +56,9 @@ public final class HeldDeath {
         HeldDeath eventtrail$heldDeath();
 
         void eventtrail$setHeldDeath(HeldDeath held);
+
+        /** The game's own dead flag. */
+        boolean eventtrail$dead();
     }
 
     /** Null for a boss's mark: that death is never written. */
@@ -84,6 +87,16 @@ public final class HeldDeath {
     /** Whether {@code victim} carries a death that was accepted but not written: its next death is still unrecorded. */
     public static boolean outstanding(LivingEntity victim) {
         return victim instanceof Carrier carrier && carrier.eventtrail$heldDeath() != null;
+    }
+
+    /** Whether {@code victim} is marked dead by the game's own flag. */
+    static boolean dead(LivingEntity victim) {
+        return victim instanceof Carrier carrier && carrier.eventtrail$dead();
+    }
+
+    /** Whether {@code victim} already died and nothing of that death is left to write: no later {@code die()} is a new one. */
+    static boolean recorded(LivingEntity victim) {
+        return dead(victim) && !outstanding(victim);
     }
 
     /**

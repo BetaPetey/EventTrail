@@ -61,6 +61,7 @@ io.github.betapetey.eventtrail.inventory.adapters.bumblezone.BumblezoneMenuAdapt
 io.github.betapetey.eventtrail.inventory.adapters.cobblemon.CobblemonLecternFossilActions	cobblemon	cobblemon	support
 io.github.betapetey.eventtrail.inventory.adapters.corpse.CorpseGraveSpec	corpse	corpse	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateBlockTargets	create	create	support
+io.github.betapetey.eventtrail.inventory.adapters.create.CreateDirectStoreReader	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEnderMountedAnchor	create+enderstorage	create,enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEntityCarrier	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateLogisticsActions	create	create	support
@@ -277,8 +278,11 @@ io.github.betapetey.eventtrail.mixin.berrypouch.BerryPouchHarvestMixin	berrypouc
 io.github.betapetey.eventtrail.mixin.bossesrise.BossesRiseBossDeathMixin	bossesrise	block_factorys_bosses	mixin
 io.github.betapetey.eventtrail.mixin.bossesrise.BossesRiseStateBossDeathMixin	bossesrise	block_factorys_bosses	mixin
 io.github.betapetey.eventtrail.mixin.cobblemon.CobblemonPlayerPacketMixin	cobblemon	cobblemon	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateBasinDirectStoreMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateBeltDirectStoreMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCarriageMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateControlledMotionMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateDepotDirectStoreMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateEntityBindingMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateInteractionPacketMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateMountedItemInteractionMixin	create	create	mixin

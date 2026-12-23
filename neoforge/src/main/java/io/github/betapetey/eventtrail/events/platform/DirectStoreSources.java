@@ -14,6 +14,7 @@ import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.decoration.GlowItemFrame;
 import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -364,13 +365,58 @@ final class DirectStoreSources {
                 holder, null);
         if (handler == null || handler.getSlots() > MAX_SLOTS || lootBehind(handler)) return null;
         Map<String, long[]> saved = new HashMap<>();
-        CompoundTag data = holder.saveWithoutMetadata(level.registryAccess());
-        keepRedrawNote(holder, data);
+        CompoundTag data = savedData(level, holder);
         savedItems(data, null, saved, savedPicture(data));
         Map<String, Long> upgrades = savedUpgrades(data);
         CompoundTag whole = Collections.disjoint(upgrades.keySet(), ENDLESS_UPGRADES) ? null : data.copy();
         if (whole != null) whole.remove(REDRAW_NOTE);
         return new HandlerStore(readHandler(handler, false), saved, upgrades, whole, linked(data), missingDrawers(data));
+    }
+
+    private static CompoundTag savedData(Level level, BlockEntity holder) {
+        CompoundTag data = holder.saveWithoutMetadata(level.registryAccess());
+        keepRedrawNote(holder, data);
+        return data;
+    }
+
+    /**
+     * A block's own saved data: its items, whether it has an upgrade that takes or gives some without showing it, and
+     * whether it has one that may turn what comes in into another item or send it on.
+     */
+    record Saved(Map<String, long[]> items, boolean swallows, boolean converts) {
+        /** Whether it holds exactly {@code count} of {@code item}, counted either way. */
+        boolean holds(Item item, long count) {
+            long[] amounts = items.get(BuiltInRegistries.ITEM.getKey(item).toString());
+            return amounts != null && (amounts[0] == count || amounts[1] == count);
+        }
+    }
+
+    /** Slow for a large block: it writes out all its items. */
+    static Saved saved(Level level, BlockEntity holder) {
+        CompoundTag data = savedData(level, holder);
+        Map<String, long[]> items = new HashMap<>();
+        savedItems(data, null, items, savedPicture(data));
+        Set<String> upgrades = savedUpgrades(data).keySet();
+        return new Saved(items, !Collections.disjoint(upgrades, ENDLESS_UPGRADES),
+                !upgrades.stream().allMatch(DirectStoreSources::leavesItemsAsTheyAre));
+    }
+
+    /**
+     * Upgrades that change only how much fits, how the block looks or what redstone it gives. A drawer's void upgrade
+     * takes only what the drawer holds; a barrel's can also take what its filter names, so it is not here. Any upgrade
+     * not known counts as one that may convert.
+     */
+    private static final Set<String> PLAIN_UPGRADES = Set.of("obsidian_storage_upgrade", "copper_storage_upgrade",
+            "iron_storage_upgrade", "gold_storage_upgrade", "emerald_storage_upgrade", "diamond_storage_upgrade",
+            "netherite_storage_upgrade", "creative_storage_upgrade", "one_stack_upgrade", "void_upgrade",
+            "redstone_upgrade", "min_redstone_upgrade", "max_redstone_upgrade", "illumination_upgrade",
+            "fill_level_upgrade", "portability_upgrade");
+
+    private static boolean leavesItemsAsTheyAre(String upgrade) {
+        return upgrade.startsWith("sophisticatedstorage:stack_upgrade_")
+                || upgrade.startsWith("sophisticatedstorage:stack_downgrade_")
+                || upgrade.startsWith("storagedrawers:")
+                && PLAIN_UPGRADES.contains(upgrade.substring("storagedrawers:".length()));
     }
 
     /** Sophisticated Storage's note to redraw a block. It says nothing about items, and any save of the block clears it. */

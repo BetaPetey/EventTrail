@@ -516,6 +516,54 @@ public final class PlayerActionScopes {
                                   BlockHitResult hit);
     }
 
+    /** Runs Create's admitted native click inside the owning packet's open direct-store watch. */
+    public static ItemInteractionResult observeCreateUse(Player actor, Level level, BlockPos position,
+            InteractionHand hand, ItemStack stack, Supplier<ItemInteractionResult> original) {
+        DirectStoreActions.CreateUse use = null;
+        try {
+            Open open = createUseScope(actor, level, position, hand);
+            if (open != null) use = DirectStoreActions.openCreateUse(open.directStore, hand, stack);
+        } catch (Throwable failure) {
+            report("Create hand use entry", failure);
+        }
+        if (use == null) return original.get();
+        boolean success = false;
+        try {
+            ItemInteractionResult result = original.get();
+            success = result != ItemInteractionResult.FAIL
+                    && currentCreateUse(actor, level, position, hand) == use;
+            return result;
+        } finally {
+            use.close(success);
+        }
+    }
+
+    public static DirectStoreActions.CreateUse currentCreateUse(Player actor, Level level, BlockPos position,
+            InteractionHand hand) {
+        try {
+            Open open = createUseScope(actor, level, position, hand);
+            var use = open == null ? null : open.directStore.createUse;
+            return use != null && use.available() ? use : null;
+        } catch (Throwable failure) {
+            report("Create hand receipt", failure);
+            return null;
+        }
+    }
+
+    private static Open createUseScope(Player actor, Level level, BlockPos position, InteractionHand hand) {
+        Open open = active();
+        if (open == null || open.directStore == null || open.directStore.createHand != hand
+                || hand == null || open.player != actor) return null;
+        // Keep an exact command-tainted receipt for the existing unattributable gap. It cannot publish a row.
+        ServerPlayer admitted = useOnPlayerAt(open.frame, open.player, level, position,
+                () -> ExplosionRemovalAudit.removingBlocksNow(level),
+                () -> !open.player.isRemoved() && !open.player.hasDisconnected() && open.player.isAlive()
+                        && open.player.level() == level
+                        && CreativeStoreMoves.admitsMode(open.player.gameMode.getGameModeForPlayer())
+                        && !NeoForgePlayerProvenance.isSynthetic(open.player));
+        return admitted == actor ? open : null;
+    }
+
     /** Observes the one native install invoked after BaseBlock accepts the held module for the clicked device. */
     public static boolean observeModuleInstall(Player actor, ItemStack stack, InteractionHand hand, BlockPos position,
             int first, int last, BooleanSupplier original) throws IllegalAccessException {
