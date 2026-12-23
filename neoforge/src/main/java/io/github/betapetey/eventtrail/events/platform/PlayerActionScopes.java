@@ -288,9 +288,10 @@ public final class PlayerActionScopes {
             } else {
                 outer.foreignBegin();
                 Open open = active();
-                if (open != null && open.frame == outer && open.directStore != null) {
+                if (open != null && open.frame == outer) {
                     // A nested action that closes again without writing a block leaves no other mark.
-                    open.directStore.foreignSeen = true;
+                    if (open.directStore != null) open.directStore.foreignSeen = true;
+                    if (open.entityStore != null) open.entityStore.foreignSeen = true;
                 }
             }
         }
@@ -423,10 +424,8 @@ public final class PlayerActionScopes {
     /** Brackets the original held stack's mutation, before Quark borrows the hand for its seed copy. */
     public static InteractionResult observeQuarkPlantingUse(UseOnContext context,
                                                             Supplier<InteractionResult> original) {
-        // Planting from a Seed Pouch is not tracked yet: only Quark's own call runs, and the click logs what it did before.
-        boolean tracked = false;
         Open open = active();
-        if (!tracked || open == null || open.frame.kind != PlayerActionScopeRules.Kind.USE_ON) return original.get();
+        if (open == null || open.frame.kind != PlayerActionScopeRules.Kind.USE_ON) return original.get();
         if (open.quarkPlantingContext != null) {
             UseOnContext outer = open.quarkPlantingContext;
             open.quarkPlantingContext = null;
@@ -2904,6 +2903,7 @@ public final class PlayerActionScopes {
         if (open == null) return;
         try {
             Entity entity = event.getEntity();
+            if (!(entity instanceof ItemEntity) && !(entity instanceof net.minecraft.world.entity.ExperienceOrb) && open.directStore != null) open.directStore.otherJoined = true;
             if (entity instanceof ItemEntity item) {
                 DirectStoreActions.noteFrameJoin(blockStoreWatch(open), item, event.getLevel(),
                         open.frame.foreign() || open.frame.suspended());

@@ -75,6 +75,14 @@ public final class NamedMachineStores {
     // compartment. A compartment kept for an item refuses stone, so its cells need a named role.
     private static final String TOOLBOX = "com.simibubi.create.content.equipment.toolbox.";
 
+    // Sophisticated Storage's Decoration Table: the block keeps the ingredients in plain stores, and the menu shows the
+    // block's result through a slot of its own. A block cell takes items only while there is something to decorate, and
+    // the storage and dye cells never take stone, so all three kinds need a named role.
+    private static final String DECORATION = "net.p3pp3rf1y.sophisticatedstorage.";
+    private static final String DECORATION_BLOCK = DECORATION + "common.gui.DecorationTableMenu$4";
+    private static final String DECORATION_STORAGE = DECORATION + "common.gui.DecorationTableMenu$1";
+    private static final String DECORATION_RESULT = DECORATION + "common.gui.DecorationTableMenu$3";
+
     static final NamedMachineStores KNOWN = new NamedMachineStores(List.of(
             new Store(List.of(TOOLBOX + "ToolboxInventory"), Set.of("insertItem", "setStackInSlot"), "blockEntity"),
             new Store(List.of(AA + "tile.TileEntityInventoryBase$TileStackHandler", AA + "util.ItemStackHandlerAA"),
@@ -87,8 +95,13 @@ public final class NamedMachineStores {
             new Store(List.of(GADGETS + "customhandler.TemplateManagerHandler"), Set.of("insertItem"), "blockEntity")
     ), List.of(
             new Cell(List.of(TOOLBOX + "ToolboxSlot"), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(DECORATION_BLOCK), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(DECORATION_STORAGE), Set.of(), InventorySlotRole.STORAGE),
+            new Cell(List.of(DECORATION_RESULT), Set.of("remove"), InventorySlotRole.CRAFTING_OUTPUT),
+            new Cell(List.of(FramingTableScreen.RESULT_SLOT), Set.of("remove"), InventorySlotRole.CRAFTING_OUTPUT),
             new Cell(List.of(GADGETS+ "TemplateManagerContainer$SlotTemplateManager"), Set.of(),
                     InventorySlotRole.STORAGE),
+            new Cell(List.of(CoalGeneratorStore.FUEL_SLOT), Set.of(), InventorySlotRole.MACHINE_FUEL),
             new Cell(List.of(AA_SLOT), AA_ACCESS, "inv", null, InventorySlotRole.STORAGE),
             new Cell(List.of(AA + "inventory.ContainerEnergizer$1", AA_SLOT), AA_ACCESS, "inv", null,
                     InventorySlotRole.STORAGE),
@@ -115,6 +128,7 @@ public final class NamedMachineStores {
     ), List.of(
             new PlainCell(CUCUMBER_STORE, InventorySlotRole.STORAGE),
             new PlainCell(EnderIoConduitStore.STORE, InventorySlotRole.STORAGE),
+            new PlainCell(DECORATION + "block.DecorationTableBlockEntity$2", InventorySlotRole.STORAGE),
             new PlainCell(MA + "api.machine.MachineUpgradeItemStackHandler", InventorySlotRole.REAL_UPGRADE)));
 
     private final List<Store> stores;
@@ -140,11 +154,12 @@ public final class NamedMachineStores {
         }
     }
 
-    /** Whether a screen shows at least one listed slot. */
+    /** Whether a screen shows at least one listed slot, or is the screen of a named machine built from many blocks. */
     public static boolean isListedScreen(AbstractContainerMenu menu) {
+        if (MultiblockMachineStores.isListedMenu(menu)) return true;
         try {
             for (Slot slot : menu.slots) {
-                if (KNOWN.role(slot) != null) return true;
+                if (KNOWN.role(slot) != null || TitaniumMachineStores.shows(slot)) return true;
             }
             return false;
         } catch (ReflectiveOperationException unreadable) {
@@ -157,8 +172,7 @@ public final class NamedMachineStores {
         Class<?> type = handler.getClass();
         for (Store store : stores) {
             if (!matches(type, ItemStackHandler.class, store.chain())) continue;
-            return declaresOnly(type, ItemStackHandler.class, STORE_READS, Set.of())
-                    && declaresOnly(type, ItemStackHandler.class, STORE_WRITES, store.writes())
+            return overridesOnly(type, store.writes())
                     && (store.ownerField() == null
                             || OwnedBackingProof.readMachineMenuField(type, store.ownerField(), handler) == owner);
         }
@@ -196,7 +210,13 @@ public final class NamedMachineStores {
         return null;
     }
 
-    private static boolean matches(Class<?> type, Class<?> base, List<String> chain) {
+    /** Whether a store class overrides no read, and no write beyond the given ones. */
+    static boolean overridesOnly(Class<?> type, Set<String> writes) {
+        return declaresOnly(type, ItemStackHandler.class, STORE_READS, Set.of())
+                && declaresOnly(type, ItemStackHandler.class, STORE_WRITES, writes);
+    }
+
+    static boolean matches(Class<?> type, Class<?> base, List<String> chain) {
         Class<?> at = type;
         for (String name : chain) {
             if (at == base || at == null || !at.getName().equals(name)) return false;

@@ -340,6 +340,12 @@ public final class WholeMenuPhysicalTargetResolver {
                 if (!isOwnedCreateSchematic(menu, playerInventory, owner, level, position)) return Optional.empty();
                 described = describeOwned(menu, playerInventory, owner, OwnedBackingProof.blockProof(owner, failureReporter),
                         null, null, null, false, false, false);
+            } else if (MultiblockMachineStores.isListedMenu(menu)) {
+                // The row stands at the clicked block, but every block of the machine names the same store.
+                BlockPos at = position.immutable();
+                return MultiblockMachineStores.describe(menu, playerInventory, owner, level)
+                        .map(machine -> new ResolvedTarget(null, List.of(owner), List.of(at), at,
+                                blockKey(level, machine.master()), BackingContextKind.WORLD_BLOCK, machine.menu()));
             } else if (DraconicOwnedMachines.isListedMenu(menu)) {
                 if (owner.getBlockState().getBlock() != level.getBlockState(position).getBlock()) {
                     return Optional.empty();
@@ -351,6 +357,10 @@ public final class WholeMenuPhysicalTargetResolver {
                 described = describeMcJtyInfuser(menu, playerInventory, owner, level, position);
             } else if (RefinedStorageAutocrafterManager.isMenu(menu)) {
                 described = RefinedStorageAutocrafterManager.describe(menu, playerInventory, owner);
+            } else if (TackleBoxScreen.isMenu(menu)) {
+                described = TackleBoxScreen.describe(menu, playerInventory, owner);
+            } else if (FramingTableScreen.isMenu(menu)) {
+                described = FramingTableScreen.describe(menu, playerInventory, owner);
             } else {
             boolean poweredFramingSaw = menu.getClass().getName().equals(POWERED_SAW_MENU);
             if (poweredFramingSaw && (level.isClientSide()
@@ -925,8 +935,11 @@ public final class WholeMenuPhysicalTargetResolver {
                         .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
                                 ContainerTarget.entityKey(uuid), BackingContextKind.ENTITY_BOUND, owned));
             }
-            // The Cannon Boat's screen is not tracked yet.
-            if (isSupplementariesCannonMenu(menu)) return Optional.empty();
+            if (isSupplementariesCannonMenu(menu)) {
+                return describeCannonBoat(menu, playerInventory, entity)
+                        .map(owned -> new ResolvedTarget(null, List.of(), List.of(position), position,
+                                ContainerTarget.entityKey(uuid), BackingContextKind.ENTITY_BOUND, owned));
+            }
             Container store;
             if (entity instanceof ContainerEntity container) {
                 // Reading a vehicle's pending loot can generate its inventory.

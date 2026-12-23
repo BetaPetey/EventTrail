@@ -12,6 +12,7 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.hooks.HookGuard;
 import io.github.betapetey.eventtrail.adapters.hooks.HookSite;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
+import io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MonitorReceipts;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import net.minecraft.server.level.ServerPlayer;
 import org.spongepowered.asm.mixin.Mixin;
@@ -100,6 +101,9 @@ abstract class Ae2StorageHelperMixin {
             return;
         }
         if (mode != Actionable.MODULATE || committed <= 0L) return;
+        // A click on a Conversion Monitor has no screen: its own count takes the move.
+        if (Ae2MonitorReceipts.counting() && Ae2MonitorReceipts.received(source.machine().orElse(null),
+                source.player().orElse(null), itemKey.toStack(1), direction, committed)) return;
         source.player()
                 .filter(ServerPlayer.class::isInstance)
                 .map(ServerPlayer.class::cast)

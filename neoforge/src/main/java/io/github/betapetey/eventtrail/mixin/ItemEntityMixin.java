@@ -1,5 +1,6 @@
 package io.github.betapetey.eventtrail.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
@@ -12,7 +13,7 @@ import net.neoforged.neoforge.event.entity.player.ItemEntityPickupEvent;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-/** Owns the exact NeoForge 1.21.1 player-inventory pickup insertion. */
+/** Owns the exact NeoForge 1.21.1 player-inventory pickup insertion, and sees piles merge on the ground. */
 @Mixin(ItemEntity.class)
 abstract class ItemEntityMixin {
     @WrapOperation(
@@ -54,4 +55,15 @@ abstract class ItemEntityMixin {
                 entity, player, CommandPresence::inCommand, () -> dispatch.call(entity, player));
     }
 
+    @WrapMethod(
+            method = "merge(Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/world/item/ItemStack;"
+                    + "Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/world/item/ItemStack;)V",
+            require = 1,
+            expect = 1,
+            allow = 1)
+    private static void eventtrail$observeGroundMerge(
+            ItemEntity pile, ItemStack pileStack, ItemEntity joined, ItemStack joinedStack, Operation<Void> merge) {
+        merge.call(pile, pileStack, joined, joinedStack);
+        NeoForgeItemPickupAuditBridge.pilesMerged(pile, joined);
+    }
 }

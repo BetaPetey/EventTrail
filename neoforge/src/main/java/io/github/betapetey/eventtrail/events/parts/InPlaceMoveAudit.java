@@ -31,9 +31,10 @@ import java.util.function.Supplier;
  * type is named here, so every rule is unit-tested with fake inventories (AE2 is not on the unit-test runtime).
  *
  * <p>Signs: a change map is "after minus before" per identity. A player-side gain is a take row (WITHDRAWAL), a
- * player-side loss a put row (DEPOSIT), with the net count. No row ever credits a player with something the
- * player-side inventory does not show: rows are built only from the observed player change, and only when it is
- * exactly what the machine change requires.</p>
+ * player-side loss a put row (DEPOSIT), with the net count. For a paste or a crafting-unit upgrade the player change is
+ * read from the player's own inventory, and rows are built from it only when it is exactly what the machine change
+ * requires. For a Charger and for upgrade cards put in with a click it is the opposite of what the machine's own slots
+ * gained or lost; the player's inventory is not asked.</p>
  */
 public final class InPlaceMoveAudit {
     /** A live player, but no family frame (or the hand fails the paste hooks' memory-card test). */
@@ -222,7 +223,8 @@ public final class InPlaceMoveAudit {
      * so that each outcome is tested). In order: no machine change, nothing; a change through a handling hook
      * marks the frame handled (a REPLACED ending then adds no block-replaced count); a scope refusal is counted; a
      * frame a counted line already covers writes nothing; a failed mirror is counted as a mismatch; otherwise the
-     * frame takes the rows of the observed player change. {@code observed} and {@code mirrors} are asked only when
+     * frame takes the rows of the player change {@code observed} gives: read from the player's inventory, or, for a
+     * Charger and for upgrade cards, the opposite of the machine's own change. {@code observed} and {@code mirrors} are asked only when
      * every rule before them holds. FU-301 (Owner D5): a creative player's move takes exactly this path, as a survival
      * player's does.
      *

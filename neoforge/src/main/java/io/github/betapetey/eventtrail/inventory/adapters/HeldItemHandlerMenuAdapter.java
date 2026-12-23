@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.adapters;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.inventory.adapters.mekanism.MekanismHeldChest;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -397,6 +398,7 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             SecurityCraftMenu nativeMenu = securityCraftMenu(menu);
             if (nativeMenu != null) return nativeMenu.prove(menu, player, inventory, slots);
             if (isReliquaryBeltMenu(menu)) return proveBelt(player, menu, inventory, slots);
+            if (isMekanismChestMenu(menu)) return proveMekanismChest(player, menu, slots);
             if (PARENT == null || INNER_SLOT == null) {
                 warnOnce(PARENT == null ? "ComponentItemHandler.parent" : "ItemHandlerCopySlot.slotItemHandler");
                 return null;
@@ -491,6 +493,19 @@ public final class HeldItemHandlerMenuAdapter implements MenuTransactionAdapter 
             ItemContainerContents contents = beltContents(belt);
             return cell < contents.getSlots() ? contents.getStackInSlot(cell) : ItemStack.EMPTY;
         }, List.of(belt));
+    }
+
+    /** Mekanism's Personal Chest or Personal Barrel in either hand: the item's own store holds every cell in the screen. */
+    public static boolean isMekanismChestMenu(AbstractContainerMenu menu) {
+        return MekanismHeldChest.MENU.equals(menu.getClass().getName());
+    }
+
+    private static Proof proveMekanismChest(ServerPlayer player, AbstractContainerMenu menu, Slot[] slots) {
+        MekanismHeldChest.Store store = MekanismHeldChest.read(player, menu);
+        if (store == null) return null;
+        return new Proof(store.inventory(), store.item(),
+                store.offhand() ? LAST_HELD_SLOT : player.getInventory().selected, slots, store.cellsBySlot(),
+                store.cells().size(), store::stack, List.of(store.inventory(), store.item()));
     }
 
     private static ItemContainerContents beltContents(ItemStack belt) {

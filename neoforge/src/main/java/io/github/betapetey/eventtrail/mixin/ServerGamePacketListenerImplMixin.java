@@ -68,7 +68,11 @@ abstract class ServerGamePacketListenerImplMixin {
              PartRemovalAuditBridge.UseBoundary parts = PartRemovalAuditBridge.beginUse(
                      this.player, packet.getHand(), packet.getHitResult().getBlockPos())) {
             if (parts.opened()) PlayerActionScopes.ownClickedForBridge(); // the part-removal readers' position
-            original.call(packet);
+            try {
+                original.call(packet);
+            } finally {
+                UniversalContainerTracker.blockClickEnded(this.player);
+            }
             gadget.success();
             parts.success();
         }

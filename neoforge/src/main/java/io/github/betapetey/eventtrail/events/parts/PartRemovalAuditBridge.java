@@ -311,10 +311,20 @@ public final class PartRemovalAuditBridge {
      */
     public static void recordPlacement(
             AdapterKey key, String providerId, ServerPlayer player, BlockPos position, ItemStack deposited) {
+        recordMove(key, providerId, player, position, deposited, 1L, TransactionDirection.DEPOSIT, null);
+    }
+
+    /**
+     * As {@link #recordPlacement}, for {@code count} of one item the player put into, or took out of, the block or one
+     * part of it: one move, written at the block through the same gates. {@code label} names the part, or is null for
+     * the block's own name. Never throws.
+     */
+    public static void recordMove(AdapterKey key, String providerId, ServerPlayer player, BlockPos position,
+                                  ItemStack item, long count, TransactionDirection direction, String label) {
         ServerScope current = scope;
         if (current == null || key == null) return;
         try {
-            current.recordPlacement(key, providerId, player, position, deposited);
+            current.recordPlacement(key, providerId, player, position, item, count, direction, label);
         } catch (Throwable failure) {
             current.failed(key, PLACEMENT_SITE, failure);
         }
@@ -323,7 +333,7 @@ public final class PartRemovalAuditBridge {
     /**
      * The whole placement decision of {@link ServerScope#recordPlacement} on plain values, in order: the key active
      * (else nothing, not counted); the live player on the server thread (else nothing, not counted: as the removal
-     * path's begin gate); the deposits switch (off: nothing); the frame (none or not current: {@code finish-check};
+     * path's begin gate); the switch for the row's direction, deposits or withdrawals (off: nothing); the frame (none or not current: {@code finish-check};
      * moving: {@code moving-frame}, as the removal path); a current location (else {@code finish-check}); the counted
      * readiness gate, asked only once a placement is proven (the drawers' M-1 rule; not ready: nothing more, it counts
      * itself); the actor (none: {@code finish-check}). Each supplier is asked only when reached, in that order. FU-058:
@@ -384,18 +394,24 @@ public final class PartRemovalAuditBridge {
      * mod-operation evidence kind and the storage slot role. Empty when the item is empty.
      */
     static List<AuditRecord> assemblePlacement(ItemStack deposited, RowContext context) {
-        if (deposited == null || deposited.isEmpty()) return List.of();
+        return assembleMove(deposited, 1L, TransactionDirection.DEPOSIT, null, context);
+    }
+
+    /** {@link #assemblePlacement} for any count, either direction and a part's own name (null: the block's name). */
+    static List<AuditRecord> assembleMove(
+            ItemStack item, long count, TransactionDirection direction, String label, RowContext context) {
+        if (item == null || item.isEmpty()) return List.of();
         long sessionId = NEXT_SESSION.incrementAndGet();
         if (sessionId <= 0L) return List.of();
         AuditLocation location = context.location();
         BlockPos position = location.position();
         String dimension = location.dimensionId().toString();
-        ContainerTarget target = ContainerTarget.block(dimension, position, containerLabel(context.preimage()),
-                BackingContextKind.WORLD_BLOCK,
+        ContainerTarget target = ContainerTarget.block(dimension, position,
+                label == null ? containerLabel(context.preimage()) : label, BackingContextKind.WORLD_BLOCK,
                 dimension + "|" + position.getX() + "," + position.getY() + "," + position.getZ());
         InventoryTransactionEvidence evidence = new InventoryTransactionEvidence(
                 context.preimage().timestamp(), context.playerId(), context.playerName(), false,
-                sessionId, 1L, TransactionDirection.DEPOSIT, InventoryItemIdentity.of(deposited), 1L, target,
+                sessionId, 1L, direction, InventoryItemIdentity.of(item), count, target,
                 context.providerId(), EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
         return List.copyOf(InventoryTransactionNormalizer.toAuditRecords(evidence, context.captureFullMetadata()));
     }
@@ -1698,9 +1714,10 @@ public final class PartRemovalAuditBridge {
          * {@link #publish}. The frame is taken here, after the mod's call. Never throws past the static entry, which
          * reports a failure under {@code key}.
          */
-        WriteResult recordPlacement(
-                AdapterKey key, String providerId, ServerPlayer player, BlockPos position, ItemStack deposited) {
-            if (providerId == null || player == null || position == null || deposited == null || deposited.isEmpty()) {
+        WriteResult recordPlacement(AdapterKey key, String providerId, ServerPlayer player, BlockPos position,
+                                    ItemStack item, long count, TransactionDirection direction, String label) {
+            if (providerId == null || player == null || position == null || item == null || item.isEmpty()
+                    || count <= 0L || direction == null) {
                 return WriteResult.NOTHING;
             }
             ServerLevel level = player.serverLevel();
@@ -1712,7 +1729,7 @@ public final class PartRemovalAuditBridge {
                     () -> AdapterFailSafe.active(key),
                     CommandPresence::inCommand,
                     () -> liveActor(player),
-                    () -> ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT),
+                    () -> ContainerTransactionRecordingPolicy.enabled(direction),
                     () -> frame[0] = level == null ? null : AuditBlockLocations.capture(level, position).orElse(null),
                     () -> {
                         Optional<AuditLocation> current = frame[0].currentLocation();
@@ -1743,7 +1760,7 @@ public final class PartRemovalAuditBridge {
                     location[0],
                     providerId,
                     EventTrailManager.getInstance().canAcceptAuditWrite());
-            List<AuditRecord> rows = assemblePlacement(deposited, context);
+            List<AuditRecord> rows = assembleMove(item, count, direction, label, context);
             if (rows.isEmpty()) return WriteResult.NOTHING;
             // Admitted above, so the group is not counted twice by a second readiness gate.
             return publish(key, rows, () -> true);

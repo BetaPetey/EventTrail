@@ -31,6 +31,7 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -308,9 +309,32 @@ final class DirectStoreSources {
     /**
      * What a block shows through its item handler, and how many of each item id the block entity's own saved data holds:
      * by the item's own count, and by the count written beside the item (a drawer saves one item and a number).
+     * {@code upgrades}: how many of each id sit where a drawer or a barrel saves its upgrades. {@code whole}: a copy of all
+     * its data but the redraw note when one of them voids or gives without end, else null. {@code linked}: a Sophisticated
+     * Storage block that shares its items and upgrades with others and saves only their picture. {@code missing}: how many
+     * of its drawers Storage Drawers' Drawer Puller has pulled out.
      */
-    record HandlerStore(Reading contents, Map<String, long[]> saved) {
+    record HandlerStore(Reading contents, Map<String, long[]> saved, Map<String, Long> upgrades, CompoundTag whole,
+                        boolean linked, int missing) {
         private static final long[] NONE = new long[2];
+
+        /** Whether such an upgrade is in the block and nothing at all in it changed, its look included. */
+        boolean sameWithEndlessUpgrade(HandlerStore after) {
+            return whole != null && whole.equals(after.whole);
+        }
+
+        boolean vending() {
+            return upgrades.containsKey(VENDING_UPGRADE);
+        }
+
+        /** How many upgrades of {@code held}'s kind came in; 0 when none did or any other upgrade came or went too. */
+        long upgradesGained(ItemStack held, HandlerStore after) {
+            Map<String, Long> moved = new HashMap<>(after.upgrades);
+            upgrades.forEach((id, count) -> moved.merge(id, -count, Long::sum));
+            moved.values().removeIf(count -> count == 0);
+            return moved.size() != 1 ? 0
+                    : Math.max(0, moved.getOrDefault(InventoryItemIdentity.of(held).registryId(), 0L));
+        }
 
         /**
          * Whether the block's own saved data gained and lost exactly the items its handler did. A handler alone does not
@@ -341,8 +365,69 @@ final class DirectStoreSources {
         if (handler == null || handler.getSlots() > MAX_SLOTS || lootBehind(handler)) return null;
         Map<String, long[]> saved = new HashMap<>();
         CompoundTag data = holder.saveWithoutMetadata(level.registryAccess());
+        keepRedrawNote(holder, data);
         savedItems(data, null, saved, savedPicture(data));
-        return new HandlerStore(readHandler(handler, false), saved);
+        Map<String, Long> upgrades = savedUpgrades(data);
+        CompoundTag whole = Collections.disjoint(upgrades.keySet(), ENDLESS_UPGRADES) ? null : data.copy();
+        if (whole != null) whole.remove(REDRAW_NOTE);
+        return new HandlerStore(readHandler(handler, false), saved, upgrades, whole, linked(data), missingDrawers(data));
+    }
+
+    /** Sophisticated Storage's note to redraw a block. It says nothing about items, and any save of the block clears it. */
+    private static final String REDRAW_NOTE = "updateBlockRender";
+
+    /** Sets the note again that reading {@code holder} has just cleared, so that the mod finds its block as it was. */
+    private static void keepRedrawNote(BlockEntity holder, CompoundTag data) {
+        if (!data.getBoolean(REDRAW_NOTE)) return;
+        try {
+            holder.getClass().getMethod("setUpdateBlockRender").invoke(holder);
+        } catch (ReflectiveOperationException | LinkageError otherBlock) {
+            // Another mod's block with a field of that name: there is nothing to set.
+        }
+    }
+
+    /** Storage Drawers' creative upgrade: the drawer always shows the same huge number, whatever goes in or out. */
+    private static final String VENDING_UPGRADE = "storagedrawers:creative_vending_upgrade";
+    /** That one, and those that let a full drawer or barrel swallow more of what it holds. */
+    private static final Set<String> ENDLESS_UPGRADES = Set.of(VENDING_UPGRADE, "storagedrawers:void_upgrade",
+            "sophisticatedstorage:void_upgrade", "sophisticatedstorage:advanced_void_upgrade");
+
+    /**
+     * The upgrades in a Storage Drawers drawer or a Sophisticated Storage block: only the places where these mods save
+     * them, so an upgrade that lies in the block as an item is none. A linked block saves none of its own, only the
+     * picture of the group's, with an empty entry for each empty place; any other block's picture would count twice.
+     */
+    private static Map<String, Long> savedUpgrades(CompoundTag data) {
+        ListTag drawer = data.getList("Upgrades", Tag.TAG_COMPOUND);
+        CompoundTag wrapper = data.getCompound("storageWrapper");
+        ListTag barrel = linked(data) ? wrapper.getCompound("renderInfo").getList("upgradeItems", Tag.TAG_COMPOUND)
+                : wrapper.getCompound("contents").getCompound("upgradeInventory").getList("Items", Tag.TAG_COMPOUND);
+        Map<String, Long> upgrades = new HashMap<>();
+        for (ListTag list : List.of(drawer, barrel)) {
+            for (Tag tag : list) {
+                CompoundTag upgrade = (CompoundTag) tag;
+                if (upgrade.isEmpty()) continue;
+                upgrades.merge(upgrade.getString("id"),
+                        upgrade.contains("count", Tag.TAG_ANY_NUMERIC) ? upgrade.getLong("count") : 1, Long::sum);
+            }
+        }
+        return upgrades;
+    }
+
+    /** What Storage Drawers' Drawer Puller gives: the drawer as an item, without or with what was in it. */
+    static final Set<String> PULLED_DRAWERS = Set.of("storagedrawers:detached_drawer",
+            "storagedrawers:detached_drawer_full");
+
+    private static int missingDrawers(CompoundTag data) {
+        int missing = 0;
+        for (Tag drawer : data.getList("Drawers", Tag.TAG_COMPOUND)) {
+            if (((CompoundTag) drawer).getBoolean("Missing")) missing++;
+        }
+        return missing;
+    }
+
+    private static boolean linked(CompoundTag data) {
+        return data.contains("linkedStorageEndpoint", Tag.TAG_COMPOUND);
     }
 
     /**
@@ -523,6 +608,12 @@ final class DirectStoreSources {
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             return false;
         }
+    }
+
+    /** Draconic Evolution's Placed Item: the mod removes the block in the same click that gives out its last item. */
+    static boolean placedItem(Object owner) {
+        return owner != null
+                && owner.getClass().getName().equals("com.brandon3055.draconicevolution.blocks.tileentity.TilePlacedItem");
     }
 
     /** An owned leaf {@link SimpleContainer}: a proven bound subclass, or every listener the owner. */

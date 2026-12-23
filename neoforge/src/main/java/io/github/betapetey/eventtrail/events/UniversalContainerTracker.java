@@ -38,6 +38,7 @@ import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.action.ItemShellContents;
 import io.github.betapetey.eventtrail.inventory.action.ItemShellContents.StashShell;
 import io.github.betapetey.eventtrail.inventory.core.EvidenceKind;
+import io.github.betapetey.eventtrail.inventory.core.FramingTableScreen;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
@@ -45,9 +46,11 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormali
 import io.github.betapetey.eventtrail.inventory.core.NamedMachineStores;
 import io.github.betapetey.eventtrail.inventory.core.RefinedStorageAutocrafterManager;
 import io.github.betapetey.eventtrail.inventory.core.SecurityCraftOwnedScreens;
+import io.github.betapetey.eventtrail.inventory.core.TackleBoxScreen;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.inventory.core.DraconicOwnedMachines;
 import io.github.betapetey.eventtrail.inventory.adapters.mekanism.MekanismMenuAdapter;
+import io.github.betapetey.eventtrail.inventory.adapters.mekanism.MekanismQioMenuAdapter;
 import io.github.betapetey.eventtrail.inventory.core.WholeMenuPhysicalTargetResolver;
 import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.AccessKind;
@@ -55,6 +58,8 @@ import io.github.betapetey.eventtrail.inventory.moving.MovingStorageEpoch;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.DirectStoreActions;
+import io.github.betapetey.eventtrail.events.platform.LecternTakes;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
@@ -84,6 +89,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ServerPlayerGameMode;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
@@ -222,6 +228,7 @@ public final class UniversalContainerTracker {
     private static final String SITE_SLOT_VIEW = "menu slot view";
     private static final String SITE_ACTION_CAPTURE = "menu action capture";
     private static final String UNMATCHED_POUR = "fluid moved without a matching container";
+    private static final String UNMATCHED_OWN_CELLS = "the screen's own cells changed without a matching move";
     private static final String SITE_ACTION_ROLE = "menu action role";
     private static final String SITE_OBSERVED_SLOTS = "menu observed slots";
     private static final String SITE_ACTION_RECONCILE = "menu action reconcile";
@@ -235,6 +242,10 @@ public final class UniversalContainerTracker {
             "appeng.menu.implementations.InterfaceMenu",
             "appeng.menu.implementations.DriveMenu",
             "appeng.menu.implementations.MEChestMenu");
+    /** Mekanism's QIO Dashboard, the block and the item, by exact class name for the same reason. */
+    private static final Set<String> MEKANISM_DASHBOARDS = Set.of(
+            "mekanism.common.inventory.container.tile.QIODashboardContainer",
+            "mekanism.common.inventory.container.item.PortableQIODashboardContainer");
     private static final long TARGET_TTL_MS = 5_000L;
     private static final Map<UUID, RecentTarget> RECENT_TARGETS = new ConcurrentHashMap<>();
     /** Own-slot "opened" line, F7 (KL-168): each tracked player's latest input tick and its input count. */
@@ -679,9 +690,9 @@ public final class UniversalContainerTracker {
      * own use, and a screen opened then is refused as NO_BLOCK_USE (a row lost and counted, never a wrong row). A
      * screen the canceling handler opens inside its handler opens before the click is armed and is refused the same
      * way; that open uses the click up. A screen it opens later in the same tick (for example through the server's task
-     * queue) opens after the arming, and if the block's own use opened nothing it is written for the clicked block (a
-     * known limitation). A BLOCK-phase handler at LOWEST registered after EventTrail's runs after the arming, canceled
-     * or not (also a known limitation). LOWEST, so another mod's BLOCK-phase handler above LOWEST, the held item's
+     * queue) opens after the click has ended ({@link #blockClickEnded}) and is refused too. A BLOCK-phase handler at
+     * LOWEST registered after EventTrail's runs after the arming, canceled or not; the screen it opens is refused by the
+     * way it was opened ({@link #openedByListener}). LOWEST, so another mod's BLOCK-phase handler above LOWEST, the held item's
      * {@code onItemUseFirst} (ITEM_BEFORE_BLOCK) and any click handler that runs after EventTrail's record all run
      * before the click is armed: a screen opened there finds it not armed and is refused. Arms only this player's
      * main-hand use, on a server-side level, of the recorded position in the click's own dimension on the click's own
@@ -711,6 +722,23 @@ public final class UniversalContainerTracker {
             throw fatal;
         } catch (Throwable failure) {
             setAsideClick(actor);
+        }
+    }
+
+    /**
+     * Own-slot "opened" line: the game has finished handling {@code player}'s click on a block, so the block's own use
+     * is over. A screen that opens from here on, even in the same tick, is not proven to be that block's. A block that
+     * opens its own screen through the server's task queue loses its line this way. The game first hands the packet
+     * over on the network thread, where nothing has been handled yet, so only the server's own thread counts.
+     */
+    public static void blockClickEnded(ServerPlayer player) {
+        try {
+            if (player == null || player.server == null || !player.server.isSameThread()) return;
+            RECENT_TARGETS.computeIfPresent(player.getUUID(), (id, target) -> target.disarmed());
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            setAsideClick(player);
         }
     }
 
@@ -812,8 +840,8 @@ public final class UniversalContainerTracker {
         if (existing != null && existing.digitalMinerBoundingUse && existing.menu == menu
                 && player.containerMenu == menu) return;
         SESSIONS.remove(id);
-        RecentTarget remembered = consumeRecentTarget(
-                RECENT_TARGETS, id, player.level().dimension(), System.currentTimeMillis());
+        RecentTarget remembered = framingTableClick(player, menu, consumeRecentTarget(
+                RECENT_TARGETS, id, player.level().dimension(), System.currentTimeMillis()));
         MachineScreen machine = machineScreenOpened(player, menu);
         RecentTarget clicked = remembered == null ? reopenedConduit(player, menu) : remembered;
 
@@ -871,6 +899,9 @@ public final class UniversalContainerTracker {
             MenuAdapterContext contextForSelection = new MenuAdapterContext(menu, player, physical.isPresent());
             MenuTransactionAdapterRegistry.Selection selection = AE2_MACHINE_MENUS.contains(menu.getClass().getName())
                     ? selectAe2Machine(contextForSelection, ae2MachineAdapter)
+                    : MEKANISM_DASHBOARDS.contains(menu.getClass().getName())
+                    ? selectBeside(contextForSelection, MekanismQioMenuAdapter::new, MekanismQioMenuAdapter.ID,
+                            "QIO Dashboard adapter")
                     : ADAPTERS.select(contextForSelection);
             if (openedByBacking && selection.adapter() != STANDARD_PHYSICAL) {
                 physical = Optional.empty();
@@ -1330,8 +1361,13 @@ public final class UniversalContainerTracker {
 
     private static MenuTransactionAdapterRegistry.Selection selectAe2Machine(
             MenuAdapterContext context, Supplier<MenuTransactionAdapter> adapterFactory) {
-        String id = Ae2MachineMenuAdapter.ID;
-        String reason = "AE2 machine adapter unavailable";
+        return selectBeside(context, adapterFactory, Ae2MachineMenuAdapter.ID, "AE2 machine adapter");
+    }
+
+    /** The mod's second adapter, for the few screens that its registered one can't read. */
+    private static MenuTransactionAdapterRegistry.Selection selectBeside(
+            MenuAdapterContext context, Supplier<MenuTransactionAdapter> adapterFactory, String id, String what) {
+        String reason = what + " unavailable";
         try {
             MenuTransactionAdapter adapter = adapterFactory.get();
             if (adapter != null && adapter.match(context) == AdapterMatch.SUPPORTED) {
@@ -1340,7 +1376,7 @@ public final class UniversalContainerTracker {
             }
         } catch (RuntimeException | LinkageError failure) {
             // This screen is independent of the registered terminal adapter and its fail-safe state.
-            reason = "AE2 machine adapter failed: " + EventTrailDiagnostics.safeFailureSummary(failure);
+            reason = what + " failed: " + EventTrailDiagnostics.safeFailureSummary(failure);
         }
         return new MenuTransactionAdapterRegistry.Selection(
                 MenuTransactionAdapterRegistry.Outcome.BLOCKED, null, id, reason);
@@ -1428,7 +1464,8 @@ public final class UniversalContainerTracker {
      * counted NO_ITEM_SLOTS only when the clicked block also exposes no container and no item handler). F7 (KL-168,
      * Owner Q381 "F7: (1)."): also only when the click was the player's only counted input in its tick and the player
      * rides nothing with its own inventory screen (else OTHER_INPUT), and the other-block check reads through NeoForge's
-     * sided, range and combined wrappers ({@link #slotStorageRefusal}). The row names
+     * sided, range and combined wrappers ({@link #slotStorageRefusal}). The click must still be going on and no event
+     * listener or script may have opened the screen ({@link #openedByListener}; else NO_BLOCK_USE). The row names
      * the clicked block and carries the "items not tracked" provider; no item row is ever written for the screen. Any
      * other open gets no row and is counted (one WARN per reason per server start); it never blocks the menu. Returns
      * whether the OPEN was handed to the access bridge. Nothing it throws reaches the open short of a
@@ -1473,13 +1510,18 @@ public final class UniversalContainerTracker {
                 // Owner Q16: a screen that stores no items writes no OPEN or CLOSE row. Decision 32 A: only when the
                 // clicked block also holds no items the server can see (no container, no item handler).
                 refusal = ItemsNotTrackedOpens.Refusal.NO_ITEM_SLOTS;
+            } else if (openedByListener()) {
+                refusal = ItemsNotTrackedOpens.Refusal.NO_BLOCK_USE;
             }
             if (refusal == null) {
                 BlockPos pos = recent.pos;
                 BlockEntity opened = block;
+                // A lectern's screen has no adapter, but its one item move, the book taken, is logged by LecternTakes.
+                boolean lectern = LecternTakes.watches(menu, opened);
+                String key = physicalContextKey(level.dimension(), pos);
                 ContainerTarget nativeTarget = ContainerTarget.block(level.dimension().location().toString(), pos,
                         containerAccessDisplayLabel(player, pos, recent.label), BackingContextKind.WORLD_BLOCK,
-                        ITEMS_NOT_TRACKED_KEY + physicalContextKey(level.dimension(), pos) + ":" + clickedId);
+                        lectern ? key : ITEMS_NOT_TRACKED_KEY + key + ":" + clickedId);
                 // The CLOSE row's guard (review-01 NIT-2: with the player-entity check the two physical guards carry).
                 Optional<PhysicalContainerLocationBinding> binding = PhysicalContainerLocationBinding.capture(level,
                         nativeTarget, List.of(opened), () -> player.level() == level
@@ -1496,11 +1538,12 @@ public final class UniversalContainerTracker {
                                 accessTarget.stableContextKey());
                     }
                     ContainerAccessTargetSnapshot target = ContainerAccessTargetSnapshot.from(accessTarget,
-                            clickedId, ContainerAccessPayloadCodec.ITEMS_NOT_TRACKED_PROVIDER);
+                            clickedId, lectern ? STANDARD_PHYSICAL.adapterId()
+                                    : ContainerAccessPayloadCodec.ITEMS_NOT_TRACKED_PROVIDER);
                     NeoForgeContainerAccessAuditBridge.observeOpen(player, menu, target,
                             binding.orElseThrow().accessGuard());
                     // review-01 NIT-1: counted once the bridge returned, so a failure there is never also "written".
-                    ItemsNotTrackedOpens.written();
+                    if (!lectern) ItemsNotTrackedOpens.written();
                     if (blockItems != null && blockItems.unreadable() != null) {
                         // Decision 32 A: kept because the clicked block's item handler could not be read.
                         ItemsNotTrackedOpens.blockItemsUnread(clickedId, screenId(menu), blockItems.unreadable());
@@ -1516,6 +1559,21 @@ public final class UniversalContainerTracker {
             ItemsNotTrackedOpens.refused(ItemsNotTrackedOpens.Refusal.CHECK_FAILED, clickedId, null);
             return false;
         }
+    }
+
+    private static final StackWalker OPENER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    /**
+     * Whether an event listener or a script opened the screen that is opening now: one stands between the {@code
+     * openMenu} call and the game's handling of the click. In the clicked block's own use there is none. The listeners
+     * of the open event itself, EventTrail's among them, are called by {@code openMenu} and don't count.
+     */
+    private static boolean openedByListener() {
+        return OPENER.walk(stack -> stack
+                .dropWhile(frame -> !frame.getMethodName().equals("openMenu")
+                        || !Player.class.isAssignableFrom(frame.getDeclaringClass()))
+                .takeWhile(frame -> frame.getDeclaringClass() != ServerPlayerGameMode.class)
+                .anyMatch(frame -> DirectStoreActions.isListener(frame.getClassName())));
     }
 
     /**
@@ -1572,7 +1630,8 @@ public final class UniversalContainerTracker {
             this.fields = fields;
         }
 
-        ItemsNotTrackedOpens.Refusal refusal(Object storage, int depth) throws ReflectiveOperationException {
+        ItemsNotTrackedOpens.Refusal refusal(Object shown, int depth) throws ReflectiveOperationException {
+            Object storage = FramingTableScreen.tableOf(shown);
             if (storage == null || storage == inventory) return null;
             if (storage instanceof CompoundContainer) return ItemsNotTrackedOpens.Refusal.OTHER_BLOCK;
             if (storage instanceof BlockEntity other) {
@@ -2311,7 +2370,7 @@ public final class UniversalContainerTracker {
         }
 
         if (session.strategy == ObservationStrategy.AUTHORITATIVE_OPERATION) {
-            return beginAuthoritativeAction(player, menu, session);
+            return beginAuthoritativeAction(player, menu, session, clickedSlotIndex, clickType);
         }
         if (session.strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL) return null;
 
@@ -2580,13 +2639,18 @@ public final class UniversalContainerTracker {
         }
     }
 
+    /** The clicks that take a shown crafting result. A creative middle click copies it and uses nothing up. */
+    private static boolean takesResult(ClickType clickType) {
+        return clickType == ClickType.PICKUP || clickType == ClickType.QUICK_MOVE
+                || clickType == ClickType.SWAP || clickType == ClickType.THROW;
+    }
+
     private static MenuResultProbe probeMenuResult(
             ServerPlayer player, Session session, int clickedSlotIndex, ClickType clickType,
             InventorySlotRole clickedRole) {
         try {
             if (clickedRole != InventorySlotRole.CRAFTING_OUTPUT
-                    || (clickType != ClickType.PICKUP && clickType != ClickType.QUICK_MOVE
-                            && clickType != ClickType.SWAP && clickType != ClickType.THROW)
+                    || !takesResult(clickType)
                     || clickedSlotIndex < 0 || clickedSlotIndex >= session.menu.slots.size()) {
                 return null;
             }
@@ -2617,9 +2681,18 @@ public final class UniversalContainerTracker {
     /** Begins one exact optional-mod action that does not use the vanilla click packet. */
     public static ActionToken beforeAuthoritativeMenuAction(
             ServerPlayer player, AbstractContainerMenu menu) {
+        return beforeAuthoritativeMenuAction(player, menu, -1, null);
+    }
+
+    /**
+     * The same for a mod's own packet that takes a crafting result: the slot it takes from, and QUICK_MOVE when it can
+     * craft more than once. Any other packet has no slot and a null click type.
+     */
+    public static ActionToken beforeAuthoritativeMenuAction(
+            ServerPlayer player, AbstractContainerMenu menu, int slotIndex, ClickType clickType) {
         // R2-menu: the outermost catch of this entry point.
         try {
-            return startAuthoritativeMenuAction(player, menu);
+            return startAuthoritativeMenuAction(player, menu, slotIndex, clickType);
         } catch (Throwable failure) {
             entryFailed("exact container action start", player, failure);
             return null;
@@ -2627,7 +2700,7 @@ public final class UniversalContainerTracker {
     }
 
     private static ActionToken startAuthoritativeMenuAction(
-            ServerPlayer player, AbstractContainerMenu menu) {
+            ServerPlayer player, AbstractContainerMenu menu, int slotIndex, ClickType clickType) {
         if (player == null || menu == null || !preparePlayerTracking(player)) return null;
         Session session = SESSIONS.get(player.getUUID());
         if (session == null
@@ -2638,11 +2711,11 @@ public final class UniversalContainerTracker {
                 || !EventTrailManager.getInstance().admitCapture()) {
             return null;
         }
-        return beginAuthoritativeAction(player, menu, session);
+        return beginAuthoritativeAction(player, menu, session, slotIndex, clickType);
     }
 
     private static ActionToken beginAuthoritativeAction(
-            ServerPlayer player, AbstractContainerMenu menu, Session session) {
+            ServerPlayer player, AbstractContainerMenu menu, Session session, int slotIndex, ClickType clickType) {
         if (ACTIVE_AUTHORITATIVE_ACTION.get() != null) {
             invalidateSession(player, session, "nested authoritative action");
             return null;
@@ -2655,12 +2728,14 @@ public final class UniversalContainerTracker {
                 endActionOrSession(player, session, adapterFailures, "authoritative target");
                 return null;
             }
+            OwnCellsClick ownCells = beginOwnCells(player, menu, session, slotIndex, clickType);
             session.actionInProgress = true;
             ActionToken token = ActionToken.authoritative(
                     player,
                     session,
                     session.nextActionSequence(),
                     resolved.orElseThrow());
+            token.ownCells = ownCells;
             ACTIVE_AUTHORITATIVE_ACTION.set(token);
             return token;
         } catch (RuntimeException | LinkageError failure) {
@@ -2668,6 +2743,20 @@ public final class UniversalContainerTracker {
             endActionOrSession(player, session, adapterFailures, "authoritative action");
             return null;
         }
+    }
+
+    /** Reads the cells the screen keeps beside its item list, or null when it has none. */
+    private static OwnCellsClick beginOwnCells(
+            ServerPlayer player, AbstractContainerMenu menu, Session session, int slotIndex, ClickType clickType) {
+        var context = new MenuAdapterContext(menu, player, false);
+        var cells = session.adapter.ownCells(context);
+        if (cells.isEmpty()) return null;
+        ItemStack result = ItemStack.EMPTY;
+        if (takesResult(clickType) && slotIndex >= 0 && slotIndex < menu.slots.size()) {
+            Slot slot = menu.getSlot(slotIndex);
+            if (session.adapter.isWorldGridCraftOutput(context, slotIndex, slot)) result = slot.getItem();
+        }
+        return new OwnCellsClick(player, menu, cells.orElseThrow(), result, clickType);
     }
 
     /**
@@ -2943,9 +3032,26 @@ public final class UniversalContainerTracker {
                         reportUnattributableAction(session.adapter, "command-during-wireless-encoding-action");
                         return;
                     }
+                    boolean dashboard = MekanismQioMenuAdapter.ID.equals(session.adapter.adapterId());
+                    if (dashboard && token.authoritativeCollector.pendingCount() > 0 && token.commandDuringAction()) {
+                        token.abortAuthoritative();
+                        reportUnattributableAction(session.adapter, "command during a QIO Dashboard action");
+                        return;
+                    }
                     collectPour(player, session, token);
-                    List<AuthoritativeTransactionCollector.Transfer> transfers =
-                            token.authoritativeCollector.commit();
+                    boolean complete = token.authoritativeCollector.open();
+                    List<AuthoritativeTransactionCollector.Transfer> transfers = dashboard
+                            ? token.authoritativeCollector.commitNet() : token.authoritativeCollector.commit();
+                    if (complete && token.ownCells != null) {
+                        var settled = token.ownCells.settle(player, menu, transfers, token.tossed,
+                                session.adapter.ownCells(new MenuAdapterContext(menu, player, false)),
+                                token.commandDuringAction());
+                        if (settled.isEmpty()) {
+                            reportUnattributableAction(session.adapter, UNMATCHED_OWN_CELLS);
+                            return;
+                        }
+                        transfers = settled.orElseThrow();
+                    }
                     // A2-44: every transfer's evidence is built first; the action is then published once, whole.
                     List<InventoryTransactionEvidence> action = new ArrayList<>(transfers.size());
                     for (AuthoritativeTransactionCollector.Transfer transfer : transfers) {
@@ -2980,7 +3086,7 @@ public final class UniversalContainerTracker {
                     actionGuardRefused(session);
                     return;
                 }
-                CapturedActionState after = capturePhysicalAction(player, session);
+                CapturedActionState after = settleTackleBox(menu, token, capturePhysicalAction(player, session));
                 if (after == null) {
                     endActionOrSession(player, session, adapterFailures, "post-action");
                     return;
@@ -3128,6 +3234,25 @@ public final class UniversalContainerTracker {
                 // GF-NESTED: only after ordinary correlation rejected a click that an item-click
                 // override handled. Every row the first pass writes stays as it is.
                 PhysicalInventoryRoleResolver.Result nestedRoles = null;
+                if (!result.accepted() && FramingTableScreen.isMenu(menu) && !token.commandDuringAction()) {
+                    var put = FramingTableScreen.putFramed(
+                            token.before.device(), after.device(), token.before.custody(), after.custody());
+                    if (put.isPresent()) {
+                        var cells = put.orElseThrow();
+                        var retry = PhysicalInventoryActionCorrelator.correlateExact(
+                                new PhysicalInventoryActionCorrelator.Snapshot(cells.before(),
+                                        token.before.custody().player(), token.before.custody().cursor()),
+                                new PhysicalInventoryActionCorrelator.Snapshot(cells.after(),
+                                        after.custody().player(), after.custody().cursor()), session.cursorEscrow);
+                        if (retry.accepted()) {
+                            result = retry;
+                            nestedRoles = PhysicalInventoryRoleResolver.resolve(retry,
+                                    withStorage(new PhysicalInventoryRoleResolver.RoleSnapshot(Map.of()), cells.before()),
+                                    withStorage(new PhysicalInventoryRoleResolver.RoleSnapshot(Map.of()), cells.after()),
+                                    session.cursorRoleEscrow);
+                        }
+                    }
+                }
                 if (!result.accepted() && overrideProof.isPresent()) {
                     NestedClickCustody.Outcome nested = NestedClickCustody.resolve(
                             overrideProof.orElseThrow(),
@@ -3980,6 +4105,16 @@ public final class UniversalContainerTracker {
         if (active != null) active.abortAuthoritative();
     }
 
+    /** Counts each item of a Tackle Box once; see {@link TackleBoxScreen#settle}. */
+    private static CapturedActionState settleTackleBox(
+            AbstractContainerMenu menu, ActionToken token, CapturedActionState after) {
+        if (after == null || !TackleBoxScreen.isMenu(menu)) return after;
+        var box = TackleBoxScreen.settle(
+                token.before.device(), after.device(), token.before.custody(), after.custody());
+        token.before = token.before.withDevice(box.before());
+        return after.withDevice(box.after());
+    }
+
     private static CapturedActionState capturePhysicalAction(
             ServerPlayer player, Session session) {
         if (session.physicalLocation != null && currentPhysicalTarget(player, session).isEmpty()) return null;
@@ -4623,7 +4758,9 @@ public final class UniversalContainerTracker {
                 && !retainsRobitCraftEscrow(session, token, after, evidence)) {
             return OptionalLong.empty();
         }
-        boolean partialQuickMove = session.isAdapterEntityMenu() && evidence.repairCommit().isEmpty();
+        // The Framing Table uses up what the whole shown stack costs even when only part of it fits.
+        boolean partialQuickMove = session.isAdapterEntityMenu() && evidence.repairCommit().isEmpty()
+                || FramingTableScreen.isMenu(session.menu);
         WorldGridCraft.Result craft;
         if (token.clickType == ClickType.THROW) {
             // The drop key throws the whole shown result. ThrowClick already matched the toss to the shown item.
@@ -5807,20 +5944,21 @@ public final class UniversalContainerTracker {
 
     /**
      * Mekanism's bounding block forwards use to its recorded main position. Accept that route
-     * only for an already selected generator builder menu and the exact live bounding block entity.
+     * only for an already selected generator or machine menu and the exact live bounding block entity.
      */
     private static RecentTarget generatorOwnerClick(ServerPlayer player, AbstractContainerMenu menu, AdapterKey key,
             RecentTarget clicked, Optional<MenuPhysicalBlockTarget> resolved) {
         if (key != AdapterKey.MEKANISM || clicked == null || clicked.entityInteraction != null
-                || resolved.isEmpty() || matchesResolvedPhysicalTarget(clicked, resolved)
-                || !MEKANISM_BUILDER_MAIN_MENU.equals(menu.getClass().getName())) return clicked;
+                || resolved.isEmpty() || matchesResolvedPhysicalTarget(clicked, resolved)) return clicked;
         var target = resolved.orElseThrow();
         if (!clicked.dimension.equals(target.dimension())) return clicked;
         BlockEntity owner = player.level().getBlockEntity(target.position());
-        if (owner == null || !MEKANISM_GENERATOR_TILES.equals(owner.getClass().getPackageName())) return clicked;
+        if (owner == null) return clicked;
         String ownerType = owner.getClass().getSimpleName();
-        if (!"TileEntityAdvancedSolarGenerator".equals(ownerType)
-                && !"TileEntityWindGenerator".equals(ownerType)) return clicked;
+        boolean tallGenerator = MEKANISM_BUILDER_MAIN_MENU.equals(menu.getClass().getName())
+                && MEKANISM_GENERATOR_TILES.equals(owner.getClass().getPackageName())
+                && ("TileEntityAdvancedSolarGenerator".equals(ownerType) || "TileEntityWindGenerator".equals(ownerType));
+        if (!tallGenerator && !MekanismMenuAdapter.isMachineByItsCells(menu.getClass(), owner.getClass())) return clicked;
         BlockEntity part = player.level().getBlockEntity(clicked.pos);
         if (part == null || part.isRemoved() || part.getLevel() != player.level()
                 || !part.getBlockPos().equals(clicked.pos)
@@ -5852,6 +5990,15 @@ public final class UniversalContainerTracker {
             LOGGER.debug("Could not resolve the Mekanism structure of the clicked glass");
             return false;
         }
+    }
+
+    /** A click on the half of a Framing Table that keeps no items counts at the half beside it, whose screen opens. */
+    private static RecentTarget framingTableClick(
+            ServerPlayer player, AbstractContainerMenu menu, RecentTarget clicked) {
+        if (clicked == null || !FramingTableScreen.isMenu(menu)) return clicked;
+        return FramingTableScreen.besideClickedHalf(player.level().getBlockState(clicked.pos), clicked.pos)
+                .map(owner -> new RecentTarget(clicked.dimension, owner, clicked.label, clicked.whenMs))
+                .filter(owner -> ownedProofPasses(player, menu, owner)).orElse(clicked);
     }
 
     private static MenuAdapterContext framedChestOpenContext(
@@ -6980,6 +7127,12 @@ public final class UniversalContainerTracker {
             return new RecentTarget(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, true,
                     entityInteraction, blockInput, boundingPart);
         }
+
+        /** The block's own use is over: this click proves no later screen. Everything else about it stays. */
+        RecentTarget disarmed() {
+            return !armed ? this : new RecentTarget(dimension, pos, label, whenMs, tick, blockId, itemMayOpen, false,
+                    entityInteraction, blockInput, boundingPart);
+        }
     }
 
     record EntityInteraction(Entity entity, UUID uuid, Level level) {}
@@ -7013,7 +7166,12 @@ public final class UniversalContainerTracker {
     private record CapturedActionState(
             PhysicalInventoryActionCorrelator.Snapshot custody,
             BoundedMenuInventoryView.Capture device,
-            List<HeldBackingStacks.Pin> held) {}
+            List<HeldBackingStacks.Pin> held) {
+        private CapturedActionState withDevice(BoundedMenuInventoryView.Capture counted) {
+            return new CapturedActionState(new PhysicalInventoryActionCorrelator.Snapshot(
+                    counted.totals(), custody.player(), custody.cursor()), counted, held);
+        }
+    }
 
     // A command that ran and finished between two drag packets is not part of the drag, even when it changed the held
     // item (Owner 8:30 AM 12-20: "an insert is an insert, even mid-drag"): the receipt is built from the slots and
@@ -7153,7 +7311,7 @@ public final class UniversalContainerTracker {
         private final AbstractContainerMenu actionMenu;
         private final long proofSessionId;
         private final long actionSequence;
-        private final CapturedActionState before;
+        private CapturedActionState before;
         private final ItemClickOverrideProof.StashSlot stashSlot;
         private final ClickType clickType;
         private final InventorySlotRole clickedRole;
@@ -7173,6 +7331,8 @@ public final class UniversalContainerTracker {
         private Map<Object, Long> fluidsBefore;
         /** For an exact action: set by the first fluid its storage was asked about. */
         private Pour pour;
+        /** For an exact action: the screen's own cells and the player's items before it. */
+        private OwnCellsClick ownCells;
         private final boolean handWasEmpty;
         private final List<ItemStack> tossed = new ArrayList<>();
         /** What the filter cells held before the click; null when they could not be read. */
@@ -7347,12 +7507,14 @@ public final class UniversalContainerTracker {
         }
 
         /**
-         * A command inside a click in a generator's, Induction Matrix's or Dynamic Tank's screen, or in a Digital Miner's
-         * opened through a side block.
+         * A command inside a click in the screen of a generator, an Induction Matrix, a Dynamic Tank or one of the
+         * machines known by their cells, in a Digital Miner's opened through a side block, or in that of a Personal Chest
+         * or Barrel in the hand.
          */
         private boolean generatorCommandTainted() {
             return commandDuringAction()
-                    && (session.digitalMinerBoundingUse || session.isMekanismGeneratorOrStructureMenu());
+                    && (session.digitalMinerBoundingUse || session.isMekanismGeneratorOrStructureMenu()
+                            || session.adapter == HELD_ITEM && HeldItemHandlerMenuAdapter.isMekanismChestMenu(session.menu));
         }
 
         private boolean commandDuringAction() {
@@ -7594,12 +7756,13 @@ public final class UniversalContainerTracker {
 
         private boolean isMekanismGeneratorOrStructureMenu() {
             // The selected adapter already proved the exact tile/menu pair and membership of every backing cell.
-            if (physicalBacking == null || !MEKANISM_BUILDER_MAIN_MENU.equals(menu.getClass().getName())
-                    || adapterKey(adapter) != AdapterKey.MEKANISM) return false;
+            if (physicalBacking == null || adapterKey(adapter) != AdapterKey.MEKANISM) return false;
             List<Object> owners = physicalBacking.ownershipMembers();
-            return owners.size() == 1 && owners.getFirst() instanceof BlockEntity owner
-                    && (owner.getClass().getPackageName().startsWith(MEKANISM_GENERATOR_TILES)
-                            || MekanismMenuAdapter.isMatrixOrTank(owner));
+            if (owners.size() != 1 || !(owners.getFirst() instanceof BlockEntity owner)) return false;
+            return MekanismMenuAdapter.isMachineByItsCells(menu.getClass(), owner.getClass())
+                    || MEKANISM_BUILDER_MAIN_MENU.equals(menu.getClass().getName())
+                            && (owner.getClass().getPackageName().startsWith(MEKANISM_GENERATOR_TILES)
+                                    || MekanismMenuAdapter.isMatrixOrTank(owner));
         }
 
         private boolean isSecurityCraftScanner() {

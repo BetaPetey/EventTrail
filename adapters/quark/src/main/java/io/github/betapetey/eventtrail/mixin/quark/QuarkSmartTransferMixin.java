@@ -7,6 +7,7 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.hooks.HookGuard;
 import io.github.betapetey.eventtrail.adapters.hooks.HookSite;
 import io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkSmartTransferActions;
+import io.github.betapetey.eventtrail.inventory.adapters.quark.QuarkTransferButtonActions;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -20,7 +21,10 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
-/** Observes the player, native insertion and original-slot payment for one Quark Smart Deposit. */
+/**
+ * Observes Quark's transfer buttons. Smart Deposit into a single chest is followed move by move: the player,
+ * native insertion and original-slot payment. Every other click is read before and after as a whole.
+ */
 @Pseudo
 @Mixin(targets = "org.violetmoon.quark.base.handler.InventoryTransferHandler$Transfer", remap = false)
 abstract class QuarkSmartTransferMixin {
@@ -39,7 +43,9 @@ abstract class QuarkSmartTransferMixin {
                 once.call();
                 return;
             }
-            var action = QuarkSmartTransferActions.beginNative(player, smart, getClass().getName());
+            String receiver = getClass().getName();
+            if (QuarkTransferButtonActions.run(player, smart, receiver, once::call)) return;
+            var action = QuarkSmartTransferActions.beginNative(player, smart, receiver);
             eventtrail$action = action;
             try {
                 once.call();

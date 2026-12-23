@@ -15,6 +15,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
@@ -35,7 +36,7 @@ import java.util.Map;
  * A refused claim, an unreadable store and a failure are counted in the direct-store counts, as
  * DirectStoreActions.begin counts them. An unreadable store is counted, not warned.
  */
-final class LecternTakes {
+public final class LecternTakes {
     private static final RateLimitedDiagnosticGate FAILURES = new RateLimitedDiagnosticGate(60_000);
 
     private LecternTakes() {
@@ -59,6 +60,13 @@ final class LecternTakes {
 
     static boolean amendmentsMenu(LecternMenu menu) {
         return AMENDMENTS_MENU.equals(menu.getClass().getName());
+    }
+
+    /** Whether a book taken in this screen is logged at {@code block}: a watched screen that shows that lectern's own book. */
+    public static boolean watches(AbstractContainerMenu menu, BlockEntity block) {
+        return block != null && menu instanceof LecternMenu lectern
+                && (menu.getClass() == LecternMenu.class || namedModLecternScreen(menu))
+                && onlyLecternHolding(lectern.getBook(), block.getLevel(), List.of(block)) == block;
     }
 
     static String refusal(boolean ownMenu, GameType mode, boolean exactInventory, boolean bookPresent) {

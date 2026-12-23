@@ -404,6 +404,8 @@ public final class DirectStoreActions {
          * found it ({@link #enterBlockUse}, {@link #enterBlockAttack}).
          */
         boolean ownUse;
+        /** Something that is no item joined the level in the click: an item used on the block made it, as a rocket does. */
+        boolean otherJoined;
         private boolean ownUseSeen;
         /** Nothing is wrong but a drop nobody can explain: {@link #record} may write only "not verified" rows. */
         private boolean unprovenDrop;
@@ -415,7 +417,7 @@ public final class DirectStoreActions {
         private boolean storeUnproven;
         /** Creative: a store gained the held item and his inventory kept it, so no row says that he put it there. */
         private boolean copiedPut;
-        /** Items moved while a command ran, and the one gap for that is counted. */
+        /** Items moved while a command or another player's action ran, and the one gap for that is counted. */
         private boolean commandGap;
         /** Creative: a block that may give nothing for what it loses lost an item, and nothing proves the take. */
         private boolean lostUnseen;
@@ -423,6 +425,10 @@ public final class DirectStoreActions {
         DirectStoreSources.HandlerStore handlerBefore;
         /** Items moved behind that handler in the click: a left click there is an item click too. */
         private boolean handlerMoved;
+        /** The block has a creative vending upgrade and gave something out: its number never says how many. */
+        private boolean gaveWithoutEnd;
+        /** How many whole drawers the click pulled out of the block, less those set back. */
+        private int drawersOut;
         boolean vanishing;
         CreativeSkips.Watch creative;
         /** Whether a command was already running when the click began: its moves are never the player's. */
@@ -463,7 +469,8 @@ public final class DirectStoreActions {
             this.clicked = clicked;
             this.answer = answer;
             this.readerBefore = answer == null ? null : answer.store();
-            this.target0 = location == null || (answer == null && clothFrame == null)
+            this.target0 = location == null
+                    || (answer == null && clothFrame == null && !DirectStoreSources.placedItem(blockEntity))
                     ? Optional.empty() : location.currentTarget();
             this.bareClothTarget = bareCloth ? nativeTarget : null;
             this.clothFrame = clothFrame;
@@ -1387,13 +1394,13 @@ public final class DirectStoreActions {
                         && DirectStoreSources.fastItemFramesHolder(state.getBlock(), blockEntity)) {
                     watch.frameStore = new FrameStore(hand, commandAtBegin, frameCommandActive());
                 }
-                if (answer == null && before != null && !commandActiveAtBegin
+                if (answer == null && before != null
                         && before.stream().noneMatch(DirectStoreSources.Reading::proven)) {
                     try {
                         watch.handlerBefore = DirectStoreSources.handlerStore(level, position, blockEntity);
                         // A left click at such a block may write marked rows too: a tool worn in it is no move there either.
                         if (watch.handlerBefore != null) watch.slotsBefore = slots(inventory);
-                    } catch (DirectStoreSources.Unreadable | RuntimeException unreadable) {
+                    } catch (DirectStoreSources.Unreadable | RuntimeException | LinkageError unreadable) {
                         // A mod's own code failed: the click is watched as it was without this reading.
                         watch.handlerBefore = null;
                     }
@@ -1947,11 +1954,16 @@ public final class DirectStoreActions {
             outside = true;
             if (owner.equals(GAME_MODE)) return uses == 1;
             if (owner.equals(BLOCK_STATE) && calls.contains(method)) uses++;
-            if (uses > 1 || LISTENERS.stream().anyMatch(owner::startsWith)) return false;
+            if (uses > 1 || isListener(owner)) return false;
             if (owner.equals("net.minecraft.world.item.ItemStack")
                     && (method.equals("useOn") || method.equals("onItemUseFirst"))) return false;
         }
         return false;
+    }
+
+    /** Whether this class calls event listeners, or runs a script, and so does not act for the clicked block. */
+    public static boolean isListener(String className) {
+        return LISTENERS.stream().anyMatch(className::startsWith);
     }
 
     private static boolean hookFrame(String className) {
@@ -2071,10 +2083,12 @@ public final class DirectStoreActions {
                         ? "Creative put that leaves the item in the hand" : watch.lostUnseen
                         ? "Creative take that gives nothing" : "Take with an unproven drop");
             }
-            // What a command lets fall is masked, so the count above never sees it.
+            // What a command or another player's action lets fall is masked, so the count above never sees it.
             if (refusal == Refusal.ITEM_DROPPED && watch.spills.overflowed && watch.handlerBefore == null && plainStore(watch)
-                    && !DirectStoreSources.feedingTroughHolder(watch.blockEntity) && commandInClick(watch) && storeLost(watch)) {
-                UniversalContainerTracker.reportUnattributableAction(null, "Item dropped from a block during command");
+                    && !DirectStoreSources.feedingTroughHolder(watch.blockEntity)
+                    && (watch.foreignSeen || commandInClick(watch)) && storeLost(watch)) {
+                UniversalContainerTracker.reportUnattributableAction(null, watch.foreignSeen
+                        ? "Item dropped from a block during another player's action" : "Item dropped from a block during command");
             }
             // A command's masked item join leaves the spill refusal in place and still reports a changed altar.
             if (refusal == Refusal.ITEM_DROPPED && altarCommandTainted(watch) && watch.altar.storeChanged(watch)) {
@@ -2137,9 +2151,10 @@ public final class DirectStoreActions {
 
     /** Whether a use-on watch owns the withdrawal when its store vanishes before the observer runs. */
     static boolean watchesVanishedStore(Watch watch, boolean use, boolean hadBreakSession) {
-        return watch != null && !watch.ended && watch.readerBefore != null
-                && vanishedOwner(watch.useOn, use, hadBreakSession, watch.readerBefore.rules())
-                && storeGone(watch.expected, new LiveWorld(watch));
+        if (watch == null || watch.ended) return false;
+        Set<Rule> rules = watch.readerBefore != null ? watch.readerBefore.rules()
+                : watch.answer == null && DirectStoreSources.placedItem(watch.blockEntity) ? Set.of(Rule.VANISH_OWNER) : Set.of();
+        return vanishedOwner(watch.useOn, use, hadBreakSession, rules) && storeGone(watch.expected, new LiveWorld(watch));
     }
 
     static boolean vanishedOwner(boolean useOn, boolean use, boolean hadBreakSession, Set<Rule> rules) {
@@ -2159,7 +2174,21 @@ public final class DirectStoreActions {
     static AuditLocation finishVanished(Watch watch, ScopeEvidence evidence) {
         if (watch == null || watch.ended) return null;
         watch.vanishing = true;
-        return vanishedLocation(finish(watch, evidence), watch.target0);
+        boolean placedItem = watch.answer == null;
+        // A click on the plate itself throws everything out: only what the game handed to him is his take.
+        if (placedItem && !watch.spills.entries.isEmpty() && !watch.spills.allHanded()) watch.spills.overflowed = true;
+        Refusal result = finish(watch, evidence);
+        if (placedItem && lastItemUnproven(watch, result)) {
+            UniversalContainerTracker.reportUnattributableAction(null, "Last item of a block that went with it");
+        }
+        return vanishedLocation(result, watch.target0);
+    }
+
+    /** Whether the items of a block that went with them left without a row, and no gap has been counted for them yet. */
+    private static boolean lastItemUnproven(Watch watch, Refusal result) {
+        if (watch.commandGap || watch.keptBack || watch.fallenLost || watch.copiedPut || watch.lostUnseen) return false;
+        return result == Refusal.ITEM_DROPPED || result == Refusal.UNBALANCED || result == Refusal.NO_LOCATION
+                || result == Refusal.FOREIGN_ACTION;
     }
 
     static AuditLocation vanishedLocation(Refusal result, Optional<ContainerTarget> target) {
@@ -2167,11 +2196,29 @@ public final class DirectStoreActions {
                 AuditLocation.of(where.dimensionId(), where.x(), where.y(), where.z())).orElse(null) : null;
     }
 
-    /** A command was running when a click on a registered reader's store began, or ran in it: the move may be its. */
+    /**
+     * A command was running when a click on a registered reader's store began, or ran in it: the move may be its. When the
+     * store did change, that is one counted gap.
+     */
     private static Refusal readerCommandRefusal(Watch watch) {
-        if (watch.answer != null && (watch.readerCommandAtBegin || CommandPresence.inCommand()
-                || watch.commandAtBegin != CommandEntryCount.count())) return Refusal.FOREIGN_ACTION;
-        return null;
+        if (watch.answer == null || !watch.readerCommandAtBegin && !CommandPresence.inCommand()
+                && watch.commandAtBegin == CommandEntryCount.count()) return null;
+        if (readerStoreChanged(watch)) {
+            UniversalContainerTracker.reportUnattributableAction(null, "Reader store change during command");
+        }
+        return Refusal.FOREIGN_ACTION;
+    }
+
+    /** Whether the clicked block's reader shows other items than at the click's start. False when it cannot be read. */
+    private static boolean readerStoreChanged(Watch watch) {
+        try {
+            Map<InventoryItemIdentity, Long> before = storeTotals(watch.readerBefore, false);
+            if (watch.vanishing) return !before.isEmpty();
+            DirectStoreReaders.Store now = DirectStoreReaders.again(watch.answer, watch.level);
+            return now != null && now.holder() == watch.blockEntity && !before.equals(storeTotals(now, false));
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
     }
 
     /** The scope's guards in order; null when all pass. */
@@ -2246,6 +2293,28 @@ public final class DirectStoreActions {
         // finish, record and the write all reach this refusal for one take; the take counts its gap once.
         if (watch.amendmentsTake == null || !watch.amendmentsTake.refusesForCommand()) return null;
         return Refusal.BLOCK_CHANGED;
+    }
+
+    /**
+     * A click that no number in the block shows. A full drawer or barrel with a void upgrade swallowed what he put in; a
+     * drawer with the creative vending upgrade swallows and gives without end. Everything in the block is as it was, its
+     * look included, and all that moved is of the kinds it holds and went one way.
+     */
+    private static boolean unseenMove(Watch watch, DirectStoreSources.HandlerStore after,
+                                      Map<InventoryItemIdentity, Long> playerAfter) {
+        if (watch.otherJoined || !watch.handlerBefore.sameWithEndlessUpgrade(after)) return false;
+        boolean vending = watch.handlerBefore.vending();
+        Set<InventoryItemIdentity> kinds = DirectStoreSources.totals(after.contents()).keySet();
+        var moved = UnverifiedMoves.net(watch.playerBefore, CreativeSkips.apply(playerAfter,
+                watch.creative == null ? Map.of() : watch.creative.changes()), Map.of());
+        // With no room at all everything fell, and only what fell shows the take.
+        TransactionDirection way = moved.isEmpty() ? TransactionDirection.WITHDRAWAL : moved.getFirst().direction();
+        if (way == TransactionDirection.WITHDRAWAL && !vending || moved.isEmpty() && !watch.handed) return false;
+        if (!moved.stream().allMatch(transfer -> transfer.direction() == way && kinds.contains(transfer.item()))) {
+            return false;
+        }
+        watch.gaveWithoutEnd = way == TransactionDirection.WITHDRAWAL;
+        return true;
     }
 
     private static Refusal record(Watch watch) {
@@ -2348,23 +2417,32 @@ public final class DirectStoreActions {
             boolean itemsMoved = selection.outcome() == DirectStoreSources.Outcome.ONE
                     || (selection.outcome() == DirectStoreSources.Outcome.NONE && !playerAfter.equals(watch.playerBefore)
                     && watch.before.stream().anyMatch(DirectStoreSources.Reading::proven));
-            if (!ownCheck && itemsMoved && commandInClick(watch)) {
+            if (!ownCheck && itemsMoved && (watch.foreignSeen || commandInClick(watch))) {
                 watch.commandGap = true;
-                UniversalContainerTracker.reportUnattributableAction(null, "Item move at a block during command");
-                return Refusal.BLOCK_CHANGED;
+                UniversalContainerTracker.reportUnattributableAction(null, watch.foreignSeen
+                        ? "Item move at a block during another player's action" : "Item move at a block during command");
+                return watch.foreignSeen ? Refusal.FOREIGN_ACTION : Refusal.BLOCK_CHANGED;
             }
             // No store read directly gave an answer: whether items moved behind the block's item handler instead.
             DirectStoreSources.Outcome outcome = selection.outcome();
             DirectStoreSources.HandlerStore handlerAfter = null;
+            long upgrades = 0; // an upgrade out of the hand: no handler shows the places a drawer keeps those in
             if (watch.handlerBefore != null && (outcome == DirectStoreSources.Outcome.NONE
                     || outcome == DirectStoreSources.Outcome.UNPROVEN)) {
                 try {
                     handlerAfter = DirectStoreSources.handlerStore(watch.level, watch.position, watch.blockEntity);
-                } catch (DirectStoreSources.Unreadable | RuntimeException unreadable) {
+                } catch (DirectStoreSources.Unreadable | RuntimeException | LinkageError unreadable) {
                     return Refusal.UNREADABLE;
                 }
                 if (handlerAfter == null) return Refusal.UNREADABLE;
-                if (!DirectStoreSources.changed(watch.handlerBefore.contents(), handlerAfter.contents())) handlerAfter = null;
+                watch.drawersOut = handlerAfter.missing() - watch.handlerBefore.missing();
+                if (!DirectStoreSources.changed(watch.handlerBefore.contents(), handlerAfter.contents())) {
+                    if (!watch.held.isEmpty()) upgrades = watch.handlerBefore.upgradesGained(watch.held, handlerAfter);
+                    // An empty drawer pulled out or set back: only the block's own note that it is missing shows it.
+                    if (upgrades == 0 && watch.drawersOut == 0 && !unseenMove(watch, handlerAfter, playerAfter)) {
+                        handlerAfter = null;
+                    }
+                }
             }
             if (handlerAfter != null) {
                 watch.handlerMoved = true;
@@ -2377,7 +2455,8 @@ public final class DirectStoreActions {
                 }
                 if (watch.foreignSeen) return Refusal.FOREIGN_ACTION;
                 // Items moved, but not this block's own saved ones: they are another block's, as at a controller.
-                outcome = watch.handlerBefore.ownItemsMoved(handlerAfter)
+                // An upgrade put into a linked barrel went to the whole group, which this block does not save either.
+                outcome = upgrades > 0 && !handlerAfter.linked() || watch.handlerBefore.ownItemsMoved(handlerAfter)
                         ? DirectStoreSources.Outcome.ONE : DirectStoreSources.Outcome.UNPROVEN;
             }
             watch.storeUnproven = outcome == DirectStoreSources.Outcome.MANY
@@ -2401,6 +2480,16 @@ public final class DirectStoreActions {
                     ? watch.handlerBefore.contents() : watch.before.get(selection.index()));
             Map<InventoryItemIdentity, Long> storeAfter = DirectStoreSources.totals(handlerAfter != null
                     ? handlerAfter.contents() : after.get(selection.index()));
+            if (upgrades > 0) {
+                InventoryItemIdentity upgrade = InventoryItemIdentity.of(watch.held);
+                storeBefore = Map.of();
+                storeAfter = Map.of(upgrade, upgrades);
+                // Creative: Storage Drawers leaves the hand alone, and the upgrade is in the drawer all the same.
+                if (watch.expected.mode() == GameType.CREATIVE
+                        && playerAfter.getOrDefault(upgrade, 0L).equals(watch.playerBefore.get(upgrade))) {
+                    playerAfter = CreativeSkips.apply(playerAfter, Map.of(upgrade, -upgrades));
+                }
+            }
             List<PhysicalInventoryActionCorrelator.Transfer> balanced = balance(storeBefore, watch.playerBefore,
                     storeAfter, playerAfter);
             if (watch.amendmentsTake != null) {
@@ -2438,7 +2527,6 @@ public final class DirectStoreActions {
             if (balanced == null) {
                 balanced = CreativeCopyStores.move(player, watch.block, watch.held, storeBefore, watch.playerBefore,
                         storeAfter, playerAfter);
-                if (balanced != null && watch.foreignSeen) return Refusal.FOREIGN_ACTION;
             }
             if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {
                 // FU-300 (Owner D5): the scope's guards passed, so no other player's action and no ticket work ran in it.
@@ -2600,13 +2688,16 @@ public final class DirectStoreActions {
     }
 
     private static Refusal recordUnverified(Watch watch, Map<InventoryItemIdentity, Long> playerAfter, Refusal trigger) {
-        if (watch.foreignSeen) return Refusal.FOREIGN_ACTION;
         // A left click counts only where items moved behind the block's item handler: a drawer gives its items out on one.
         boolean itemClick = watch.useOn || watch.handlerMoved;
-        if (!itemClick || watch.commandAtBegin != CommandEntryCount.count() || CommandPresence.inCommand()) {
-            return trigger;
+        if (!itemClick) return watch.foreignSeen ? Refusal.FOREIGN_ACTION : trigger;
+        if (watch.foreignSeen || commandInClick(watch) || altarCommandTainted(watch)) {
+            // One of the block's stores did change, and nothing says by whom.
+            watch.commandGap = true;
+            UniversalContainerTracker.reportUnattributableAction(null, watch.foreignSeen
+                    ? "Unverified item move during another player's action" : "Unverified item move during command");
+            return watch.foreignSeen ? Refusal.FOREIGN_ACTION : trigger;
         }
-        if (watch.commandActiveAtBegin || altarCommandTainted(watch)) return trigger;
         // The items creative kept or discarded count as moved, so creative writes the rows survival writes.
         Map<InventoryItemIdentity, Long> moved = CreativeSkips.apply(playerAfter,
                 watch.creative == null ? Map.of() : watch.creative.changes());
@@ -2650,7 +2741,8 @@ public final class DirectStoreActions {
     /**
      * Adds what fell in this click to what he {@code moved}: only at a block without a proof of its own, when every stack
      * was handed to him or fell in the block's own use, he lost none of them, and his gain and the fall together are
-     * exactly what one of the clicked block's stores lost. All of it, and true, or nothing.
+     * exactly what one of the clicked block's stores lost (a vending drawer loses nothing: there the kind must be one it
+     * gives, and a drawer pulled out is told by its own name). All of it, and true, or nothing.
      */
     private static boolean addFallen(Watch watch, Map<InventoryItemIdentity, Long> before,
                                      Map<InventoryItemIdentity, Long> moved) {
@@ -2663,7 +2755,11 @@ public final class DirectStoreActions {
         }
         for (var entry : fallen.entrySet()) {
             long gain = moved.getOrDefault(entry.getKey(), 0L) - before.getOrDefault(entry.getKey(), 0L);
-            if (gain < 0 || !storeLostExactly(watch, entry.getKey(), gain + entry.getValue())) return false;
+            if (watch.drawersOut > 0 && gain + entry.getValue() == watch.drawersOut
+                    && DirectStoreSources.PULLED_DRAWERS.contains(entry.getKey().registryId())) continue;
+            if (gain < 0 || !(watch.gaveWithoutEnd
+                    ? DirectStoreSources.totals(watch.handlerBefore.contents()).containsKey(entry.getKey())
+                    : storeLostExactly(watch, entry.getKey(), gain + entry.getValue()))) return false;
         }
         fallen.forEach((item, count) -> moved.merge(item, count, Long::sum));
         return !fallen.isEmpty();

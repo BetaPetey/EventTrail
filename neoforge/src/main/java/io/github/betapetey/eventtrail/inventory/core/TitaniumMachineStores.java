@@ -1,0 +1,73 @@
+package io.github.betapetey.eventtrail.inventory.core;
+
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.items.IItemHandler;
+import net.neoforged.neoforge.items.ItemStackHandler;
+import net.neoforged.neoforge.items.SlotItemHandler;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * The item stores of a machine built on Titanium, the library of Industrial Foregoing and Replication.
+ *
+ * <p>Titanium's machine base class keeps one list of the item stores a machine has, its bucket cells and upgrade cells
+ * among them, and builds the machine's screen from that list. A store counts only when it is in the list of this very
+ * machine, names this very machine as its owner, and is exactly one of Titanium's two store classes. Their overrides
+ * repeat NeoForge's insert and extract on the store's own cells. Any other class or override is refused as before.</p>
+ */
+final class TitaniumMachineStores {
+    private static final String TITANIUM = "com.hrznstudio.titanium.";
+    private static final String MACHINE = TITANIUM + "block.tile.ActiveTile";
+    private static final String STORE_LIST = TITANIUM + "component.inventory.MultiInventoryComponent";
+    private static final String STORE = TITANIUM + "component.inventory.InventoryComponent";
+    private static final String SIDED_STORE = TITANIUM + "component.inventory.SidedInventoryComponent";
+    private static final Set<String> WRITES = Set.of("insertItem", "extractItem");
+
+    private TitaniumMachineStores() {}
+
+    /** The stores of this machine that count, in its own order; none for any other block. */
+    static List<ItemStackHandler> of(BlockEntity machine) throws ReflectiveOperationException {
+        Class<?> base = machine.getClass();
+        while (base != BlockEntity.class && !base.getName().equals(MACHINE)) base = base.getSuperclass();
+        if (base == BlockEntity.class) return List.of();
+        Object list = OwnedBackingProof.readMachineMenuField(base, "multiInventoryComponent", machine);
+        if (list == null || !list.getClass().getName().equals(STORE_LIST)
+                || !(OwnedBackingProof.readMachineMenuField(list.getClass(), "inventoryHandlers", list)
+                        instanceof Collection<?> listed)) return List.of();
+        var stores = new ArrayList<ItemStackHandler>();
+        for (Object store : listed) {
+            if (store instanceof ItemStackHandler handler && isStoreOf(handler, machine)) stores.add(handler);
+        }
+        return stores;
+    }
+
+    /** Whether this machine lists the store and the store passes every rule. */
+    static boolean lists(BlockEntity machine, ItemStackHandler store) throws ReflectiveOperationException {
+        for (ItemStackHandler listed : of(machine)) {
+            if (listed == store) return true;
+        }
+        return false;
+    }
+
+    /** Whether the slot shows a cell of one of Titanium's two store classes. */
+    static boolean shows(Slot slot) {
+        IItemHandler store = slot instanceof SlotItemHandler itemSlot ? itemSlot.getItemHandler() : null;
+        return store != null && isStoreClass(store.getClass());
+    }
+
+    private static boolean isStoreOf(ItemStackHandler store, BlockEntity machine) throws ReflectiveOperationException {
+        Class<?> type = store.getClass();
+        if (!isStoreClass(type) || !NamedMachineStores.overridesOnly(type, WRITES)) return false;
+        Class<?> base = type.getName().equals(STORE) ? type : type.getSuperclass();
+        return OwnedBackingProof.readMachineMenuField(base, "componentHarness", store) == machine;
+    }
+
+    private static boolean isStoreClass(Class<?> type) {
+        return NamedMachineStores.matches(type, ItemStackHandler.class, List.of(STORE))
+                || NamedMachineStores.matches(type, ItemStackHandler.class, List.of(SIDED_STORE, STORE));
+    }
+}

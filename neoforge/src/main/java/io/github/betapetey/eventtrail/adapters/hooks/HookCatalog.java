@@ -282,6 +282,10 @@ public final class HookCatalog {
                 "RefinedStoragePortableGridBlockTargetMixin",
                 "RefinedStoragePortableGridItemAccessMixin",
                 "RefinedStorageWirelessGridAccessMixin");
+        one(rows, AdapterKey.REFINED_STORAGE, "RefinedStorageMonitorExtractMixin");
+        one(rows, AdapterKey.REFINED_STORAGE, "RefinedStorageMonitorInsertMixin");
+        one(rows, AdapterKey.REFINED_STORAGE, "RefinedStorageStorageMonitorMixin");
+        one(rows, AdapterKey.REFINED_STORAGE, "RefinedStorageCraftingCellsMixin");
         // F3: Integrated Terminals (legacy 1.8.0 against current 1.10.0; the rest belongs to both).
         grouped(rows, INTEGRATED_TERMINALS, Group.INTEGRATED_BOTH,
                 "integrated.IntegratedNetworkMixin",
@@ -333,7 +337,12 @@ public final class HookCatalog {
         one(rows, PARTS_AE2_INPLACE,
                 "ae2inplace.Ae2MemoryCardPasteMixin",
                 "ae2inplace.Ae2PatternPasteMixin",
-                "ae2inplace.Ae2CraftingUnitUpgradeMixin");
+                "ae2inplace.Ae2CraftingUnitUpgradeMixin",
+                "ae2inplace.Ae2PartPlacementMixin",
+                "ae2inplace.Ae2FacadePlacementMixin",
+                "ae2inplace.Ae2ChargerClickMixin",
+                "ae2inplace.Ae2ConversionMonitorMixin",
+                "ae2inplace.Ae2UpgradeCardClickMixin");
         one(rows, PARTS_ADVANCED_AE_INPLACE,
                 "ae2inplace.AdvAePatternPasteMixin",
                 "ae2inplace.AdvAeQuantumCrafterPasteMixin");
@@ -389,7 +398,9 @@ public final class HookCatalog {
         one(rows, SNOW_REAL_MAGIC, "snowrealmagic.SnowRealMagicAttackMixin");
         one(rows, AdapterKey.MEKANISM_BIN, "mekanism.MekanismBinMixin");
         one(rows, AdapterKey.MEKANISM, "mekanism.MekanismBoundingDeferredRemovalMixin", "mekanism.MekanismBoundingUseMixin",
-                "mekanism.MekanismMachineScreenMixin");
+                "mekanism.MekanismMachineScreenMixin", "mekanism.MekanismQioPlaceMixin",
+                "mekanism.MekanismQioScreenMixin", "mekanism.MekanismQioShiftTakeMixin",
+                "mekanism.MekanismQioTakeMixin");
         // Mekanism (mekanism): the fission meltdown's own block-removal loop, one neutral explosion session.
         one(rows, MEKANISM_MELTDOWN,
                 "mekanism.MekanismMeltdownMixin");

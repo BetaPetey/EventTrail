@@ -324,7 +324,7 @@ public final class Ae2InPlaceMoves implements PartRemovalAuditBridge.InPlaceSide
      * the part's custom name when it has one (review-02 MINOR-2): read as the AE2 parts reader reads it, from AE2's
      * own {@code exportSettings(DISMANTLE_ITEM)} export, keeping only its {@code CUSTOM_NAME}.
      */
-    static String partLabel(AEBasePart part) {
+    public static String partLabel(AEBasePart part) {
         DataComponentMap.Builder exported = DataComponentMap.builder();
         part.exportSettings(SettingsFrom.DISMANTLE_ITEM, exported);
         return InPlaceMoveAudit.partLabel(part.getPartItem(), exported.build());

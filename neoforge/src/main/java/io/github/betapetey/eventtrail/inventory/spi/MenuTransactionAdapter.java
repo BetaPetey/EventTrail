@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.spi;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
+import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
@@ -86,6 +87,42 @@ public interface MenuTransactionAdapter {
 
     /** What one carried container holds, under the keys of {@link #heldFluids}, as the mod reads it to pour. */
     default Map<Object, Long> containedFluids(ItemStack container) { return Map.of(); }
+
+    /**
+     * The real cells an exact screen keeps beside its item list, such as a terminal's crafting cells: no filter, preview
+     * or result cell. {@code keeper} is the player's own item that the cells are part of, as it lies in their inventory now
+     * (empty when it is not there any more), or null for the cells of a block.
+     */
+    record OwnCells(List<Cell> cells, ItemStack keeper) {
+        /** One cell, known by its store and index; {@code reader} gives what lies in it now. */
+        public record Cell(Object store, int index, Supplier<ItemStack> reader) {
+            public static Cell of(Container store, int index) {
+                return new Cell(store, index, () -> store.getItem(index));
+            }
+
+            public ItemStack read() { return reader.get(); }
+        }
+
+        public OwnCells {
+            cells = List.copyOf(cells);
+        }
+
+        public boolean sameAs(OwnCells other) {
+            if (keeper != other.keeper || cells.size() != other.cells.size()) return false;
+            for (int cell = 0; cell < cells.size(); cell++) {
+                Cell mine = cells.get(cell);
+                Cell theirs = other.cells.get(cell);
+                if (mine.store != theirs.store || mine.index != theirs.index) return false;
+            }
+            return true;
+        }
+    }
+
+    /**
+     * The cells of an exact screen whose moves its storage operations do not report. The tracker compares them, and what
+     * the player holds, before and after each action; a row is written for the player's own gains and losses only.
+     */
+    default Optional<OwnCells> ownCells(MenuAdapterContext context) { return Optional.empty(); }
 
     enum PreviousCustody { DEVICE, PLAYER, CURSOR }
 
@@ -188,6 +225,9 @@ public interface MenuTransactionAdapter {
      * access, as BumblezoneMenuAdapter does): the craft gets its row either way (the Owner, 2026-12-03), but with a
      * tracked result cell a grid deposit or take that changes the shown result gets today's refusal and a recording
      * gap. A take the tracker cannot read as a craft gets today's refusal (normally a recording gap).
+     *
+     * <p>An exact adapter with {@link #ownCells} is asked for the slot an action took from, without
+     * {@link #classifySlot}.</p>
      */
     default boolean isWorldGridCraftOutput(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
         return false;

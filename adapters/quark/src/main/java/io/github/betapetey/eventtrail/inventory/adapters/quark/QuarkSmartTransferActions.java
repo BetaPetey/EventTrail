@@ -43,7 +43,7 @@ import java.util.function.Supplier;
 public final class QuarkSmartTransferActions {
     private static final String HANDLER = "org.violetmoon.quark.base.handler.InventoryTransferHandler";
     private static final String TRANSFER = HANDLER + "$Transfer";
-    private static final List<String> NATIVE_CALLERS = List.of(
+    static final List<String> NATIVE_CALLERS = List.of(
             TRANSFER + "#execute()V",
             HANDLER + "#transfer(Lnet/minecraft/world/entity/player/Player;ZZ)V",
             "org.violetmoon.quark.base.network.message.InventoryTransferMessage"
@@ -92,7 +92,7 @@ public final class QuarkSmartTransferActions {
         return begin(actor, smart, receiver, QuarkSmartTransferActions::nativeCallers);
     }
 
-    private static List<String> nativeCallers() {
+    static List<String> nativeCallers() {
         return WALKER.walk(frames -> frames.dropWhile(frame -> !TRANSFER.equals(frame.getClassName())
                         || !"execute".equals(frame.getMethodName()))
                 .limit(NATIVE_CALLERS.size())

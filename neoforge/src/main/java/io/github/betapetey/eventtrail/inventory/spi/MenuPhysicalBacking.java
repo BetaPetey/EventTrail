@@ -137,14 +137,17 @@ public final class MenuPhysicalBacking {
         }
     }
 
-    /** Re-check host membership, exact slot objects, cells and roles at each boundary. */
+    /**
+     * Re-check host membership, exact slot objects, cells and roles at each boundary. {@link #sameRole} says which role
+     * may change; {@link #slots()} and every capture keep the role of the opening.
+     */
     public boolean isCurrent() {
         try {
             Optional<Description> current = producer.get();
             if (current == null || current.isEmpty()) return false;
             Description next = current.orElseThrow();
             if (!withinResourceBounds(menu, next)) return false;
-            if (!sameBindings(initial, next)) return false;
+            if (!sameBindings(initial, next, ownedStandard)) return false;
             if (!view.targetIdentity().equals(canonicalTarget(baseTargetIdentity, next, declaredKind))) return false;
             return validate(menu, playerInventory, view.targetIdentity(), next, ownedStandard).isPresent();
         } catch (RuntimeException | LinkageError failure) {
@@ -270,7 +273,21 @@ public final class MenuPhysicalBacking {
                 && description.ownershipMembers().size() <= MenuInventoryLimits.MAX_OWNERSHIP_MEMBERS;
     }
 
-    private static boolean sameBindings(Description first, Description next) {
+    /**
+     * On the owned route an unnamed cell is called storage when it accepts Stone and an output when it does not. That
+     * answer comes from the cell's filter, which a button of the open screen may change (Titanium's lock lets a cell
+     * take only what it holds). Such a change is no other cell: the slot, the store and the cell are compared by
+     * identity. A role that is named for a slot, not guessed, stays the same as long as that slot does.
+     */
+    private static boolean sameRole(InventorySlotRole first, InventorySlotRole next, boolean ownedStandard) {
+        return first == next || ownedStandard && isGuessedRole(first) && isGuessedRole(next);
+    }
+
+    private static boolean isGuessedRole(InventorySlotRole role) {
+        return role == InventorySlotRole.STORAGE || role == InventorySlotRole.MACHINE_OUTPUT;
+    }
+
+    private static boolean sameBindings(Description first, Description next, boolean ownedStandard) {
         if (first.durableAccessIdentity() != next.durableAccessIdentity()
                 || first.ownerIdentity() != next.ownerIdentity()
                 || first.ownershipMembers().size() != next.ownershipMembers().size()
@@ -285,7 +302,8 @@ public final class MenuPhysicalBacking {
         }
         for (int i = 0; i < first.slots().size(); i++) {
             DeclaredSlot a = first.slots().get(i), b = next.slots().get(i);
-            if (a.slot() != b.slot() || a.menuSlotIndex() != b.menuSlotIndex() || a.role() != b.role()
+            if (a.slot() != b.slot() || a.menuSlotIndex() != b.menuSlotIndex()
+                    || !sameRole(a.role(), b.role(), ownedStandard)
                     || a.access().isPresent() != b.access().isPresent()) return false;
             if (a.access().isPresent()) {
                 MenuSlotAccess x = a.access().orElseThrow(), y = b.access().orElseThrow();

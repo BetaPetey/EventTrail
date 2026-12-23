@@ -130,7 +130,7 @@ public final class EntityStoreActions {
         BAD_WITNESS,
         /** 9141: a frame take at an entity whose exact class is not in {@link #FRAME_TAKE_ENTITIES}. */
         NOT_A_FRAME,
-        /** 9141: a command ran inside the punch, so the clear may be the command's; also reported as a gap. */
+        /** A command ran inside the click or the punch, so the move may be the command's; also reported as a gap. */
         COMMAND,
         /** 9141: a projectile that names a player took the item, and nothing proves the launch; reported as a gap. */
         UNPROVEN_SHOT,
@@ -408,6 +408,11 @@ public final class EntityStoreActions {
         final Map<InventoryItemIdentity, Long> playerBefore;
         final PhysicalContainerLocationBinding location;
         final long when = System.currentTimeMillis();
+        final long commandAtBegin = CommandEntryCount.count();
+        final long modCommandsAtBegin = CommandEntryCount.modCommands();
+        final boolean commandActiveAtBegin = CommandPresence.inCommand();
+        /** Set by the scope when another player's action was nested in it, even one that has closed again. */
+        boolean foreignSeen;
         CreativeSkips.Watch creative;
         boolean ended;
 
@@ -678,6 +683,15 @@ public final class EntityStoreActions {
             return Refusal.UNREADABLE;
         }
         if (before.equals(after)) return Refusal.NO_CHANGE;
+        if (watch.foreignSeen) {
+            UniversalContainerTracker.reportUnattributableAction(null, "Item move at an entity during another player's action");
+            return Refusal.FOREIGN_ACTION;
+        }
+        if (watch.commandActiveAtBegin || CommandPresence.inCommand() || watch.commandAtBegin != CommandEntryCount.count()
+                || watch.modCommandsAtBegin != CommandEntryCount.modCommands()) {
+            UniversalContainerTracker.reportUnattributableAction(null, "Item move at an entity during command");
+            return Refusal.COMMAND;
+        }
         List<PhysicalInventoryActionCorrelator.Transfer> balanced =
                 DirectStoreActions.balance(before, watch.playerBefore, after, playerAfter);
         if (balanced == null && watch.expected.mode() == GameType.CREATIVE) {

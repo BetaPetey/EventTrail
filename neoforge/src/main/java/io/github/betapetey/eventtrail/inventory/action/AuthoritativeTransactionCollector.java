@@ -5,7 +5,9 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -54,6 +56,24 @@ public final class AuthoritativeTransactionCollector {
         return List.copyOf(transfers);
     }
 
+    /**
+     * As {@link #commit}, with one transfer for each item: what came back in the same action is set off against what went.
+     * For a mod that has one storage and no targets of its own.
+     */
+    public List<Transfer> commitNet() {
+        Map<InventoryItemIdentity, Long> taken = new LinkedHashMap<>();
+        for (Transfer transfer : commit()) {
+            taken.merge(transfer.item(), transfer.direction() == TransactionDirection.WITHDRAWAL
+                    ? transfer.quantity() : -transfer.quantity(), Long::sum);
+        }
+        List<Transfer> net = new ArrayList<>(taken.size());
+        taken.forEach((item, count) -> {
+            if (count > 0L) net.add(new Transfer(TransactionDirection.WITHDRAWAL, item, count));
+            else if (count < 0L) net.add(new Transfer(TransactionDirection.DEPOSIT, item, -count));
+        });
+        return List.copyOf(net);
+    }
+
     /** Discards the complete pending action. Safe to call repeatedly. */
     public void abort() {
         transfers.clear();
@@ -62,6 +82,11 @@ public final class AuthoritativeTransactionCollector {
 
     public boolean invalid() {
         return state == State.INVALID;
+    }
+
+    /** False once the action was refused, overflowed or ended. */
+    public boolean open() {
+        return state == State.OPEN;
     }
 
     public int pendingCount() {

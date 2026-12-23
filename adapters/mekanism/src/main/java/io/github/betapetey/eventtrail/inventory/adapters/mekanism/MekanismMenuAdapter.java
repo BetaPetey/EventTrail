@@ -96,12 +96,14 @@ import java.util.function.Supplier;
  * It also covers builder main menus for the Personal Chest, Personal Barrel, Dynamic Tank,
  * Dynamic Valve, Induction Casing, Induction Port and Thermal Evaporation Controller, with
  * STORAGE for the two personal stores' plain NORMAL cells. The six standalone Mekanism Generators
- * main screens use their owned energy, fuel and upgrade cells. The Fusion Reactor's screen is not tracked yet.
+ * main screens use their owned energy, fuel and upgrade cells, and the Fusion Reactor's its one fuel cell.
+ * Mekanism's other machines of one block, from the Precision Sawmill to the Energy Cube, share one rule
+ * ({@link #isMachineByItsCells}): every cell in the screen is the machine's own and of a known kind.
  *
  * <p>This class deliberately lives behind EventTrail's optional-adapter loader.
  * No neutral EventTrail class has a static reference to Mekanism. Other
- * {@link MekanismTileContainer} families remain unsupported until their slot
- * construction has been proven independently.</p>
+ * {@link MekanismTileContainer} families, the Boiler's, the SPS's and the Turbine's among them, remain
+ * unsupported until their slot construction has been proven independently.</p>
  *
  * <p>Built on any installed Mekanism build (R1c); 10.7.19 is the tested build, and
  * the provider id keeps its label. Known limitations on a changed build: a menu
@@ -135,6 +137,12 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     private static final String DYNAMIC_VALVE_TILE = "mekanism.common.tile.multiblock.TileEntityDynamicValve";
     private static final String STRUCTURAL_GLASS_TILE = "mekanism.common.tile.multiblock.TileEntityStructuralGlass";
     private static final int DRIVE_CELLS = 12;
+    private static final String MACHINE_TILES = "mekanism.common.tile.";
+    private static final String ASSEMBLICATOR_TILE = MACHINE_TILES + "machine.TileEntityFormulaicAssemblicator";
+    private static final String SECURITY_DESK_TILE = MACHINE_TILES + "TileEntitySecurityDesk";
+    private static final String ENTANGLOPORTER_CELL = "mekanism.common.inventory.slot.EntangloporterInventorySlot";
+    private static final String ASSEMBLICATOR_MENU =
+            "mekanism.common.inventory.container.tile.FormulaicAssemblicatorContainer";
     private static final String FUSION_CONTROLLER_TILE =
             "mekanism.generators.common.tile.fusion.TileEntityFusionReactorController";
     private static final String FUSION_FUEL_CELL = "mekanism.generators.common.slot.ReactorInventorySlot";
@@ -387,10 +395,20 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     public AdapterMatch match(MenuAdapterContext context) {
         if (context == null || context.menu() == null) return AdapterMatch.NO_MATCH;
         if (isRobitMenuFamily(context.menu().getClass())) return AdapterMatch.SUPPORTED;
+        if (hasName(context.menu().getClass(), MekanismHeldChest.MENU)) {
+            // A chest opened from the hand has no block: the held items' own rule takes it, once its cells are proven.
+            if (MekanismHeldChest.read(context.player(), context.menu()) != null) return AdapterMatch.NO_MATCH;
+            shapeFailed();
+            return AdapterMatch.AMBIGUOUS;
+        }
         Class<?> tileType = null;
         if (context.menu() instanceof MekanismTileContainer<?> tileMenu
                 && tileMenu.getTileEntity() != null) {
-            tileType = tileMenu.getTileEntity().getClass();
+            var tile = tileMenu.getTileEntity();
+            tileType = tile.getClass();
+            // A Laser Amplifier or a QIO Redstone Adapter has no cell that an item could go into.
+            if (isMachineByItsCells(tileMenu.getClass(), tileType) && !tile.supportsUpgrades()
+                    && tile.getInventorySlots(null).isEmpty()) return AdapterMatch.AMBIGUOUS;
         }
         return classifyMenuFamily(context.menu().getClass(), tileType);
     }
@@ -430,8 +448,15 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
             owned.add(tile.getComponent().getUpgradeOutputSlot());
         }
         if (tile.hasInventory()) owned.addAll(tile.getInventorySlots(null));
+        boolean byItsCells = isMachineByItsCells(menu.getClass(), tile.getClass());
+        // Mekanism never shows a player a Logistical Sorter's or QIO Exporter's cell for what is passing through, nor the
+        // Quantum Entangloporter's, which belongs to its frequency and not to the block.
+        if (byItsCells) owned.removeIf(cell -> cell instanceof InternalInventorySlot
+                || hasName(cell.getClass(), ENTANGLOPORTER_CELL));
         Optional<MenuPhysicalBacking.Description> description =
                 describeSlots(menu, context.player().getInventory(), tile, owned, isDigitalMinerMenu(context));
+        if (byItsCells && description.isPresent() && description.orElseThrow().slots().stream()
+                .anyMatch(slot -> slot.role() == InventorySlotRole.UNKNOWN)) return shapeFailed();
         return description.isPresent() ? description : shapeFailed();
     }
 
@@ -552,6 +577,14 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     private static InventorySlotRole classifyInventorySlot(
             Object tile, boolean digitalMinerMenu, boolean personalStorageMenu, InventoryContainerSlot slot) {
         InventorySlotRole role = classifyInventorySlot(digitalMinerMenu, personalStorageMenu, slot);
+        Class<?> tileType = tile == null ? null : tile.getClass();
+        // The Assemblicator's grid takes real items by hand while it isn't crafting on its own; its one plain cell takes the
+        // formula. The Security Desk's two cells take the item to lock or unlock.
+        if (hasName(tileType, ASSEMBLICATOR_TILE) && (role == InventorySlotRole.CRAFTING_INPUT
+                || role == InventorySlotRole.UNKNOWN && slot.getInventorySlot().getClass() == BasicInventorySlot.class)) {
+            return InventorySlotRole.MACHINE_INPUT;
+        }
+        if (hasName(tileType, SECURITY_DESK_TILE) && role == InventorySlotRole.SECURITY) return InventorySlotRole.STORAGE;
         return role == InventorySlotRole.MACHINE_OUTPUT && isTankLowerCell(tile, slot.getInventorySlot())
                 ? InventorySlotRole.REAL_FLUID_CONTAINER : role;
     }
@@ -636,21 +669,43 @@ public final class MekanismMenuAdapter implements MenuTransactionAdapter {
     static boolean isSupportedMenuFamily(Class<?> menuType, Class<?> tileType) {
         if (menuType == null) return false;
         if (FactoryContainer.class.isAssignableFrom(menuType)) return true;
-        if (menuType == MekanismTileContainer.class
-                && (tileType == TileEntityEnrichmentChamber.class
-                || tileType == TileEntityEnergizedSmelter.class
-                || tileType == TileEntityCrusher.class)) return true;
+        if (menuType == MekanismTileContainer.class && isElectricMachine(tileType)) return true;
         if (isDriveArrayFamily(menuType, tileType)) return true;
         if (menuType.getSuperclass() == MekanismTileContainer.class
                 && hasName(menuType.getEnclosingClass(), BUILDER_MENU_ENCLOSING_CLASS)
                 && isBuilderMenuTile(tileType)) return true;
         if (menuType.getSuperclass() == MekanismTileContainer.class
                 && hasName(menuType, BUILDER_MAIN_MENU)
-                && isStandaloneGenerator(tileType)) return true;
+                && (isStandaloneGenerator(tileType) || hasName(tileType, FUSION_CONTROLLER_TILE))) return true;
+        if (isMachineByItsCells(menuType, tileType)) return true;
         return MekanismTileContainer.class.isAssignableFrom(menuType)
                 && !DigitalMinerConfigContainer.class.isAssignableFrom(menuType)
                 && tileType != null
                 && TileEntityDigitalMiner.class.isAssignableFrom(tileType);
+    }
+
+    /**
+     * Whether {@code menuType} is the main screen of a Mekanism machine of one block that no other line here names. Such a
+     * screen shows the machine's own cells, one slot each, and {@code describePhysicalBacking} checks that at every open and
+     * click; a cell of a kind that isn't known there refuses the whole screen. The Boiler, the SPS and other structures of
+     * many blocks aren't among them, nor are the screens without cells, the QIO Dashboard's and those of other mods' blocks.
+     */
+    public static boolean isMachineByItsCells(Class<?> menuType, Class<?> tileType) {
+        return (menuType == MekanismTileContainer.class || hasName(menuType, BUILDER_MAIN_MENU)
+                        || hasName(menuType, ASSEMBLICATOR_MENU))
+                && isMachineOfOneBlock(tileType);
+    }
+
+    private static boolean isMachineOfOneBlock(Class<?> tileType) {
+        return tileType != null && tileType.getName().startsWith(MACHINE_TILES)
+                && !TileEntityMultiblock.class.isAssignableFrom(tileType)
+                && !TileEntityDigitalMiner.class.isAssignableFrom(tileType)
+                && !isElectricMachine(tileType) && !isBuilderMenuTile(tileType) && !hasName(tileType, QIO_DRIVE_ARRAY_TILE);
+    }
+
+    private static boolean isElectricMachine(Class<?> tileType) {
+        return tileType == TileEntityEnrichmentChamber.class || tileType == TileEntityEnergizedSmelter.class
+                || tileType == TileEntityCrusher.class;
     }
 
     static AdapterMatch classifyMenuFamily(Class<?> menuType, Class<?> tileType) {

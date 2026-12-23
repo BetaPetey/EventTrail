@@ -24,15 +24,12 @@ import net.neoforged.neoforge.items.IItemHandler;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.lang.ref.WeakReference;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.WeakHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -51,12 +48,10 @@ public final class NeoForgeItemPickupAuditBridge {
     private static final ResourceLocation QUARK_PICKARANG = ResourceLocation.parse("quark:pickarang");
     private static final ThreadLocal<PickarangReturn> PICKARANG_RETURN = new ThreadLocal<>();
     /**
-     * FU-417: item entities a command tossed through a player's own drop (vanilla /give's overflow). Weak, so a mark
-     * never keeps an item alive; each value refers back to its exact key, because Entity.equals compares entity
-     * numbers only and a mark must hold for the one instance the command tossed.
+     * FU-417: the mark on an item entity that a command tossed through a player's own drop (vanilla /give's overflow).
+     * It is saved with the entity, so a restart, an unloaded chunk and a portal keep it.
      */
-    private static final Map<ItemEntity, WeakReference<ItemEntity>> COMMAND_TOSSED =
-            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final String COMMAND_TOSSED = "eventtrail:command_tossed";
 
     private NeoForgeItemPickupAuditBridge() {
     }
@@ -68,26 +63,34 @@ public final class NeoForgeItemPickupAuditBridge {
      * inventory with room. Called for every toss CommonHooks returns; it marks the item only while a command is known
      * to run ({@link CommandPresence#knownInCommand}), so a toss whose command state cannot be read stays unmarked and
      * its pickup keeps its row. Summoned items and spilled loot never pass a player's toss, so their pickups keep
-     * their rows. Known limit: the mark lives in memory on this item entity only, so a pickup after a restart, after
-     * the item's chunk unloads and loads again, or after the item goes through a portal (a new entity) writes the row
-     * it wrote before FU-417; and when vanilla merges it on the ground with an unmarked item named for the same player
-     * ({@code ItemEntity.tryToMerge}), the surviving entity's mark decides for the whole pile, so the summoned item's
-     * count can lose its row or the overflow's count can gain one. Never throws.
+     * their rows. When the game merges it on the ground with an item that no command tossed, see {@link #pilesMerged}.
+     * Never throws.
      */
     public static void observeCommandToss(ItemEntity entity) {
         try {
             if (entity == null || !CommandPresence.knownInCommand()) return;
-            COMMAND_TOSSED.put(entity, new WeakReference<>(entity));
+            entity.getPersistentData().putBoolean(COMMAND_TOSSED, true);
         } catch (RuntimeException | LinkageError failure) {
             logFailure("mark a command's item toss", failure);
         }
     }
 
-    /** True only for the exact instance {@link #observeCommandToss} marked. */
+    /** Whether {@link #observeCommandToss} marked this item, in this run of the server or an earlier one. */
     static boolean commandTossed(ItemEntity entity) {
-        if (entity == null) return false;
-        WeakReference<ItemEntity> mark = COMMAND_TOSSED.get(entity);
-        return mark != null && mark.get() == entity;
+        return entity != null && entity.getPersistentData().getBoolean(COMMAND_TOSSED);
+    }
+
+    /**
+     * FU-417: the game put {@code joined} into {@code pile} on the ground. It merges only items named for the same
+     * player. The pile is still a command's delivery only when both were; else its pickup writes a row, with all that
+     * the player gains, the command's part included. Never throws.
+     */
+    public static void pilesMerged(ItemEntity pile, ItemEntity joined) {
+        try {
+            if (commandTossed(pile) && !commandTossed(joined)) pile.getPersistentData().remove(COMMAND_TOSSED);
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("merge a command's item toss", failure);
+        }
     }
 
     /**

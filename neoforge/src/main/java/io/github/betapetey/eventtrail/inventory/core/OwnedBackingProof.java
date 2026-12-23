@@ -342,6 +342,25 @@ public final class OwnedBackingProof {
     }
 
     /**
+     * The store of a machine built from many blocks, which {@link MultiblockMachineStores} has read and named. It is
+     * registered to the machine's master, whichever block was clicked, so no second machine can claim the same store.
+     */
+    static Leaf multiblockLeaf(BlockEntity master, ItemStackHandler handler, int size)
+            throws ReflectiveOperationException {
+        Object contents = readMachineMenuField(ItemStackHandler.class, "stacks", handler);
+        if (!exactList(contents, size)) return null;
+        boolean addedHandler = false;
+        try {
+            addedHandler = register(handler, handler.getClass(), master, REGISTRY);
+            register(contents, handler.getClass(), master);
+        } catch (Rejected refusal) {
+            if (addedHandler) REGISTRY.remove(new StoreReference(handler, null));
+            return null;
+        }
+        return new Leaf(handler, Kind.HANDLER, size, master, contents);
+    }
+
+    /**
      * Create exposes the SmartInventory through the menu, but the synchronized handler owns the actual item list.
      * This route names just that field and verifies both paths from the menu wrapper to the native handler.
      */
@@ -612,6 +631,7 @@ public final class OwnedBackingProof {
                     collectHeld(value, 0);
                 }
             }
+            for (ItemStackHandler store : TitaniumMachineStores.of(block)) collectHeld(store, 0);
         }
 
         private void collectHeld(Object value, int depth) throws ReflectiveOperationException, Rejected {
@@ -695,6 +715,13 @@ public final class OwnedBackingProof {
                 registerLeaf(leaf);
                 return leaf;
             }
+            if (machineShape == null && owner instanceof BlockEntity) {
+                var generator = CoalGeneratorStore.leaf(owner, value);
+                if (generator != null) {
+                    registerLeaf(generator);
+                    return generator;
+                }
+            }
             if (moduleStore) {
                 kind = Kind.HANDLER;
                 contents = SecurityCraftOwnedScreens.moduleContents(owner);
@@ -735,8 +762,10 @@ public final class OwnedBackingProof {
                 kind = Kind.HANDLER;
                 size = handler.getSlots();
                 contents = readField(ItemStackHandler.class, "stacks", handler);
-            } else if (machineShape == null && owner instanceof BlockEntity && value instanceof ItemStackHandler named
-                    && (conduitStore || NamedMachineStores.KNOWN.namesStore(named, owner))) {
+            } else if (machineShape == null && owner instanceof BlockEntity block
+                    && value instanceof ItemStackHandler named
+                    && (conduitStore || NamedMachineStores.KNOWN.namesStore(named, owner)
+                            || TitaniumMachineStores.lists(block, named))) {
                 kind = Kind.HANDLER;
                 size = named.getSlots();
                 contents = readField(ItemStackHandler.class, "stacks", named);

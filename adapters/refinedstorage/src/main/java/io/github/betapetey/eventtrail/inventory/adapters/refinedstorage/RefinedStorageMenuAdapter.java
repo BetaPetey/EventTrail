@@ -3,7 +3,10 @@ package io.github.betapetey.eventtrail.inventory.adapters.refinedstorage;
 import com.refinedmods.refinedstorage.common.api.storage.StorageContainerItem;
 import com.refinedmods.refinedstorage.common.grid.AbstractGridContainerMenu;
 import com.refinedmods.refinedstorage.common.grid.WirelessGridItem;
+import com.refinedmods.refinedstorage.common.storage.DiskInventory;
 import com.refinedmods.refinedstorage.common.storage.portablegrid.PortableGridBlockItem;
+import com.refinedmods.refinedstorage.common.support.RecipeMatrixContainer;
+import com.refinedmods.refinedstorage.common.support.containermenu.ValidatedSlot;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.inventory.access.AccessPointTargets;
 import io.github.betapetey.eventtrail.inventory.access.GameAccessPoints;
@@ -20,11 +23,14 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.inventory.ResultSlot;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
 import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
@@ -158,6 +164,38 @@ public final class RefinedStorageMenuAdapter implements MenuTransactionAdapter {
             return GameAccessPoints.blockGuard(physicalAccess.eventtrail$getAccessBlockEntity());
         }
         return Optional.empty();
+    }
+
+    /**
+     * The nine crafting cells of a Crafting Grid, a Pattern Grid's two pattern cells (its other cells are previews), or a
+     * Portable Grid's disk cell. A carried grid's disk is part of the grid item's own data.
+     */
+    @Override
+    public Optional<OwnCells> ownCells(MenuAdapterContext context) {
+        if (match(context) != AdapterMatch.SUPPORTED) return Optional.empty();
+        String menuClass = context.menu().getClass().getName();
+        Predicate<Slot> own = switch (menuClass) {
+            case CRAFTING_GRID_MENU -> slot -> slot.container instanceof RecipeMatrixContainer;
+            case PATTERN_GRID_MENU -> ValidatedSlot.class::isInstance;
+            case PORTABLE_BLOCK_MENU, PORTABLE_ITEM_MENU -> slot -> slot.container instanceof DiskInventory;
+            default -> slot -> false;
+        };
+        var cells = context.menu().slots.stream().filter(own)
+                .map(slot -> OwnCells.Cell.of(slot.container, slot.getContainerSlot())).toList();
+        ItemStack keeper = PORTABLE_ITEM_MENU.equals(menuClass) ? carriedGrid(context) : null;
+        return cells.isEmpty() ? Optional.empty() : Optional.of(new OwnCells(cells, keeper));
+    }
+
+    private static ItemStack carriedGrid(MenuAdapterContext context) {
+        ItemStack grid = context.menu() instanceof RefinedStorageMobileMenuAccess mobile
+                ? mobile.eventtrail$resolveAccessItem(context.player()) : null;
+        return grid != null && grid.getItem() instanceof PortableGridBlockItem ? grid : ItemStack.EMPTY;
+    }
+
+    @Override
+    public boolean isWorldGridCraftOutput(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
+        return match(context) == AdapterMatch.SUPPORTED && slot instanceof ResultSlot
+                && CRAFTING_GRID_MENU.equals(context.menu().getClass().getName());
     }
 
     private static boolean isWiredGrid(String menuClass) {

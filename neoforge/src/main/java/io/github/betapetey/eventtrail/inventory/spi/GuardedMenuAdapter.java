@@ -544,6 +544,11 @@ public final class GuardedMenuAdapter implements MenuTransactionAdapter {
         return guarded("menu containedFluids", delegate -> delegate.containedFluids(container), Map.of());
     }
 
+    @Override
+    public Optional<OwnCells> ownCells(MenuAdapterContext context) {
+        return guarded("menu ownCells", delegate -> delegate.ownCells(context), Optional.empty());
+    }
+
     private <T> T guarded(String site, Function<MenuTransactionAdapter, T> work, T skipped) {
         Built current = built;
         if (current == null || switchedOff()) return skipped;
