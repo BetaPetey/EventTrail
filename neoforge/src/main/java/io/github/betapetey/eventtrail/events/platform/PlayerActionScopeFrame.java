@@ -5,6 +5,8 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -432,6 +434,11 @@ final class PlayerActionScopeFrame {
 
     int touchCount() {
         return touches.size();
+    }
+
+    /** Every position with a kept first touch, in first-touch order, whoever writes its row. */
+    Collection<Touch> touches() {
+        return Collections.unmodifiableCollection(touches.values());
     }
 
     /** The placement boundary captured this position (a real player's place event inside the boundary). */

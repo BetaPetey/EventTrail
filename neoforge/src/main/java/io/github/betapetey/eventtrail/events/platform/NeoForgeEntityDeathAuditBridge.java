@@ -356,6 +356,12 @@ public final class NeoForgeEntityDeathAuditBridge {
             weapon = ItemStack.EMPTY;
             weaponUnavailable = false;
         }
+        // A player behind the killing thing is stored only with the credit: a command can write any owner into an arrow,
+        // TNT or a cloud.
+        if (attribution != null && !attribution.provenance().accountable() && direct != causing
+                && causingIdentity != null && causingIdentity.kind() == EntityIdentity.EntityKind.PLAYER) {
+            causingIdentity = null;
+        }
         // Fold 02 ruling 2: the owner is attached only when the killing entity's own identity is stored.
         Entity killer = KillRelatedPartyCapture.killingEntity(direct, causing);
         EntityIdentity shown = killer == direct ? directIdentity : causingIdentity;

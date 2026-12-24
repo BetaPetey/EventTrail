@@ -43,7 +43,11 @@ public final class MenuPhysicalBacking {
     private final Container playerInventory;
     private final Supplier<Optional<Description>> producer;
     private final Description initial;
-    private final BoundedMenuInventoryView view;
+    /** The description whose cells {@link #view} reads: the opening's, or a later one of a place proven apart. */
+    private Description bound;
+    /** Null as long as only the place is proven ({@link Proof#PLACE}). */
+    private BoundedMenuInventoryView view;
+    private final String targetIdentity;
     private final String baseTargetIdentity;
     private final BackingContextKind declaredKind;
     private final boolean ownedStandard;
@@ -51,13 +55,15 @@ public final class MenuPhysicalBacking {
 
     private MenuPhysicalBacking(AbstractContainerMenu menu, Container playerInventory,
             Supplier<Optional<Description>> producer, Description initial,
-            BoundedMenuInventoryView view, String baseTargetIdentity, BackingContextKind declaredKind,
-            boolean ownedStandard) {
+            BoundedMenuInventoryView view, String targetIdentity, String baseTargetIdentity,
+            BackingContextKind declaredKind, boolean ownedStandard) {
         this.menu = menu;
         this.playerInventory = playerInventory;
         this.producer = producer;
         this.initial = initial;
+        this.bound = initial;
         this.view = view;
+        this.targetIdentity = targetIdentity;
         this.baseTargetIdentity = baseTargetIdentity;
         this.declaredKind = declaredKind;
         this.ownedStandard = ownedStandard;
@@ -126,12 +132,18 @@ public final class MenuPhysicalBacking {
             Optional<Description> declared = producer.get();
             if (declared == null || declared.isEmpty()) return Optional.empty();
             Description description = declared.orElseThrow();
+            if (description.proof() == Proof.PLACE) {
+                return ownedStandard || !provenMembers(description) ? Optional.empty()
+                        : Optional.of(new MenuPhysicalBacking(menu, playerInventory, producer, description, null,
+                                canonicalTarget(targetIdentity, description, kind), targetIdentity, kind, false));
+            }
             if (!withinResourceBounds(menu, description)) return Optional.empty();
             String canonicalTarget = canonicalTarget(targetIdentity, description, kind);
             Optional<BoundedMenuInventoryView> view = validate(
                     menu, playerInventory, canonicalTarget, description, ownedStandard);
             return view.map(value -> new MenuPhysicalBacking(
-                    menu, playerInventory, producer, description, value, targetIdentity, kind, ownedStandard));
+                    menu, playerInventory, producer, description, value, canonicalTarget, targetIdentity, kind,
+                    ownedStandard));
         } catch (RuntimeException | LinkageError failure) {
             return Optional.empty();
         }
@@ -139,42 +151,85 @@ public final class MenuPhysicalBacking {
 
     /**
      * Re-check host membership, exact slot objects, cells and roles at each boundary. {@link #sameRole} says which role
-     * may change; {@link #slots()} and every capture keep the role of the opening.
+     * may change; {@link #slots()} and every capture keep the role of the opening. For a producer that proves the place
+     * apart from its cells ({@link Proof}) this is the place alone, so the screen can still be closed on record while
+     * its cells can't be read; {@link #capture()} always asks for the cells too.
      */
     public boolean isCurrent() {
+        return current(false, false);
+    }
+
+    private boolean current(boolean cells, boolean mayRebind) {
         try {
             Optional<Description> current = producer.get();
             if (current == null || current.isEmpty()) return false;
             Description next = current.orElseThrow();
+            if (initial.proof() != Proof.WHOLE || next.proof() != Proof.WHOLE) {
+                if (initial.proof() == Proof.WHOLE || next.proof() == Proof.WHOLE || !samePlace(next)) return false;
+                if (!cells) return true;
+                if (next.proof() == Proof.PLACE) return false;
+                if (view == null || !sameBindings(bound, next, ownedStandard)) return mayRebind && rebind(next);
+            }
             if (!withinResourceBounds(menu, next)) return false;
-            if (!sameBindings(initial, next, ownedStandard)) return false;
-            if (!view.targetIdentity().equals(canonicalTarget(baseTargetIdentity, next, declaredKind))) return false;
-            return validate(menu, playerInventory, view.targetIdentity(), next, ownedStandard).isPresent();
+            if (!sameBindings(bound, next, ownedStandard)) return false;
+            if (!targetIdentity.equals(canonicalTarget(baseTargetIdentity, next, declaredKind))) return false;
+            return validate(menu, playerInventory, targetIdentity, next, ownedStandard).isPresent();
         } catch (RuntimeException | LinkageError failure) {
             return false;
         }
+    }
+
+    /**
+     * The same open screen can get and lose slots (settings of an upgrade), or its cells can become readable. From here on
+     * they are read by the slots the screen has now, proven like at an opening. A click must not be compared across such a
+     * change: the adapter's action guard refuses it.
+     */
+    private boolean rebind(Description next) {
+        if (!withinResourceBounds(menu, next)) return false;
+        var cells = validate(menu, playerInventory, targetIdentity, next, ownedStandard);
+        if (cells.isEmpty()) return false;
+        bound = next;
+        view = cells.orElseThrow();
+        return true;
+    }
+
+    /** The same owner, the same members (both halves of a double chest) and the same place as at the opening. */
+    private boolean samePlace(Description next) {
+        return provenMembers(next) && sameOwner(initial, next)
+                && targetIdentity.equals(canonicalTarget(baseTargetIdentity, next, declaredKind));
+    }
+
+    private static boolean provenMembers(Description description) {
+        var members = new IdentityHashMap<Object, Boolean>();
+        return !description.ownershipMembers().isEmpty()
+                && description.ownershipMembers().size() <= MenuInventoryLimits.MAX_OWNERSHIP_MEMBERS
+                && description.ownershipMembers().stream().allMatch(member -> members.put(member, true) == null);
     }
 
     public Optional<BoundedMenuInventoryView.Capture> capture() {
         // R2-menu (review-01 MINOR-1): per capture, so a later owner or menu replacement after one failed read is not
         // read as another read failure.
         readFailureObserved = false;
-        if (!isCurrent()) return Optional.empty();
-        BoundedMenuInventoryView.Capture result = view.capture();
-        if (!result.valid()) readFailureObserved = true;
-        return result.valid() && isCurrent() ? Optional.of(result) : Optional.empty();
+        if (current(true, true)) {
+            BoundedMenuInventoryView.Capture result = view.capture();
+            if (result.valid() && current(true, false)) return Optional.of(result);
+            if (!result.valid()) readFailureObserved = true;
+        }
+        // The place still holds: this click is lost, the open screen isn't.
+        if (initial.proof() != Proof.WHOLE && isCurrent()) readFailureObserved = true;
+        return Optional.empty();
     }
 
     /** Whether the last {@link #capture()} failed on a read; distinct from normal owner/menu replacement. */
     public boolean readFailureObserved() { return readFailureObserved; }
 
     public boolean durableAccessIdentity() { return initial.durableAccessIdentity(); }
-    public String targetIdentity() { return view.targetIdentity(); }
+    public String targetIdentity() { return targetIdentity; }
     public BackingContextKind backingContextKind() {
         return physicalMembers(declaredKind) && initial.ownershipMembers().size() > 1
                 ? BackingContextKind.COMPOUND_BLOCK : declaredKind;
     }
-    public List<DeclaredSlot> slots() { return initial.slots(); }
+    public List<DeclaredSlot> slots() { return bound.slots(); }
     public List<Object> ownershipMembers() { return initial.ownershipMembers(); }
 
     private static boolean physicalMembers(BackingContextKind kind) {
@@ -287,15 +342,19 @@ public final class MenuPhysicalBacking {
         return role == InventorySlotRole.STORAGE || role == InventorySlotRole.MACHINE_OUTPUT;
     }
 
-    private static boolean sameBindings(Description first, Description next, boolean ownedStandard) {
+    private static boolean sameOwner(Description first, Description next) {
         if (first.durableAccessIdentity() != next.durableAccessIdentity()
                 || first.ownerIdentity() != next.ownerIdentity()
-                || first.ownershipMembers().size() != next.ownershipMembers().size()
-                || first.backings().size() != next.backings().size()
-                || first.slots().size() != next.slots().size()) return false;
+                || first.ownershipMembers().size() != next.ownershipMembers().size()) return false;
         IdentityHashMap<Object, Boolean> members = new IdentityHashMap<>();
         first.ownershipMembers().forEach(member -> members.put(member, true));
-        if (next.ownershipMembers().stream().anyMatch(member -> !members.containsKey(member))) return false;
+        return next.ownershipMembers().stream().allMatch(members::containsKey);
+    }
+
+    private static boolean sameBindings(Description first, Description next, boolean ownedStandard) {
+        if (!sameOwner(first, next)
+                || first.backings().size() != next.backings().size()
+                || first.slots().size() != next.slots().size()) return false;
         for (int i = 0; i < first.backings().size(); i++) {
             Backing a = first.backings().get(i), b = next.backings().get(i);
             if (a.identity() != b.identity() || a.size() != b.size()) return false;
@@ -331,15 +390,40 @@ public final class MenuPhysicalBacking {
         }
     }
 
+    /** What a description proves. One backing never mixes {@link #WHOLE} with the other two. */
+    public enum Proof {
+        /** The place and every cell, as one: without the cells there is no backing at all. */
+        WHOLE,
+        /** Both, and the place also holds without the cells. */
+        PLACE_AND_CELLS,
+        /** Only whose block or item this is. No cell is named, so nothing can be captured. */
+        PLACE
+    }
+
     /** Owner is an exact live object identity; never a guessed position or class name. */
     public record Description(Object ownerIdentity, List<Backing> backings,
-            List<DeclaredSlot> slots, boolean durableAccessIdentity, List<Object> ownershipMembers) {
+            List<DeclaredSlot> slots, boolean durableAccessIdentity, List<Object> ownershipMembers, Proof proof) {
+        public Description(Object ownerIdentity, List<Backing> backings, List<DeclaredSlot> slots,
+                boolean durableAccessIdentity, List<Object> ownershipMembers) {
+            this(ownerIdentity, backings, slots, durableAccessIdentity, ownershipMembers, Proof.WHOLE);
+        }
+
+        public static Description placeOnly(Object ownerIdentity, List<Object> ownershipMembers) {
+            return new Description(ownerIdentity, List.of(), List.of(), true, ownershipMembers, Proof.PLACE);
+        }
+
+        /** This whole description from a producer that also proves the place alone. */
+        public Description withPlaceApart() {
+            return new Description(ownerIdentity, backings, slots, durableAccessIdentity, ownershipMembers,
+                    Proof.PLACE_AND_CELLS);
+        }
         public Description(Object ownerIdentity, List<Backing> backings, List<DeclaredSlot> slots,
                 boolean durableAccessIdentity) {
             this(ownerIdentity, backings, slots, durableAccessIdentity, List.of(ownerIdentity));
         }
         public Description {
             Objects.requireNonNull(ownerIdentity, "ownerIdentity");
+            Objects.requireNonNull(proof, "proof");
             backings = List.copyOf(backings);
             slots = List.copyOf(slots);
             ownershipMembers = List.copyOf(ownershipMembers);

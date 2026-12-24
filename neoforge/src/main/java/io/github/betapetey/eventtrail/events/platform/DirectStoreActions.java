@@ -2213,6 +2213,18 @@ public final class DirectStoreActions {
     }
 
     /**
+     * NeoForge asks its listeners once more inside the block's use call ({@code UseItemOnBlockEvent}, phase BLOCK), after
+     * {@link #enterBlockUse}. When one of them canceled the use, or moved the player's items, the click is not the block's
+     * alone. What the player had as the block's own use began is what he has now, and nothing is known of a canceled one.
+     */
+    static void blockUseListenersRan(Watch watch, Level level, BlockPos clicked, Player actor, boolean canceled) {
+        if (watch.ended || !watch.useOn || watch.playerAtUse == null || actor != watch.player || level != watch.level
+                || !watch.clicked.equals(clicked)) return;
+        watch.playerAtUse = canceled ? null : playerNow(watch);
+        watch.ownClick = watch.ownClick && playerAsBefore(watch, watch.playerAtUse);
+    }
+
+    /**
      * Whether what is joining the level falls inside the clicked block's own use call. A Cataclysm altar and a Mystical
      * Agriculture pedestal have proven it already (any other join is masked). Where it lies and that it is exactly what
      * the store lost is asked at the click's end ({@link #acceptSpill}, {@link #spillBalance}).

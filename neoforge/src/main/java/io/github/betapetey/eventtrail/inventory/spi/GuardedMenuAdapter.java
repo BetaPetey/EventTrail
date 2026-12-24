@@ -606,9 +606,9 @@ public final class GuardedMenuAdapter implements MenuTransactionAdapter {
             slots.add(new MenuPhysicalBacking.DeclaredSlot(
                     slot.menuSlotIndex(), slot.slot(), slot.role(), slot.access().map(this::guardedAccess)));
         }
-        // Identities (owner, members, backings, slots) are kept, so the backing's same-binding checks still hold.
+        // Identities (owner, members, backings, slots) and what is proven are kept, so the backing's own checks still hold.
         return new MenuPhysicalBacking.Description(description.ownerIdentity(), backings, slots,
-                description.durableAccessIdentity(), description.ownershipMembers());
+                description.durableAccessIdentity(), description.ownershipMembers(), description.proof());
     }
 
     private IntFunction<ItemStack> guardedReader(IntFunction<ItemStack> reader) {

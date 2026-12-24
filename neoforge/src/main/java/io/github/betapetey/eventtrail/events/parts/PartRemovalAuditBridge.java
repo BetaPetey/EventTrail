@@ -713,7 +713,8 @@ public final class PartRemovalAuditBridge {
      *                         both its data and its count
      * @param machineUnclear   a machine fell and items of its own type were handed over beside it, so a kind of them has
      *                         no certain count and no row
-     * @param cable            {@link #cableNotReceived}: the break row is named after it; else null
+     * @param cable            {@link #cableNotReceived}: the break row is named after it, also when the block stays;
+     *                         else null
      */
     record Outcome(Kind kind, List<ItemRow> itemRows, int unnamedPieces, int unexplainedItems, int refusedTypes,
                    boolean machineUnclear, InventoryItemIdentity cable) {
@@ -735,7 +736,7 @@ public final class PartRemovalAuditBridge {
             NOTHING,
             /** The block is gone: one break row, then the item rows. */
             BLOCK_GONE,
-            /** The block is still the claimed kind and pieces left it: the item rows only. */
+            /** The block is still the claimed kind and pieces left it: the item rows, after a fallen cable's break row. */
             PIECES_LEFT
         }
 
@@ -825,7 +826,8 @@ public final class PartRemovalAuditBridge {
      * <p>The block gone and its only piece the block itself ({@link #blockItself}): the break row already names that
      * item, so it gets an item row only for what went into the player's own inventory or cursor. Thrown into the
      * world it is an ordinary pickup later; in creative the mod may create no item at all. The same holds for a lone
-     * cable or conduit that is another item than its block ({@link #cableNotReceived}).</p>
+     * cable or conduit that is another item than its block, and for one that leaves a standing block
+     * ({@link #cableNotReceived}).</p>
      *
      * <p>The block gone and no piece reported (an AE2 or Ender IO machine taken down with everything in it; the Owner's
      * words of 12-23): what was inside is taken, on the ground too, but the machine itself only when it went to the
@@ -856,8 +858,8 @@ public final class PartRemovalAuditBridge {
         List<ItemRow> rows = new ArrayList<>();
         int unnamed = 0;
         boolean unclear = false;
-        InventoryItemIdentity cable = gone && !facts.blockItself()
-                ? cableNotReceived(considered, explained.kept(), facts.playerGains(), facts.refusedTypes()) : null;
+        InventoryItemIdentity cable = gone && facts.blockItself() ? null
+                : cableNotReceived(considered, explained.kept(), facts.playerGains(), facts.refusedTypes());
         String body = cable != null ? cable.registryId() : gone && facts.blockItself() ? facts.ownItemType() : null;
         if (body != null) {
             explained.kept().forEach((item, count) -> {
@@ -939,9 +941,9 @@ public final class PartRemovalAuditBridge {
     }
 
     /**
-     * The one cable or conduit a gone block consisted of, alone or with nothing but facades on it, when it did not
-     * reach the player, else null (the Owner's words of 12-23: "Alex broke", never "took"; with room in the inventory
-     * both). A facade that was handed over keeps its row, as nothing else names it. A part or facade that was a block's
+     * The one cable or conduit that left, alone or with nothing but facades, when it did not reach the player, else
+     * null (the Owner's words of 12-23: "Alex broke", never "took"; with room in the inventory both). The block may
+     * be gone or stay, as AE2's does under a terminal. A facade that was handed over keeps its row, as nothing else names it. A part or facade that was a block's
      * last piece is not meant, nor a cable beside any other piece or beside one of its own item type.
      */
     static InventoryItemIdentity cableNotReceived(
@@ -1263,7 +1265,8 @@ public final class PartRemovalAuditBridge {
 
     /**
      * The rows of one outcome, the break row first: a BLOCK_BREAK row from the before snapshot (proof kind
-     * {@code MOD_PIECE_REMOVAL_POST_STATE}) when the block is gone, then one CONTAINER_WITHDRAWAL row per item row,
+     * {@code MOD_PIECE_REMOVAL_POST_STATE}) when the block is gone, or for a cable that fell out of a block that stays
+     * ({@code MOD_CABLE_FELL_BLOCK_STAYS}, under the cable's name), then one CONTAINER_WITHDRAWAL row per item row,
      * only when the withdrawals switch is on. A row counted from what arrived in the action carries the
      * {@link UnverifiedMoves} mark: a script can hand over the same item in the same click. A piece line's row is
      * counted from the pieces that left and carries none.
@@ -1271,23 +1274,25 @@ public final class PartRemovalAuditBridge {
     static List<AuditRecord> assemble(Outcome outcome, RowContext context, boolean withdrawalsEnabled) {
         if (outcome.kind() == Outcome.Kind.NOTHING) return List.of();
         List<AuditRecord> rows = new ArrayList<>();
-        // One name for the block in the whole action: the cable's, when no take says which cable it was.
-        String blockName = outcome.cable() == null ? containerLabel(context.preimage())
-                : EventTrailTextBounds.literalDisplayText(
-                        DisplayNameResolver.stackDisplayName(outcome.cable().stackWithCount(1)));
-        if (outcome.kind() == Outcome.Kind.BLOCK_GONE) {
+        String cableName = outcome.cable() == null ? null : EventTrailTextBounds.literalDisplayText(
+                DisplayNameResolver.stackDisplayName(outcome.cable().stackWithCount(1)));
+        boolean stays = outcome.kind() == Outcome.Kind.PIECES_LEFT;
+        // One name for a gone block in the whole action: the cable's, when no take says which cable it was.
+        String blockName = cableName == null || stays ? containerLabel(context.preimage()) : cableName;
+        if (!stays || cableName != null) {
             Optional<CommittedBlockEvidence> evidence = CommittedBlockEvidence.verify(
                     AuditAction.BLOCK_BREAK,
                     context.actor(),
                     context.preimage(),
                     context.afterState(),
                     true,
-                    CommittedBlockEvidence.ProofKind.MOD_PIECE_REMOVAL_POST_STATE);
+                    stays ? CommittedBlockEvidence.ProofKind.MOD_CABLE_FELL_BLOCK_STAYS
+                            : CommittedBlockEvidence.ProofKind.MOD_PIECE_REMOVAL_POST_STATE);
             // A gone block always differs from its before state; anything else is refused whole.
             if (evidence.isEmpty()) return List.of();
-            rows.add(outcome.cable() == null
+            rows.add(cableName == null
                     ? BlockEvidenceNormalizer.toAuditRecord(evidence.get(), context.location())
-                    : BlockEvidenceNormalizer.toAuditRecord(evidence.get(), context.location(), blockName));
+                    : BlockEvidenceNormalizer.toAuditRecord(evidence.get(), context.location(), cableName));
         }
         if (withdrawalsEnabled && !outcome.itemRows().isEmpty()) {
             long sessionId = NEXT_SESSION.incrementAndGet();
@@ -1913,7 +1918,7 @@ public final class PartRemovalAuditBridge {
             List<AuditRecord> rows = assemble(outcome, context, withdrawalsEnabled);
             if (rows.isEmpty()) {
                 // Unreachable today (a gone block always differs from its before state), but never silent (N9).
-                if (outcome.kind() == Outcome.Kind.BLOCK_GONE) {
+                if (outcome.kind() == Outcome.Kind.BLOCK_GONE || outcome.cable() != null) {
                     // Review r3 m-5: a lasting count beside the rate-limited line.
                     EventTrailManager.getInstance().countDroppedCaptures(1);
                     warn(row.key(), "break-unverified", count -> name(row.key()) + ": " + count

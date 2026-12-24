@@ -15,6 +15,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.IntFunction;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Build B soph-p1 (Sophisticated part 1, Owner decision received by 12:15 PM ET 2026-11-14): which installed upgrades a
@@ -26,8 +28,9 @@ import java.util.function.IntFunction;
  * click; it overrides neither {@code onAdded} nor {@code onBeforeRemoved}; and its settings tab adds only filter
  * (ghost) slots. Its own moves between clicks are automation and are not credited to anyone, like a hopper's.</p>
  *
- * <p>Anything else is refused: a wrapper class not on the list (compacting, void, compression, infinity, cooking,
- * crafting, stonecutter, tank, battery, jukebox, an unknown or new upgrade), an allowlisted class that implements one of
+ * <p>Anything else is refused: a wrapper class not on the list (compacting, void, compression, infinity, an unknown or
+ * new upgrade, and outside the two screens {@link #OWN_CELLS_WRAPPER_CLASSES} is for also cooking, crafting,
+ * stonecutter, tank, battery and jukebox), an allowlisted class that implements one of
  * Core's in-click response interfaces on some build, and an upgrade state that does not read consistently (a filled
  * upgrade cell without exactly one wrapper of the same item, a wrapper on an empty cell). A refusal records nothing for
  * that open or capture, with one warning per adapter key, reason and site after each server start
@@ -79,6 +82,34 @@ public final class SophisticatedUpgradePolicy {
             "net.p3pp3rf1y.sophisticatedbackpacks.upgrades.restock.RestockUpgradeWrapper",
             "net.p3pp3rf1y.sophisticatedbackpacks.upgrades.deposit.DepositUpgradeWrapper",
             "net.p3pp3rf1y.sophisticatedbackpacks.upgrades.toolswapper.ToolSwapperUpgradeWrapper");
+
+    /**
+     * Upgrades with cells of their own in the screen (a grid, a furnace, a tank), by exact class name. Each was read in the
+     * bytes of Core 1.5.17 / 1.5.25 / 1.5.32: it implements none of Core's in-click response interfaces, and putting it in
+     * or taking it out moves nothing in the storage. A click changes the storage beside it only through its own cells, for
+     * instance a crafted result that refills its grid. {@link SophisticatedMenuSlots#cellsHold} refuses a click that changed
+     * such a cell, and the totals of a refill don't balance: neither writes a row. Only the screens of the Storage and
+     * Backpacks adapters pass this set.
+     */
+    public static final Set<String> OWN_CELLS_WRAPPER_CLASSES = Set.of(
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.crafting.CraftingUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.stonecutter.StonecutterUpgradeItem$Wrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.cooking.CookingUpgradeWrapper$SmeltingUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.cooking.CookingUpgradeWrapper$SmokingUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.cooking.CookingUpgradeWrapper$BlastingUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.cooking.AutoCookingUpgradeWrapper$AutoSmeltingUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.cooking.AutoCookingUpgradeWrapper$AutoSmokingUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.cooking.AutoCookingUpgradeWrapper$AutoBlastingUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.tank.TankUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.battery.BatteryUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.jukebox.JukeboxUpgradeWrapper",
+            "net.p3pp3rf1y.sophisticatedcore.upgrades.alchemy.AlchemyUpgradeWrapper");
+
+    /** Everything a backpack's screen may carry beside the shared list; the anvil and the smithing table have own cells too. */
+    public static final Set<String> BACKPACKS_SCREEN_WRAPPER_CLASSES = Stream.of(BACKPACKS_ADMITTED_WRAPPER_CLASSES,
+            OWN_CELLS_WRAPPER_CLASSES, Set.of("net.p3pp3rf1y.sophisticatedbackpacks.upgrades.anvil.AnvilUpgradeWrapper",
+                    "net.p3pp3rf1y.sophisticatedbackpacks.upgrades.smithing.SmithingUpgradeWrapper"))
+            .flatMap(Set::stream).collect(Collectors.toUnmodifiableSet());
 
     /** What one read of a storage's upgrades found. */
     public enum Verdict {

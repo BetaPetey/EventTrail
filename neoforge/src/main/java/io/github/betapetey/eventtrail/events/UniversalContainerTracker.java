@@ -63,6 +63,7 @@ import io.github.betapetey.eventtrail.events.platform.DirectStoreActions;
 import io.github.betapetey.eventtrail.events.platform.LecternTakes;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
+import io.github.betapetey.eventtrail.events.platform.PlayerActionScopes;
 import io.github.betapetey.eventtrail.events.platform.UnverifiedMoves;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
@@ -733,6 +734,7 @@ public final class UniversalContainerTracker {
         ServerPlayer actor = null;
         try {
             if (event.getUsePhase() != UseItemOnBlockEvent.UsePhase.BLOCK) return;
+            PlayerActionScopes.blockUseListenersRan(event.getPlayer(), event.getLevel(), event.getPos(), event.isCanceled());
             if (event.getHand() != InteractionHand.MAIN_HAND) return;
             if (event.isCanceled()
                     && event.getCancellationResult() != ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION) {
@@ -990,7 +992,7 @@ public final class UniversalContainerTracker {
             Optional<MenuAccessTarget> authoritativeAccessTarget = Optional.empty();
             Optional<MenuPhysicalBacking> handlerBacking = Optional.empty();
             Optional<ContainerTarget> independentTarget = Optional.empty();
-            MenuAdapterContext physicalContext = family == AdapterKey.FRAMED_BLOCKS
+            MenuAdapterContext physicalContext = family == AdapterKey.FRAMED_BLOCKS || family == AdapterKey.SOPHISTICATED_STORAGE
                     ? framedChestOpenContext(player, menu, clicked)
                     : new MenuAdapterContext(menu, player, false);
             familyStep = "target";
@@ -1084,8 +1086,12 @@ public final class UniversalContainerTracker {
                 MenuPhysicalBlockTarget expectedTarget = adapterPhysicalTarget.orElseThrow();
                 // Compound membership supplies the shared identity; the clicked half supplies the audit location.
                 boolean framedChest = family == AdapterKey.FRAMED_BLOCKS;
+                // A Sophisticated chest is named by its main half, whichever half was clicked.
+                BlockPos keyPosition = family == AdapterKey.SOPHISTICATED_STORAGE ? selection.adapter()
+                        .resolvePhysicalBlockTarget(new MenuAdapterContext(menu, player, false))
+                        .map(MenuPhysicalBlockTarget::position).orElse(handlerPosition) : handlerPosition;
                 String backingKey = framedChest ? expectedTarget.dimension().location().toString()
-                        : physicalContextKey(player.level().dimension(), handlerPosition);
+                        : physicalContextKey(player.level().dimension(), keyPosition);
                 handlerBacking = MenuPhysicalBacking.resolve(menu, player.getInventory(),
                         selection.adapterId() + ":" + backingKey,
                         () -> {
@@ -2205,13 +2211,13 @@ public final class UniversalContainerTracker {
         if (target == null || target.isEmpty()) return ForcedCloseTake.TARGET_LOST;
         if (adapterFailedSince(adapterFailures)) return ForcedCloseTake.ADAPTER_FAILED;
 
-        var held = heldTakeEvidence(player, session, session.nextActionSequence(),
+        var held = besideACommand(false, unsureHeld(session), heldTakeEvidence(player, session, session.nextActionSequence(),
                 new PhysicalInventoryRoleResolver.RoleTransfer(
                         TransactionDirection.WITHDRAWAL,
                         escrow.item(),
                         escrow.quantity(),
                         roleEscrow.role()),
-                target.orElseThrow());
+                target.orElseThrow()));
         if (held.isEmpty()) return ForcedCloseTake.TARGET_LOST;
         held.forEach(take -> io.publish(player, take));
         return ForcedCloseTake.PUBLISHED;
@@ -3280,7 +3286,7 @@ public final class UniversalContainerTracker {
                                 InventorySlotRole.STORAGE);
                         action.add(evidence);
                     }
-                    publishTransfers(player, action);
+                    publishTransfers(player, besideACommand(token.commandDuringAction(), null, action));
                 } catch (Throwable failure) {
                     entryFailed("exact container action completion", player, failure);
                 }
@@ -3288,6 +3294,7 @@ public final class UniversalContainerTracker {
             }
 
             long adapterFailures = GuardedMenuAdapter.failuresOnThisThread();
+            InventoryItemIdentity unsureHeld = unsureHeld(session);
             try {
                 if (!actionGuardCurrent(session.adapter, token.actionGuard)) {
                     session.clearUnresolvedActionEvidence();
@@ -3604,8 +3611,9 @@ public final class UniversalContainerTracker {
                     if (!checkedCreativeRelease && escrowWithdrawal.isPresent() && !token.isCannonBoatThrow()) {
                         if (refusePoweredSawCommand(token)) return;
                         if (!cookingPotCommand && compatibleEscrow && !adapterFailedSince(adapterFailures)) {
-                            var held = heldTakeEvidence(player, session, token.actionSequence,
-                                    escrowWithdrawal.orElseThrow(), currentTarget.orElseThrow());
+                            var held = besideACommand(token.commandDuringAction(), unsureHeld,
+                                    heldTakeEvidence(player, session, token.actionSequence,
+                                            escrowWithdrawal.orElseThrow(), currentTarget.orElseThrow()));
                             publishTransfers(player, held);
                             escrowPublished = !held.isEmpty();
                         } else {
@@ -3721,6 +3729,8 @@ public final class UniversalContainerTracker {
                                 || !roleResult.nextEscrow().equals(session.cursorRoleEscrow))
                         && refusePoweredSawCommand(token)) return;
 
+                // Only a click that settles some of the held take writes its unsure count; a take beside it is sure.
+                if (result.nextEscrow().equals(session.cursorEscrow)) unsureHeld = null;
                 // The mark follows the held item, also when a bundle or box gave or took something. A clean swap for
                 // another item starts a clean take.
                 Slot clicked = token.clickedSlotIndex >= 0 && token.clickedSlotIndex < menu.slots.size()
@@ -3728,6 +3738,9 @@ public final class UniversalContainerTracker {
                 session.heldTakeCommandTainted = result.nextEscrow().isPresent() && (token.commandDuringAction()
                         || session.heldTakeCommandTainted && session.cursorEscrow.isPresent()
                                 && stillInHand(session.cursorEscrow.orElseThrow().item(), clicked, menu.getCarried()));
+                // A take that lay in the hand before the command, and is owed as before, keeps its sure count.
+                session.heldCountUnsure = session.heldTakeCommandTainted && (session.heldCountUnsure
+                        || token.commandDuringAction() && !result.nextEscrow().equals(session.cursorEscrow));
                 session.cursorEscrow = result.nextEscrow();
                 session.cursorRoleEscrow = roleResult.nextEscrow();
                 session.lastPlayerTotals = after.custody().player();
@@ -3738,8 +3751,8 @@ public final class UniversalContainerTracker {
                 }
                 // A2-44: every transfer's evidence is built first; the action is then published once, whole.
                 if (session.patternMoves != null) {
-                    publishTransfers(player,
-                            patternEvidence(player, session, token.actionSequence, patternMoves.orElseThrow()));
+                    publishTransfers(player, besideACommand(token.commandDuringAction(), unsureHeld,
+                            patternEvidence(player, session, token.actionSequence, patternMoves.orElseThrow())));
                     return;
                 }
                 List<InventoryTransactionEvidence> action = new ArrayList<>(transfers.size());
@@ -3747,7 +3760,7 @@ public final class UniversalContainerTracker {
                     action.add(physicalTransferEvidence(
                             player, session, token.actionSequence, transfer, currentTarget.orElseThrow()));
                 }
-                publishTransfers(player, action);
+                publishTransfers(player, besideACommand(token.commandDuringAction(), unsureHeld, action));
             } catch (RuntimeException | LinkageError failure) {
                 endActionOrSession(player, session, adapterFailures, "post-action");
                 LOGGER.warn("Container action reconciliation failed for {}; no transaction was attributed ({})",
@@ -3807,6 +3820,7 @@ public final class UniversalContainerTracker {
         }
 
         List<PhysicalInventoryRoleResolver.RoleTransfer> moves = new ArrayList<>();
+        InventoryItemIdentity unsureHeld = unsureHeld(session);
         if (session.cursorEscrow.isPresent()) {
             // A container taken from this machine and used before it was put away was taken.
             var taken = session.cursorRoleEscrow.orElseThrow();
@@ -3821,8 +3835,8 @@ public final class UniversalContainerTracker {
             session.lastClickTarget = target;
         }
         moves.addAll(pourMoves(changed));
-        publishTransfers(player, moves.stream()
-                .map(move -> physicalTransferEvidence(player, session, token.actionSequence, move, target)).toList());
+        publishTransfers(player, besideACommand(token.commandDuringAction(), unsureHeld, moves.stream()
+                .map(move -> physicalTransferEvidence(player, session, token.actionSequence, move, target)).toList()));
         return true;
     }
 
@@ -4204,6 +4218,8 @@ public final class UniversalContainerTracker {
         }
 
         var session = token.session;
+        // What goes into a box or bundle comes out of the hand, so an unsure take there stays unsure.
+        InventoryItemIdentity unsureHeld = session == null ? null : unsureHeld(session);
         if (session != null) {
             session.cursorEscrow = settlement.cursor().remaining();
             session.cursorRoleEscrow = settlement.roles().remaining();
@@ -4214,7 +4230,7 @@ public final class UniversalContainerTracker {
                 session.lastCloseHeldPins = after.held();
             }
         }
-        publishTransfers(player, settlement.transfers());
+        publishTransfers(player, besideACommand(false, unsureHeld, settlement.transfers()));
         if (COMMAND_PICKUP_CURSORS.containsKey(token.playerId)) {
             // The put is written alone; its missing take is counted.
             RecordingGaps.drop(token.countedKey, RecordingGaps.Gap.ACTION_OUTSIDE_CLICK_PATH,
@@ -5554,7 +5570,24 @@ public final class UniversalContainerTracker {
             PhysicalInventoryRoleResolver.RoleTransfer transfer, ContainerTarget target) {
         var rows = heldTakeEvidence(player, session, actionSequence, transfer, target);
         if (rows.isEmpty()) closeCursorUntraced(session, "target-lost");
-        publishTransfers(player, rows);
+        publishTransfers(player, besideACommand(false, unsureHeld(session), rows));
+    }
+
+    /**
+     * What a command moved between the player and the clicked block looks like the player's own click, and is counted with
+     * it. A row of a click with a command in it therefore carries the {@link UnverifiedMoves} mark, and so does the take of
+     * {@code unsureHeld} when it is written later.
+     */
+    private static List<InventoryTransactionEvidence> besideACommand(boolean command, InventoryItemIdentity unsureHeld,
+            List<InventoryTransactionEvidence> rows) {
+        return rows.stream().map(row -> command || row.direction() == TransactionDirection.WITHDRAWAL
+                && row.item().equals(unsureHeld) ? UnverifiedMoves.marked(row) : row).toList();
+    }
+
+    /** The take on the cursor whose count a command may have changed, else null. */
+    private static InventoryItemIdentity unsureHeld(Session session) {
+        return session.heldCountUnsure && session.cursorEscrow.isPresent()
+                ? session.cursorEscrow.orElseThrow().item() : null;
     }
 
     /**
@@ -8202,6 +8235,8 @@ public final class UniversalContainerTracker {
         private boolean cursorProvenanceLost;
         /** A command ran inside a click that built up the held take. Dropping it outside the window writes no row. */
         private boolean heldTakeCommandTainted;
+        /** A command ran in a click that changed how much of the held take is owed to the store. */
+        private boolean heldCountUnsure;
         /** What this screen's own cells still held is written as taken; a death and a disconnect close it twice. */
         private boolean handedBack;
         /** Set only while a click that throws items runs. */

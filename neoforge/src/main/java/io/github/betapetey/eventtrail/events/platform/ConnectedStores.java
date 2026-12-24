@@ -175,6 +175,7 @@ final class ConnectedStores {
                 }
             }
             if (rest < 0 || rest > 0 && swallowed < 0) fits = false;
+            if (fits && noCertainPlace(level, saved, now, shown, kind)) fits = false;
             for (int i = 0; i < puts.length && fits; i++) {
                 Store store = stores.get(i);
                 long gained = now.get(i)[kind] - store.held()[kind];
@@ -251,13 +252,14 @@ final class ConnectedStores {
             }
             // More arrived than left the player, or a block lost some: nothing says whose they are.
             clear &= rest >= 0;
-            leftOver |= !clear || converted || rest > 0 || fee != 0;
+            boolean unsure = clear && noCertainPlace(level, saved, now, shown, kind);
+            leftOver |= !clear || unsure || converted || rest > 0 || fee != 0;
             for (int i = 0; i < puts.length && clear; i++) {
                 Store store = stores.get(i);
                 trace |= rest + fee > 0 && !otherJoined && now.get(i)[kind] != 0 && saved(level, saved, i).swallows();
                 long gained = now.get(i)[kind] - store.held()[kind];
                 long upgraded = kind == upgrade ? upgradesNow.get(i).count() - store.upgrades() : 0;
-                if (rest > 0 || converted || gained + upgraded == 0) continue;
+                if (unsure || rest > 0 || converted || gained + upgraded == 0) continue;
                 if (puts[i] == null) puts[i] = new Put(store.position(), store.holder(), new ArrayList<>(), new ArrayList<>());
                 boolean own = (upgraded == 0 || !upgradesNow.get(i).shared()) && (gained == 0
                         || saved(level, saved, i).holds(kinds.get(kind).getItem(), shown.get(i)[kind]));
@@ -281,6 +283,24 @@ final class ConnectedStores {
     /** Whether {@link #arrived} found items that left or reached the player and that no block accounts for. */
     boolean leftOver() {
         return leftOver;
+    }
+
+    /**
+     * Whether nothing says where what the player put in of {@code kind} went. A block shows more of it that its own saved data
+     * does not hold in that number, as Compacting Drawers show nine nuggets as an ingot too, and another block that holds the
+     * kind may have swallowed the player's.
+     */
+    private boolean noCertainPlace(Level level, DirectStoreSources.Saved[] saved, List<long[]> now, List<long[]> shown,
+                                   int kind) {
+        for (int i = 0; i < stores.size(); i++) {
+            if (now.get(i)[kind] <= stores.get(i).held()[kind]
+                    || saved(level, saved, i).holds(kinds.get(kind).getItem(), shown.get(i)[kind])) continue;
+            if (incomplete) return true;
+            for (int other = 0; other < stores.size(); other++) {
+                if (other != i && now.get(other)[kind] != 0 && saved(level, saved, other).swallows()) return true;
+            }
+        }
+        return false;
     }
 
     /**

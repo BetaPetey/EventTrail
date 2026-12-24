@@ -2,11 +2,13 @@ package io.github.betapetey.eventtrail.inventory.adapters.transferlabels;
 
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.ContainerLabelFallbacks;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.inventory.adapters.sophisticated.SophisticatedStorageNames;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -16,6 +18,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
+import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
@@ -26,11 +29,13 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Records the stacks handed to the player by their own Transfer Labels removal. */
@@ -171,8 +176,28 @@ public final class TransferLabelsRemovals {
 
     private static String hostLabel(ServerLevel level, BlockPos pos) {
         BlockState state = level.getBlockState(pos);
-        String label = state.isAir() ? "" : state.getBlock().getName().getString();
-        return label.isBlank() ? AdapterKey.TRANSFER_LABELS.displayName() : label;
+        if (state.isAir()) return AdapterKey.TRANSFER_LABELS.displayName();
+        BlockEntity host = state.hasBlockEntity() ? level.getBlockEntity(pos) : null;
+        if (isSophisticatedStorage(host)) {
+            try {
+                Optional<String> name = SophisticatedStorageNames.forPlaced(host);
+                if (name.isPresent()) return name.get();
+            } catch (LinkageError otherVersion) {
+                ContainerLabelFallbacks.fellBack(AdapterKey.TRANSFER_LABELS.displayName(), "TransferLabelsRemovals.hostLabel",
+                        otherVersion);
+            }
+        }
+        // A wooden storage's own block name still has open places ("%s%sBarrel"); no row may show them.
+        String label = DisplayNameResolver.normalizeDisplayText(state.getBlock().getName().getString());
+        return label == null ? AdapterKey.TRANSFER_LABELS.displayName() : label;
+    }
+
+    /** By name, so that nothing of Sophisticated Storage is loaded on a server without it. */
+    private static boolean isSophisticatedStorage(BlockEntity host) {
+        for (Class<?> type = host == null ? null : host.getClass(); type != null; type = type.getSuperclass()) {
+            if (type.getName().equals("net.p3pp3rf1y.sophisticatedstorage.block.StorageBlockEntity")) return true;
+        }
+        return false;
     }
 
     private static boolean eligible(ServerPlayer player) {

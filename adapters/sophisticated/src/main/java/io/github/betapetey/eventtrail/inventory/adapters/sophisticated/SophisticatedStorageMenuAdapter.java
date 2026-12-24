@@ -392,9 +392,36 @@ public final class SophisticatedStorageMenuAdapter implements MenuTransactionAda
         StorageContainerMenu menu = (StorageContainerMenu) context.menu();
         StorageBlockEntity storage = menu.getStorageBlockEntity();
         Level level = context.player().level();
-        if (resolvePhysicalBlockTarget(context).isEmpty() || storage.isBeingUpgraded()) return Optional.empty();
-        Optional<List<Object>> members = ownershipMembers(storage, level);
-        return members.flatMap(owners -> describeBoundSlots(menu, context.player().getInventory(), owners));
+        if (resolvePhysicalBlockTarget(context).isEmpty() || storage.isBeingUpgraded()
+                || menu.getStorageWrapper() == null || menu.getStorageWrapper() != storage.getStorageWrapper()) {
+            return Optional.empty();
+        }
+        return ownershipMembers(storage, level).map(owners -> SophisticatedMenuSlots.placeAndCells(
+                AdapterKey.SOPHISTICATED_STORAGE, UPGRADE_SITE, menu, storage, owners, () -> upgrades(owners),
+                () -> describeBoundSlots(menu, context.player().getInventory(), owners)));
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureActionGuard(MenuAdapterContext context) {
+        return context != null && context.menu() instanceof StorageContainerMenu menu
+                ? Optional.of(SophisticatedMenuSlots.cellsHold(menu, () -> describePhysicalBacking(context)))
+                : Optional.empty();
+    }
+
+    /** The first member (either half of a double chest) whose upgrades can't be trusted decides. */
+    static SophisticatedUpgradePolicy.Verdict upgrades(List<Object> members) {
+        if (!currentRuntime()) return SophisticatedUpgradePolicy.Verdict.ADMITTED;
+        for (Object member : members) {
+            var verdict = upgradesOf((StorageBlockEntity) member);
+            if (verdict != SophisticatedUpgradePolicy.Verdict.ADMITTED) return verdict;
+        }
+        return SophisticatedUpgradePolicy.Verdict.ADMITTED;
+    }
+
+    /** The one question about a storage's upgrades: {@link #upgrades} and {@link #isSupportedCurrentStorage} never differ. */
+    static SophisticatedUpgradePolicy.Verdict upgradesOf(StorageBlockEntity storage) {
+        return SophisticatedUpgradePolicy.verdict(storage.getStorageWrapper().getUpgradeHandler(),
+                SophisticatedUpgradePolicy.OWN_CELLS_WRAPPER_CLASSES);
     }
 
     /** Full live compound proof is independent of the handler's complete cell coverage. */
@@ -418,7 +445,7 @@ public final class SophisticatedStorageMenuAdapter implements MenuTransactionAda
         var partnerPos = chest.getBlockPos().relative(ChestBlock.getConnectedDirection(state));
         if (!(partnerLookup.apply(partnerPos) instanceof ChestBlockEntity partner)
                 || partner == chest || partner.isBeingUpgraded()
-                || currentRuntime() && !isSupportedCurrentStorage(partner)
+                || currentRuntime() && !isLocalCurrentStorage(partner)
                 || MenuPhysicalBlockTarget.fromBlockEntity(partner, level, level.dimension()).isEmpty()) {
             return Optional.empty();
         }
@@ -442,7 +469,7 @@ public final class SophisticatedStorageMenuAdapter implements MenuTransactionAda
                 || !isSupportedPhysicalWrapper(menu.getStorageWrapper())
                 || currentRuntime() && (!CurrentNativeContract.menuOwnedBy(menu, playerInventory.player)
                 || !areSupportedCurrentMembers(storage, ownershipMembers))) return Optional.empty();
-        return SophisticatedMenuSlots.describe(menu, playerInventory, storage, ownershipMembers, true);
+        return SophisticatedMenuSlots.describe(menu, playerInventory, storage, ownershipMembers, true, currentRuntime());
     }
 
     @Override
@@ -460,11 +487,24 @@ public final class SophisticatedStorageMenuAdapter implements MenuTransactionAda
                 || menu.getStorageWrapper() != storage.getStorageWrapper())) return Optional.empty();
         if (!isSupportedDirectStorage(storage)
                 || !isSupportedPhysicalWrapper(storage.getStorageWrapper())
-                || currentRuntime() && !isSupportedCurrentStorage(storage)) return Optional.empty();
-        return MenuPhysicalBlockTarget.fromBlockEntity(
-                storage,
-                context.player().level(),
-                context.player().level().dimension());
+                || currentRuntime() && !isLocalCurrentStorage(storage)) return Optional.empty();
+        Level level = context.player().level();
+        return MenuPhysicalBlockTarget.fromBlockEntity(storage, level, level.dimension())
+                .map(main -> clickedHalf(context, storage, level, main));
+    }
+
+    /**
+     * The mod opens a double chest at its main half, whichever half was clicked. The clicked half is named only when this
+     * very click opened the screen ({@link MenuAdapterContext#openingBlockUse}) and {@link #ownershipMembers} proves that
+     * the block there is the other half of this chest. Anything else keeps the main half, which the click then doesn't match.
+     */
+    private static MenuPhysicalBlockTarget clickedHalf(MenuAdapterContext context, StorageBlockEntity storage, Level level,
+            MenuPhysicalBlockTarget main) {
+        return context.openingBlockUse()
+                .filter(clicked -> clicked.dimension().equals(main.dimension()) && !clicked.equals(main))
+                .filter(clicked -> ownershipMembers(storage, level).filter(halves -> halves.stream().anyMatch(half ->
+                        half != storage && ((BlockEntity) half).getBlockPos().equals(clicked.position()))).isPresent())
+                .orElse(main);
     }
 
     /**
@@ -568,26 +608,34 @@ public final class SophisticatedStorageMenuAdapter implements MenuTransactionAda
         }
     }
 
+    /** The block holds these items itself: its own wrapper, and no Linked Storage group. Says nothing about its upgrades. */
+    static boolean isLocalCurrentStorage(StorageBlockEntity storage) {
+        if (!isSupportedDirectStorage(storage)) return false;
+        StorageWrapper wrapper = storage.getStorageWrapper();
+        return CurrentNativeContract.unlinkedWrapper(wrapper)
+                && CurrentNativeContract.ownedBy(wrapper, storage)
+                && CurrentNativeContract.unlinkedBlock(storage);
+    }
+
     /**
-     * Current local ownership is re-proved by the producer at both sides of every capture. The installed upgrades must
-     * pass {@link SophisticatedUpgradePolicy} (build B soph-p1; before it, any upgrade made the open record nothing, with
-     * no warning).
+     * Current local ownership is re-proved by the producer at both sides of every capture. For its items the installed
+     * upgrades must also pass {@link SophisticatedUpgradePolicy} (build B soph-p1); opened and closed don't need that.
      */
     static boolean isSupportedCurrentStorage(StorageBlockEntity storage) {
-        if (!isSupportedDirectStorage(storage)) return false;
         try {
-            StorageWrapper wrapper = storage.getStorageWrapper();
-            if (!CurrentNativeContract.unlinkedWrapper(wrapper)
-                    || !CurrentNativeContract.ownedBy(wrapper, storage)
-                    || !CurrentNativeContract.unlinkedBlock(storage)) return false;
+            if (!isLocalCurrentStorage(storage)) return false;
             // Build B soph-p1: admitted upgrades record like no upgrade; any other is refused with one warning per
             // server start. Run for each member at both sides of every capture, so an upgrade the click adds that is
             // not admitted fails the after-check and that action records nothing (so does a click that makes the menu
             // rebuild an upgrade's settings slots: the descriptor no longer matches). An admitted upgrade put in or
             // taken out with no such rebuild passes both checks and is recorded as that item moving into or out of
             // the upgrade cell.
-            return SophisticatedUpgradePolicy.admitted(AdapterKey.SOPHISTICATED_STORAGE, UPGRADE_SITE,
-                    wrapper.getUpgradeHandler());
+            var verdict = upgradesOf(storage);
+            if (verdict == SophisticatedUpgradePolicy.Verdict.ADMITTED) return true;
+            AdapterFailSafe.refusedOnce(AdapterKey.SOPHISTICATED_STORAGE, UPGRADE_SITE,
+                    verdict == SophisticatedUpgradePolicy.Verdict.REFUSED ? SophisticatedUpgradePolicy.REASON
+                            : SophisticatedUpgradePolicy.STATE_REASON);
+            return false;
         } catch (RuntimeException | LinkageError unavailable) {
             AdapterFailSafe.report(AdapterKey.SOPHISTICATED_STORAGE, "adapter:SophisticatedStorageMenuAdapter.isSupportedCurrentStorage", unavailable);
             return false;

@@ -235,7 +235,7 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
         }
         if (!supportedContext(menu.getBackpackContext())) return AdapterMatch.AMBIGUOUS;
         if (path == Path.CURRENT && linkedRefused(menu)) return AdapterMatch.AMBIGUOUS;
-        return path != Path.CURRENT || supportedCurrentWrapper(menu.getStorageWrapper())
+        return path != Path.CURRENT || localCurrentWrapper(menu.getStorageWrapper())
                 ? AdapterMatch.SUPPORTED : AdapterMatch.AMBIGUOUS;
     }
 
@@ -334,8 +334,24 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
 
     @Override
     public Optional<MenuPhysicalBacking.Description> describePhysicalBacking(MenuAdapterContext context) {
-        return current(context).flatMap(anchor -> SophisticatedMenuSlots.describe(
-                (BackpackContainer) context.menu(), context.player().getInventory(), anchor.stack(), anchor.members(), true));
+        return current(context).map(anchor -> SophisticatedMenuSlots.placeAndCells(
+                AdapterKey.SOPHISTICATED_BACKPACKS, UPGRADE_SITE, (BackpackContainer) context.menu(), anchor.stack(),
+                anchor.members(), () -> upgrades(anchor.wrapper()), () -> SophisticatedMenuSlots.describe(
+                        (BackpackContainer) context.menu(), context.player().getInventory(), anchor.stack(),
+                        anchor.members(), true, currentRuntime())));
+    }
+
+    @Override
+    public Optional<BooleanSupplier> captureActionGuard(MenuAdapterContext context) {
+        return context != null && context.menu() instanceof BackpackContainer menu
+                ? Optional.of(SophisticatedMenuSlots.cellsHold(menu, () -> describePhysicalBacking(context)))
+                : Optional.empty();
+    }
+
+    private static SophisticatedUpgradePolicy.Verdict upgrades(IBackpackWrapper wrapper) {
+        return !currentRuntime() ? SophisticatedUpgradePolicy.Verdict.ADMITTED
+                : SophisticatedUpgradePolicy.verdict(wrapper.getUpgradeHandler(),
+                        SophisticatedUpgradePolicy.BACKPACKS_SCREEN_WRAPPER_CLASSES);
     }
 
     @Override
@@ -446,7 +462,7 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
     static Optional<UUID> existingIdentity(IBackpackWrapper wrapper) {
         if (wrapper == null || wrapper instanceof IBackpackWrapper.Noop) return Optional.empty();
         Path path = path();
-        if (!path.records() || path == Path.CURRENT && !supportedCurrentWrapper(wrapper)) return Optional.empty();
+        if (!path.records() || path == Path.CURRENT && !localCurrentWrapper(wrapper)) return Optional.empty();
         ItemStack stack = wrapper.getBackpack();
         if (stack == null || stack.isEmpty() || stack.getCount() != 1 || !(stack.getItem() instanceof BackpackItem)) return Optional.empty();
         UUID uuid = stack.get(ModCoreDataComponents.STORAGE_UUID);
@@ -495,7 +511,7 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
      *
      * <p>r2 (review-01 MINOR-1): an exit where the source is not proven while the native menu would still work writes
      * {@link #SOURCE_REASON} once per server start (counted after that); a handler another player cannot reach writes
-     * {@link #CONTEXT_REASON}. A refused upgrade writes the policy's own line only.</p>
+     * {@link #CONTEXT_REASON}. An upgrade never decides here whose backpack it is ({@link #describePhysicalBacking}).</p>
      */
     private static Optional<Anchor> resolveCurrentItem(BackpackContext context, Player opener, Player owner, boolean other) {
         try {
@@ -529,9 +545,6 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
             if (wrapper == null || wrapper.getClass() != BackpackWrapper.class || wrapper.getBackpack() != stack) {
                 return sourceNotProven();
             }
-            // The stack is the unlinked one just read, so only the upgrade policy (its own line) or a reported read
-            // failure can decline here.
-            if (!supportedCurrentWrapper(wrapper)) return Optional.empty();
             Optional<UUID> uuid = existingIdentity(wrapper);
             Optional<Object> unique = findProviderAnchor(owner, stack, other);
             if (uuid.isEmpty() || unique.isEmpty() || unique.orElseThrow() != handler) return sourceNotProven();
@@ -546,7 +559,7 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
 
     /**
      * soph-p3: a placed backpack on CURRENT. The block entity's own wrapper is read first and must be an exact, unlinked
-     * {@link BackpackWrapper} whose upgrades the policy admits; only then is the context's resolver asked, and it must
+     * {@link BackpackWrapper}; only then is the context's resolver asked, and it must
      * answer that same object (on a server it returns the block entity's wrapper; only a client resolves a linked one).
      * r2 (review-01 MINOR-1): a block entity whose own wrapper is not that exact, unlinked backpack, or a resolver that
      * answers another object, writes {@link #SOURCE_REASON}; no block entity there (the native rule is false too) writes
@@ -558,8 +571,6 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
         IBackpackWrapper direct = block.getBackpackWrapper();
         if (direct == null || direct.getClass() != BackpackWrapper.class
                 || !unlinkedCurrentStack(direct.getBackpack())) return sourceNotProven();
-        // Exact and unlinked: only the upgrade policy (its own line) or a reported read failure can decline here.
-        if (!supportedCurrentWrapper(direct)) return Optional.empty();
         if (context.getBackpackWrapper(player) != direct) return sourceNotProven();
         Optional<UUID> uuid = existingIdentity(direct);
         if (uuid.isEmpty()) return sourceNotProven();
@@ -571,16 +582,24 @@ public final class SophisticatedBackpacksMenuAdapter implements MenuTransactionA
                 List.of(block), Optional.of(pos.immutable())));
     }
 
+    /** An exact {@link BackpackWrapper} that is in no Linked Storage group. Says nothing about its upgrades. */
+    static boolean localCurrentWrapper(Object wrapper) {
+        return wrapper != null && wrapper.getClass() == BackpackWrapper.class
+                && unlinkedCurrentStack(((BackpackWrapper) wrapper).getBackpack());
+    }
+
     /**
      * An exact, unlinked {@link BackpackWrapper} whose installed upgrades the shared policy admits. soph-p3 (part 3a):
      * the old "no upgrade at all" loop is replaced by {@link SophisticatedUpgradePolicy} with the Backpacks-only
      * byte-read wrappers ({@link SophisticatedUpgradePolicy#BACKPACKS_ADMITTED_WRAPPER_CLASSES}); a refused or unreadable
-     * upgrade state writes one warning per server start and is counted. Called at the match and at every capture (the
-     * producer re-runs before and after each action), so an upgrade the click itself adds is checked by the after-read.
+     * upgrade state writes one warning per server start and is counted.
+     *
+     * <p>This is not what admits an open screen, and only tests ask it now. A screen is admitted by {@link
+     * #localCurrentWrapper}, whatever upgrade is in it; its items by {@link #upgrades}, with the longer list, before and
+     * after each click.</p>
      */
     static boolean supportedCurrentWrapper(Object wrapper) {
-        if (wrapper == null || wrapper.getClass() != BackpackWrapper.class
-                || !unlinkedCurrentStack(((BackpackWrapper) wrapper).getBackpack())) return false;
+        if (!localCurrentWrapper(wrapper)) return false;
         try {
             // A missing handler or an out-of-range cell count is the policy's unreadable state (one line, counted).
             return SophisticatedUpgradePolicy.admitted(AdapterKey.SOPHISTICATED_BACKPACKS, UPGRADE_SITE,

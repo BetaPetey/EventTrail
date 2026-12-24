@@ -21,14 +21,15 @@ public record CommittedBlockEvidence(
         finalBlockState = Objects.requireNonNull(finalBlockState, "finalBlockState");
         proofKind = Objects.requireNonNull(proofKind, "proofKind");
 
-        if (!preimage.differsFrom(finalBlockState)) {
+        if (proofKind != ProofKind.MOD_CABLE_FELL_BLOCK_STAYS && !preimage.differsFrom(finalBlockState)) {
             throw new IllegalArgumentException("Committed block evidence requires a changed final state");
         }
 
         boolean validPair = action == AuditAction.BLOCK_BREAK
                 && proofKind == ProofKind.PLAYER_REMOVAL_RESULT_AND_POST_STATE
                 || action == AuditAction.BLOCK_BREAK
-                && proofKind == ProofKind.MOD_PIECE_REMOVAL_POST_STATE
+                && (proofKind == ProofKind.MOD_PIECE_REMOVAL_POST_STATE
+                || proofKind == ProofKind.MOD_CABLE_FELL_BLOCK_STAYS)
                 || action == AuditAction.EXPLOSION
                 && proofKind == ProofKind.EXPLOSION_FINALIZATION_POST_STATE;
         if (!validPair) {
@@ -52,7 +53,8 @@ public record CommittedBlockEvidence(
             boolean mutationCommitted,
             ProofKind proofKind) {
         Objects.requireNonNull(preimage, "preimage");
-        if (!mutationCommitted || !preimage.differsFrom(finalState)) {
+        if (!mutationCommitted
+                || proofKind != ProofKind.MOD_CABLE_FELL_BLOCK_STAYS && !preimage.differsFrom(finalState)) {
             return Optional.empty();
         }
         if (BlockIdentity.excluded(preimage.blockState())
@@ -72,6 +74,12 @@ public record CommittedBlockEvidence(
          * state's fluid block) while the existing break path recorded no removal. In memory only: no row field and
          * no database value read this.
          */
-        MOD_PIECE_REMOVAL_POST_STATE
+        MOD_PIECE_REMOVAL_POST_STATE,
+        /**
+         * The one cable or conduit of a claimed multi-part block that stays: its slot was filled before the action and is
+         * empty after it, and the player did not get its item. The block's state can be the same before and after. In
+         * memory only, as above.
+         */
+        MOD_CABLE_FELL_BLOCK_STAYS
     }
 }

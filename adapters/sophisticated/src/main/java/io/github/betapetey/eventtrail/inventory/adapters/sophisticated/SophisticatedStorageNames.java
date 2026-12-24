@@ -5,13 +5,16 @@ import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver.RenameState;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.properties.WoodType;
+import net.p3pp3rf1y.sophisticatedstorage.block.ChestBlockEntity;
 import net.p3pp3rf1y.sophisticatedstorage.block.StorageBlockEntity;
 import net.p3pp3rf1y.sophisticatedstorage.block.StorageWrapper;
 import net.p3pp3rf1y.sophisticatedstorage.block.WoodStorageBlockEntity;
 import net.p3pp3rf1y.sophisticatedstorage.item.StorageBlockItem;
 import net.p3pp3rf1y.sophisticatedstorage.item.WoodStorageBlockItem;
 
+import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
@@ -29,8 +32,8 @@ import java.util.function.Supplier;
  *   <li>The custom name alongside, never instead: {@code Oak Iron Chest (renamed "Bank")}
  *       ({@link DisplayNameResolver#formatName}).</li>
  * </ul>
- * Loaded only through the Sophisticated Storage adapter and the Create mounted adapter (both load only when the mod is
- * present). Never calls the mod's pick, menu title, rename or linked-storage code.
+ * Loaded only through the Sophisticated Storage adapter, the Create mounted adapter (both load only when the mod is
+ * present) and a Transfer Label taken off one of the mod's own blocks. Never calls the mod's pick, menu title, rename or linked-storage code.
  *
  * <p>Fail-safe (review-01 MAJOR-1, MAJOR-2, MINOR-8; lead ruling Q4): every mod call sits in {@code catch (Throwable)}
  * and nothing here throws. A missing class or member ({@link LinkageError}) switches this helper off until the server
@@ -93,6 +96,21 @@ public final class SophisticatedStorageNames {
             return failed(failure, own, rename);
         }
         return name(facts, DISPLAY, own);
+    }
+
+    /**
+     * Placed, for a caller that knows only the block: the name its screen's rows have, empty for any other block. Either
+     * half of a double chest has the name of the main one, whose screen both open. Never throws.
+     */
+    public static Optional<String> forPlaced(BlockEntity block) {
+        try {
+            if (!(block instanceof StorageBlockEntity storage)) return Optional.empty();
+            ChestBlockEntity main = storage instanceof ChestBlockEntity half ? half.getMainChestBlockEntity() : null;
+            return Optional.of(forBlockEntity(main == null ? storage : main));
+        } catch (Throwable failure) {
+            ContainerLabelFallbacks.fellBack(OWNER, SITE, failure);
+            return Optional.empty();
+        }
     }
 
     /**

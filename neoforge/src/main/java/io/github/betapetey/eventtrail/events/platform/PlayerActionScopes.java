@@ -233,6 +233,11 @@ public final class PlayerActionScopes {
         CreateHandPickup handPickup;
         /** The clicked flower pot's watch, or null. */
         FlowerPotMoves.Watch flowerPot;
+        /** The items that fell into the world while the scope was open, whoever let them fall. */
+        final List<ItemEntity> fallen = new ArrayList<>();
+        /** The commands entered before the click, and whether it began inside one. */
+        long commandsBefore;
+        boolean begunInCommand;
         /** GF-PICKUP-DIRECT: the click's kept takes, in order. */
         final List<PlayerActionScopePickups.Taken> taken = new ArrayList<>();
         /** GF-PICKUP-DIRECT: takes over the cap, counted and never credited. */
@@ -655,6 +660,18 @@ public final class PlayerActionScopes {
             report("block attack start", failure);
         }
         original.attack(state, level, position, actor);
+    }
+
+    /** The last listeners before the clicked block's own use have run, and may have {@code canceled} it. */
+    public static void blockUseListenersRan(Player actor, Level level, BlockPos position, boolean canceled) {
+        try {
+            Open open = active();
+            if (open != null && open.directStore != null) {
+                DirectStoreActions.blockUseListenersRan(open.directStore, level, position, actor, canceled);
+            }
+        } catch (Throwable failure) {
+            report("block use listeners", failure);
+        }
     }
 
     /** What a mod's own insert or extract at {@code drawer} moved, for the click that is open on this thread, if any. */
@@ -1164,6 +1181,10 @@ public final class PlayerActionScopes {
         if (open.handPickup == null || open.frame.hadBreakSession() || !open.frame.isClicked(touch.key)) return null;
         try {
             ItemStack taken = open.handPickup.taken();
+            if (taken != null && open.handPickup.fell(stillFallen(open))) {
+                UniversalContainerTracker.reportUnattributableAction(null, "a Toolbox that fell, and one like it in the bag");
+                return null;
+            }
             return taken == null ? null : new PlayerActionScopeGains.Grant(touch, taken, 1);
         } catch (Throwable failure) {
             report("hand pickup end", failure);
@@ -2079,6 +2100,8 @@ public final class PlayerActionScopes {
                 detail, inventoryBefore);
         open.frameActionCommandCount = frameCommandCount;
         open.frameActionInCommand = frameInCommand;
+        open.commandsBefore = commandsEntered();
+        open.begunInCommand = CommandPresence.inCommand();
         open.infinityDrillBreak = kind == PlayerActionScopeRules.Kind.DESTROY && clicked != null
                 && holdsInfinityDrill(player);
         ACTIVE.set(open);
@@ -2844,6 +2867,16 @@ public final class PlayerActionScopes {
     }
 
     /**
+     * The player {@link #launchActor} names, but not for a break that neither a packet nor vanilla's own delayed break
+     * began: a script can break a block with the game mode of a player who does nothing.
+     */
+    static ServerPlayer provenBreakActor(Set<PlayerActionScopeRules.Kind> kinds) {
+        ServerPlayer player = launchActor(kinds);
+        if (player == null || launchActor(Set.of(PlayerActionScopeRules.Kind.DESTROY)) == null) return player;
+        return delayedPlayerDestroy() ? player : null;
+    }
+
+    /**
      * FC-1 (Owner FC-1 (a), FU-220): the player of this thread's open pulled scope ({@link #openPulled}) when that
      * scope was opened for exactly {@code vehicle}, is its own frame (never a Foreign handle, no ticket work) and is not
      * suspended. Null otherwise: no scope, any other scope (an openSteered one included), another cart. Read only;
@@ -3018,6 +3051,7 @@ public final class PlayerActionScopes {
             Entity entity = event.getEntity();
             if (!(entity instanceof ItemEntity) && !(entity instanceof net.minecraft.world.entity.ExperienceOrb) && open.directStore != null) open.directStore.otherJoined = true;
             if (entity instanceof ItemEntity item) {
+                open.fallen.add(item);
                 DirectStoreActions.noteFrameJoin(blockStoreWatch(open), item, event.getLevel(),
                         open.frame.foreign() || open.frame.suspended());
                 if (event.isCanceled() && open.directStore != null && open.directStore.mysticalPedestal != null) {
@@ -3420,9 +3454,19 @@ public final class PlayerActionScopes {
         Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> looseGains = packed != null
                 && (open.handPickup != null || quarkReceiptStillHeld(open))
                 ? PlayerActionScopeGains.reservePackedReceipt(gains, packed.sample()) : gains;
-        groups.addAll(withdrawals(open, vanished, looseGains, packedStacks, packed, now));
-        groups.addAll(directPickups(open, plan, vanished, looseGains, now));
-        countLootNeverRead(vanished, looseGains);
+        if (open.handPickup != null) {
+            vanished.replaceAll(block -> frame.isClicked(block.touch().key) ? new PlayerActionScopeGains.Vanished(
+                    block.touch(), open.handPickup.kind(), block.contents()) : block);
+        }
+        List<ItemStack> fallen = vanished.isEmpty() ? List.of() : stillFallen(open);
+        Set<InventoryItemIdentity> unexplained = vanished.isEmpty() ? Set.of()
+                : PlayerActionScopeGains.unexplained(vanished, looseGains, fallen);
+        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> placed =
+                placedGains(frame, plan, vanished, packed, looseGains, fallen);
+        groups.addAll(withdrawals(open, vanished, placed, unexplained, packedStacks, packed, now));
+        groups.addAll(directPickups(open, plan, vanished, placed, now));
+        if (placed.equals(looseGains)) countLootNeverRead(vanished, placed);
+        else UniversalContainerTracker.reportUnattributableAction(null, "items that one of several blocks gave");
         if (open.quarkPlanting != null) groups.add(quarkPlantingWithdrawal(open, quarkPlaces, now));
         if (open.infinityDrillBreak && open.ticket == null) {
             publishDrillBreak(groups);
@@ -3643,9 +3687,37 @@ public final class PlayerActionScopes {
     private static void countLootNeverRead(List<PlayerActionScopeGains.Vanished> vanished,
                                            Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains) {
         if (vanished.stream().noneMatch(block -> block.touch().contents == null)) return;
-        if (!PlayerActionScopePickups.leftover(gains, PlayerActionScopeGains.allocate(vanished, gains)).isEmpty()) {
+        if (!PlayerActionScopePickups.leftover(gains,
+                PlayerActionScopeGains.allocateWhatTheBlocksWere(vanished, gains)).isEmpty()) {
             UniversalContainerTracker.reportUnattributableAction(null, "a block removed with its loot not rolled yet");
         }
+    }
+
+    /**
+     * The gains that a line can place ({@link PlayerActionScopeGains#placed}), given every other block that went in the
+     * click: one that became another block, and one whose row another part of EventTrail writes or nobody can.
+     */
+    private static Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> placedGains(
+            PlayerActionScopeFrame frame, PlayerActionScopeFrame.Plan plan,
+            List<PlayerActionScopeGains.Vanished> vanished, PlayerActionScopeGains.Grant packed,
+            Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains, List<ItemStack> fallen) {
+        if (vanished.isEmpty() || gains.isEmpty() || frame.touchCount() < 2) return gains;
+        Set<PlayerActionScopeFrame.Touch> own = new HashSet<>();
+        for (PlayerActionScopeGains.Vanished block : vanished) own.add(block.touch());
+        if (packed != null) own.add(packed.touch());
+        Set<PlayerActionScopeFrame.Touch> swaps = new HashSet<>();
+        for (PlayerActionScopeFrame.Planned planned : plan.rows()) {
+            if (planned.outcome() == PlayerActionScopeRules.Outcome.SWAP) swaps.add(planned.touch());
+        }
+        List<PlayerActionScopeGains.Vanished> swapped = new ArrayList<>();
+        List<PlayerActionScopeGains.Vanished> others = new ArrayList<>();
+        for (PlayerActionScopeFrame.Touch touch : frame.touches()) {
+            if (own.contains(touch) || touch.minerSide || touch.before.isAir() || touch.before.getBlock()
+                    == ((Level) touch.key.level()).getBlockState(touch.key.position()).getBlock()) continue;
+            (swaps.contains(touch) ? swapped : others).add(new PlayerActionScopeGains.Vanished(
+                    touch, ownItem(touch.before), stacks(touch.contents)));
+        }
+        return PlayerActionScopeGains.placed(vanished, swapped, others, gains, fallen);
     }
 
     private static List<ItemStack> stacks(List<?> contents) {
@@ -3699,11 +3771,13 @@ public final class PlayerActionScopes {
     /** One group of rows per granted withdrawal (review-01 MINOR-9: the cap keeps or drops each grant whole). */
     private static List<List<AuditRecord>> withdrawals(Open open, List<PlayerActionScopeGains.Vanished> vanished,
                                                        Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains,
+                                                       Set<InventoryItemIdentity> unexplained,
                                                        List<PlayerActionScopeGains.Grant> packedStacks,
                                                        PlayerActionScopeGains.Grant packed, long now) {
         if (packed == null && (vanished.isEmpty() || gains.isEmpty())) return List.of();
         if (!withdrawalsEnabled()) return List.of();
         List<PlayerActionScopeGains.Grant> grants = PlayerActionScopeGains.allocate(vanished, gains);
+        int countedInTheBag = grants.size();
         if (packed != null) {
             grants = new ArrayList<>(grants);
             grants.addAll(packedStacks);
@@ -3713,7 +3787,10 @@ public final class PlayerActionScopes {
         long sessionId = NEXT_SESSION.incrementAndGet();
         if (sessionId <= 0L) return List.of();
         List<List<AuditRecord>> rows = new ArrayList<>();
-        for (PlayerActionScopeGains.Grant grant : grants) {
+        for (int index = 0; index < grants.size(); index++) {
+            PlayerActionScopeGains.Grant grant = grants.get(index);
+            String provider = index < countedInTheBag && giftPossible(open, unexplained, grant.sample())
+                    ? UnverifiedMoves.PROVIDER_ID : PROVIDER_ID;
             Optional<AuditLocation> found = location(grant.touch());
             if (found.isEmpty() || open.withdrawalsWritten.contains(found.get())
                     || !(grant.touch().preimage instanceof BlockAuditPreimage preimage)) continue;
@@ -3727,12 +3804,39 @@ public final class PlayerActionScopes {
                     dimension + "|" + position.getX() + "," + position.getY() + "," + position.getZ());
             InventoryTransactionEvidence evidence = new InventoryTransactionEvidence(now, open.playerId,
                     open.playerName, false, sessionId, 1L, TransactionDirection.WITHDRAWAL,
-                    InventoryItemIdentity.of(grant.sample()), grant.count(), target, PROVIDER_ID,
+                    InventoryItemIdentity.of(grant.sample()), grant.count(), target, provider,
                     EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
             rows.add(List.copyOf(InventoryTransactionNormalizer.toAuditRecords(evidence,
                     EventTrailManager.getInstance().canAcceptAuditWrite())));
         }
         return rows;
+    }
+
+    /**
+     * Whether a script's gift can be in this take or stand for it: the number that arrived and fell is not what the block
+     * can have given, as when the block fell for want of room or its item keeps what lay inside; or a command ran in the
+     * click; or in creative, where a mod may make no item. The take is then marked "not verified".
+     */
+    private static boolean giftPossible(Open open, Set<InventoryItemIdentity> unexplained, ItemStack taken) {
+        return open.player.isCreative() || commandRan(open) || unexplained.contains(InventoryItemIdentity.of(taken));
+    }
+
+    private static boolean commandRan(Open open) {
+        return open.begunInCommand || CommandPresence.inCommand() || open.commandsBefore != commandsEntered();
+    }
+
+    private static long commandsEntered() {
+        return CommandEntryCount.count() + CommandEntryCount.modCommands();
+    }
+
+    /** What lies on the ground now of all that fell in the click, or null when one of the items cannot be read. */
+    private static List<ItemStack> stillFallen(Open open) {
+        try {
+            return open.fallen.stream().filter(item -> !item.isRemoved()).map(ItemEntity::getItem).toList();
+        } catch (Throwable unreadable) {
+            report("fallen items", unreadable);
+            return null;
+        }
     }
 
     private static boolean withdrawalsEnabled() {
@@ -3786,11 +3890,21 @@ public final class PlayerActionScopes {
         if (left.isEmpty()) return List.of();
         List<PlayerActionScopePickups.Credit> credits = PlayerActionScopePickups.allocate(
                 open.taken, left, () -> plan == null ? List.of() : targets(open, plan));
-        if (open.frame.kind == PlayerActionScopeRules.Kind.USE_ON && !quarkPackingWithoutCommand(open)
+        if ((commandRan(open) || open.frame.kind == PlayerActionScopeRules.Kind.USE_ON && !quarkPackingWithoutCommand(open))
                 && credits.stream().anyMatch(PlayerActionScopePickups.Credit::fromBlock)) {
             // Only the inventory says how much of a block's drops reached it, and the command may have given some.
             credits = credits.stream().filter(credit -> !credit.fromBlock()).toList();
             UniversalContainerTracker.reportUnattributableAction(null, "Block drops into the inventory during command");
+        }
+        // The takes hold all that lay inside the blocks: more of it did not come from there, and is no pickup from there.
+        Predicate<PlayerActionScopePickups.Credit> surplus = credit -> credit.fromBlock()
+                && PlayerActionScopeGains.layInside(vanished, credit.sample());
+        if (credits.stream().anyMatch(surplus)) {
+            credits = credits.stream().filter(surplus.negate()).toList();
+            // A block whose loot was not rolled yet has its own gap for this click.
+            if (vanished.stream().noneMatch(block -> block.touch().contents == null)) {
+                UniversalContainerTracker.reportUnattributableAction(null, "more than lay inside a block");
+            }
         }
         List<List<AuditRecord>> groups = new ArrayList<>();
         for (PlayerActionScopePickups.Credit credit : credits) {

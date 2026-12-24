@@ -125,6 +125,8 @@ public final class NeoForgeAmmoUseAuditBridge {
     /**
      * What the take cost: the loss that was seen, in the player's slots and in the quivers the player carries or wears
      * together. {@link CarriedContents.Loss#UNCLEAR} when arrows are gone and nothing shows how many the shot cost, or which.
+     * So is a loss smaller than what the game charged, the arrows it did not mark as free: a place that nothing reads paid
+     * the rest, and the count would be too small.
      *
      * <p>When no loss is seen, the take cost nothing if the game gave every projectile away: it marks those (creative,
      * Infinity) as intangible. It cost nothing either if the arrow was handed back. Otherwise nothing shows what the
@@ -134,11 +136,11 @@ public final class NeoForgeAmmoUseAuditBridge {
      * lost another number, or an arrow made for this shot that nobody lost (Genetics Resequenced's Infinity gene).</p>
      */
     private static CarriedContents.Loss seenLoss(PendingTake pending, List<ItemStack> drawn) {
+        long charged = drawn.stream().filter(stack -> !stack.has(DataComponents.INTANGIBLE_PROJECTILE))
+                .mapToLong(ItemStack::getCount).sum();
         CarriedContents.Loss loss = countedLoss(pending);
-        if (loss != null) return loss;
-        boolean free = drawn.stream()
-                .allMatch(stack -> stack.isEmpty() || stack.has(DataComponents.INTANGIBLE_PROJECTILE));
-        return free || handedBack(pending) ? new CarriedContents.Loss(pending.kind, 0L) : null;
+        if (loss != null) return loss.count() < charged ? CarriedContents.Loss.UNCLEAR : loss;
+        return charged == 0L || handedBack(pending) ? new CarriedContents.Loss(pending.kind, 0L) : null;
     }
 
     private static CarriedContents.Loss countedLoss(PendingTake pending) {

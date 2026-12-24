@@ -723,7 +723,7 @@ public final class NeoForgeLaunchEvidence {
             }
             if (CommandPresence.inCommand() || RetaliationScope.hitBackOpen()) return Optional.empty();
             if (OPEN.get() > 0 && innermost() != null) return Optional.empty();
-            ServerPlayer player = PlayerActionScopes.launchActor(ACTING_SCOPES);
+            ServerPlayer player = PlayerActionScopes.provenBreakActor(ACTING_SCOPES);
             if (player == null || !realPlayer(player) || PlayerActionScopes.masksLaunch(player.getUUID())
                     || player.level() != level) {
                 return Optional.empty();

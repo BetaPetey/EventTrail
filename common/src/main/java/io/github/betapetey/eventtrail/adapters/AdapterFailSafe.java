@@ -70,6 +70,7 @@ public final class AdapterFailSafe {
     public static final String HOOK_CONTRACT_PREFIX = "hook-";
     private static final String INVALID_PREFIX = "invalid:";
     private static final String REFUSED_PREFIX = "refused:";
+    private static final String ITEMS_PREFIX = "items-only:";
     private static final String ACCESS_REFUSED_PREFIX = "access-refused:";
     private static final Logger LOGGER = LogManager.getLogger(EventTrailIds.MOD_ID);
     private static volatile Ledger ledger = productionLedger();
@@ -257,6 +258,14 @@ public final class AdapterFailSafe {
         } catch (Throwable ignored) {
             // Never throws.
         }
+    }
+
+    /**
+     * As {@link #refusedOnce}, for a screen that is recorded as opened and closed while the items moved in it are not:
+     * counted the same way, with a line that says exactly that.
+     */
+    public static void itemsRefusedOnce(AdapterKey key, String site, String reasonCode) {
+        refusedOnce(key, site, ITEMS_PREFIX + safe(reasonCode));
     }
 
     /**
@@ -662,6 +671,13 @@ public final class AdapterFailSafe {
         private static String refusedMessage(SkipKey key) {
             String reason = key.cause().startsWith(REFUSED_PREFIX)
                     ? key.cause().substring(REFUSED_PREFIX.length()) : key.cause();
+            if (reason.startsWith(ITEMS_PREFIX)) {
+                return OptionalIntegrationCompatibility.LOG_MARKER + " " + name(key.key())
+                        + ": EventTrail records that a storage was opened and closed, but not what is moved in it (reason="
+                        + reason.substring(ITEMS_PREFIX.length()) + ") at " + key.site() + ". Any rows already written for"
+                        + " that open stand. The storage works normally for the player, and the adapter stays on. Further"
+                        + " such storages are counted until the server restarts, without another line.";
+            }
             return OptionalIntegrationCompatibility.LOG_MARKER + " " + name(key.key())
                     + ": EventTrail did not record a storage open, or the rest of one (reason=" + reason + ") at "
                     + key.site() + ". Any rows already written for that open stand; the open is not recorded while"
