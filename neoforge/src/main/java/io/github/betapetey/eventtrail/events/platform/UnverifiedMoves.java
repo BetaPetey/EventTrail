@@ -85,4 +85,11 @@ public final class UnverifiedMoves {
         }
         return List.copyOf(rows);
     }
+
+    /** The same row with the mark. */
+    public static InventoryTransactionEvidence marked(InventoryTransactionEvidence row) {
+        return new InventoryTransactionEvidence(row.occurredAtEpochMillis(), row.playerId(), row.playerName(),
+                row.syntheticActor(), row.sessionId(), row.actionSequence(), row.direction(), row.item(), row.quantity(),
+                row.target(), PROVIDER_ID, row.evidenceKind(), row.slotRole());
+    }
 }

@@ -9,6 +9,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.SimpleContainer;
@@ -22,6 +23,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
+import net.neoforged.neoforge.items.wrapper.CombinedInvWrapper;
 import net.neoforged.neoforge.items.wrapper.InvWrapper;
 import net.neoforged.neoforge.items.wrapper.SidedInvWrapper;
 
@@ -568,25 +570,41 @@ final class DirectStoreSources {
     }
 
     /**
-     * A loot table still to roll behind {@code value}: a {@link RandomizableContainer}, or an {@link InvWrapper} or
-     * {@link SidedInvWrapper} over one. Reading it would roll the loot with no player and change the game, so it is
-     * never read (the plan's loot-table refusal, as DirectPhysicalHandlerResolver's). A wrapper whose container cannot
-     * be reached counts as pending (fail closed). Other forwarding handlers are not looked through (NOTES, KL).
+     * A loot table still to roll behind {@code value}: a {@link RandomizableContainer} itself, one behind an
+     * {@link InvWrapper} or {@link SidedInvWrapper}, or any part of a joined store (either half of a double chest), however
+     * deep. Reading any slot of it would roll the loot with no player and change the game, so it is never read (the plan's
+     * loot-table refusal, as DirectPhysicalHandlerResolver's). A part that cannot be reached counts as pending (fail
+     * closed). Other forwarding handlers are not looked through (NOTES, KL).
      */
     static boolean lootBehind(Object value) {
         try {
-            Object inner = value;
-            if (value instanceof InvWrapper wrapper) {
-                inner = wrapper.getInv();
-            } else if (value instanceof SidedInvWrapper) {
-                Field field = SidedInvWrapper.class.getDeclaredField("inv");
-                if (!field.trySetAccessible()) return true;
-                inner = field.get(value);
-            }
-            return inner instanceof RandomizableContainer randomizable && randomizable.getLootTable() != null;
+            return lootBehind(value, MAX_NESTED);
         } catch (Throwable unreadable) {
             return true;
         }
+    }
+
+    private static final int MAX_NESTED = 8;
+
+    private static boolean lootBehind(Object value, int deeper) throws ReflectiveOperationException {
+        if (value instanceof RandomizableContainer randomizable && randomizable.getLootTable() != null) return true;
+        List<?> parts = switch (value) {
+            case InvWrapper wrapper -> Collections.singletonList(wrapper.getInv());
+            case SidedInvWrapper wrapper -> Collections.singletonList(part(SidedInvWrapper.class, "inv", wrapper));
+            case CombinedInvWrapper joined -> Arrays.asList((Object[]) part(CombinedInvWrapper.class, "itemHandler", joined));
+            case CompoundContainer joined -> Arrays.asList(part(CompoundContainer.class, "container1", joined),
+                    part(CompoundContainer.class, "container2", joined));
+            case null, default -> List.of();
+        };
+        if (!parts.isEmpty() && deeper == 0) return true;
+        for (Object part : parts) if (lootBehind(part, deeper - 1)) return true;
+        return false;
+    }
+
+    private static Object part(Class<?> type, String name, Object owner) throws ReflectiveOperationException {
+        Field field = type.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(owner);
     }
 
     static Reading readValue(Object owner, Shape shape, Object value) throws Unreadable {
@@ -689,7 +707,7 @@ final class DirectStoreSources {
     /** An owned leaf {@link ItemStackHandler}: a proven subclass bound to the owner (see the class comment). */
     static boolean ownedHandler(Object owner, Object value) {
         return value instanceof ItemStackHandler && (leafOwned(owner, value, ItemStackHandler.class, HANDLER_READS)
-                || brandonsCoreStore(owner, value));
+                || brandonsCoreStore(owner, value) || framedShelfStore(owner, value));
     }
 
     /**
@@ -705,6 +723,27 @@ final class DirectStoreSources {
         try {
             Field tile = privateFinalField(type, "tile");
             return tile.getType() == BlockEntity.class && tile.get(value) == owner;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    private static final String FRAMED_SHELF =
+            "xfacthd.framedblocks.common.blockentity.special.FramedChiseledBookshelfBlockEntity";
+
+    static boolean framedShelfHolder(Object owner) {
+        return owner != null && owner.getClass().getName().equals(FRAMED_SHELF);
+    }
+
+    /**
+     * FramedBlocks 10.6.3's chiseled bookshelf: a plain six-slot handler that names no owner, but only this block
+     * entity's constructor makes it, into its own private final field.
+     */
+    private static boolean framedShelfStore(Object owner, Object value) {
+        if (!framedShelfHolder(owner) || value == null || value.getClass() != ItemStackHandler.class) return false;
+        try {
+            return privateFinalField(owner.getClass(), "itemHandler").get(owner) == value
+                    && ((ItemStackHandler) value).getSlots() == 6;
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             return false;
         }

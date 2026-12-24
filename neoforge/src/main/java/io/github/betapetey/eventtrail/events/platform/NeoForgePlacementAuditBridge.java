@@ -97,6 +97,15 @@ public final class NeoForgePlacementAuditBridge {
         return true;
     }
 
+    /**
+     * Runs {@code rows} after the open placement's own row, and never when the placement failed or another mod undid
+     * it. At once when no placement is open on this thread.
+     */
+    public static void afterPlacement(Runnable rows) {
+        ActiveOperation operation = ACTIVE.get();
+        if (operation == null) rows.run(); else operation.after.add(rows);
+    }
+
     /** Opens one exact server-side BlockItem use without retaining mutable item data. */
     public static Boundary begin(UseOnContext context) {
         ActiveOperation existing = ACTIVE.get();
@@ -132,7 +141,8 @@ public final class NeoForgePlacementAuditBridge {
                     actor.get(),
                     level.dimension().location(),
                     item.get());
-            ActiveOperation operation = new ActiveOperation(player, level, session, new HashMap<>(), new ArrayList<>());
+            ActiveOperation operation = new ActiveOperation(player, level, session, new HashMap<>(), new ArrayList<>(),
+                    new ArrayList<>());
             // The boundary is built before ACTIVE is set, so nothing that can fail lies between setting ACTIVE and
             // handing out the only object that ends it. Otherwise a failure there would leave ACTIVE set with no
             // boundary, and every later placement on this thread would be rejected as nested.
@@ -264,6 +274,7 @@ public final class NeoForgePlacementAuditBridge {
             persist(completion, operation.frames, published);
             LaterTickPlacements.confirm(operation.stamps, published, operation.level.dimension().location(),
                     operation.level.getGameTime());
+            if (succeeded) operation.after.forEach(Runnable::run);
         } catch (RuntimeException | LinkageError failure) {
             operation.session.abort();
             logFailure("finalize committed placement", failure);
@@ -513,7 +524,8 @@ public final class NeoForgePlacementAuditBridge {
             ServerLevel level,
             PlacementAuditSession session,
             Map<BlockPos, AuditBlockLocations.Frame> frames,
-            List<LaterTickPlacements.Stamp> stamps) {
+            List<LaterTickPlacements.Stamp> stamps,
+            List<Runnable> after) {
     }
 
     /** Small process-local limiter; row-level truncation markers are never suppressed. */

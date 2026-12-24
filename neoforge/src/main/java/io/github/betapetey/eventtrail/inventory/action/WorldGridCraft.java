@@ -70,6 +70,10 @@ public final class WorldGridCraft {
      * A shift-click whose whole result went into the block's own cells, because the player had no room: what the player
      * holds is unchanged, storage cells gained only the shown result, and an ingredient was used up. The count is what
      * those cells gained. A result that was an ingredient too would make that count unsure, so it is refused.
+     *
+     * <p>A craft uses at least one item of an ingredient cell, so the cell that lost the most tells how many crafts there
+     * were at most. A growth of more than those make holds items that something else put there, and is refused. It may be
+     * less: a part that fits nowhere is lost.
      */
     public static Result classifyKept(Probe probe, Snapshot before, Snapshot after, List<CapturedSlot> cellsBefore,
                                       List<CapturedSlot> cellsAfter, boolean allowPartial) {
@@ -78,6 +82,7 @@ public final class WorldGridCraft {
                     || !before.cursor().equals(after.cursor())) return refused("not-kept");
             if (cellsBefore.size() != cellsAfter.size()) return refused("cells-changed");
             long kept = 0L;
+            long crafts = 0L;
             boolean ingredientUsed = false;
             for (int index = 0; index < cellsBefore.size(); index++) {
                 CapturedSlot was = cellsBefore.get(index);
@@ -94,11 +99,14 @@ public final class WorldGridCraft {
                     kept = Math.addExact(kept, is.count() - was.count());
                 } else if (was.item().isPresent() && (!was.item().equals(is.item()) || is.count() < was.count())) {
                     ingredientUsed = true;
+                    crafts = Math.max(crafts, usedUp(was, is));
                 }
             }
             if (kept <= 0L) return refused("nothing-kept");
             if (!ingredientUsed) return refused("nothing-used-up");
             if (!allowPartial && kept % probe.countBefore() != 0L) return refused("partial-craft");
+            if (crafts == 0L) return refused("crafts-unclear");
+            if (kept > Math.multiplyExact(crafts, probe.countBefore())) return refused("more-than-the-crafts-make");
             return new Result(true, kept, "");
         } catch (ArithmeticException overflow) {
             return refused("count-overflow");
@@ -166,6 +174,17 @@ public final class WorldGridCraft {
         } catch (RuntimeException malformed) {
             return refused("malformed");
         }
+    }
+
+    /**
+     * How many items an ingredient cell used up. An emptied cell may hold what its last item left, such as a bucket. It
+     * is 0 for the same kind of item with other data, such as a worn tool: that does not tell how often it was used.
+     */
+    private static long usedUp(CapturedSlot was, CapturedSlot is) {
+        if (was.item().equals(is.item())) return was.count() - is.count();
+        boolean sameKind = is.item().isPresent()
+                && was.item().orElseThrow().registryId().equals(is.item().orElseThrow().registryId());
+        return sameKind ? 0L : was.count();
     }
 
     private static boolean gainedDifferentResult(

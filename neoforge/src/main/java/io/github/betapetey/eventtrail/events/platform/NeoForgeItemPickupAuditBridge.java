@@ -40,8 +40,8 @@ import java.util.function.Supplier;
 
 /**
  * NeoForge 1.21.1 boundary around the one player-inventory insertion in
- * {@link ItemEntity#playerTouch}. Direct backpack, block, and network inserts
- * never cross this boundary and therefore cannot acquire player attribution.
+ * {@link ItemEntity#playerTouch}. What a mod takes from the ground item before
+ * that insertion is {@link GroundTakes}' share; the two never count one item twice.
  */
 public final class NeoForgeItemPickupAuditBridge {
     private static final Logger LOGGER = LogManager.getLogger("eventtrail");
@@ -149,8 +149,11 @@ public final class NeoForgeItemPickupAuditBridge {
         }
     }
 
-    /** The mark stays on the entity when a function changes the item in it, so the item must still be the one disc. */
-    private static boolean isBossGift(ItemEntity entity, Player picker) {
+    /**
+     * Whether this is Cataclysm's fallen gift and the picker earned it; a bag that takes it for them changes nothing. The mark
+     * stays on the entity when a function changes the item in it, so the item must still be the one disc.
+     */
+    static boolean isBossGift(ItemEntity entity, Player picker) {
         return entity.getPersistentData().getString(BOSS_GIFT).equals(picker.getUUID().toString())
                 && isOneBossDisc(entity.getItem());
     }
@@ -253,6 +256,9 @@ public final class NeoForgeItemPickupAuditBridge {
         if (pending == null) return;
 
         try {
+            // This insertion is judged here, so a touch still open round it (a mod's nested pickup) must not count it.
+            GroundTakes.taken(pending.itemEntity,
+                    ItemPickupEvidenceVerifier.acceptedStack(pending.originalStack, remainder).getCount());
             if (itemEntity != pending.itemEntity
                     || inventory != pending.inventory
                     || inventory.player != pending.player
@@ -345,6 +351,20 @@ public final class NeoForgeItemPickupAuditBridge {
     }
 
     private static ItemEntityPickupEvent.Pre dispatchPickupPre(
+            ItemEntity entity, Player player, BooleanSupplier duringCommand,
+            Supplier<ItemEntityPickupEvent.Pre> dispatch) {
+        GroundTakes.Take take = GroundTakes.open(entity, player, duringCommand);
+        boolean returned = false;
+        try {
+            ItemEntityPickupEvent.Pre event = dispatchSackPre(entity, player, duringCommand, dispatch);
+            returned = true;
+            return event;
+        } finally {
+            GroundTakes.close(take, returned);
+        }
+    }
+
+    private static ItemEntityPickupEvent.Pre dispatchSackPre(
             ItemEntity entity, Player player, BooleanSupplier duringCommand,
             Supplier<ItemEntityPickupEvent.Pre> dispatch) {
         PrePickup previous = PICKUP_PRE.get();
@@ -471,9 +491,12 @@ public final class NeoForgeItemPickupAuditBridge {
             SackPickup proof = callbacks.get(event);
             if (proof == null || !proof.observedMutation) return;
             try {
+                int accepted = ItemPickupEvidenceVerifier.acceptedStack(original, proof.remainder).getCount();
+                boolean stillThere = entity.getItem() == source && unchangedOrLaterDecrease(proof.remainder, source)
+                        && livePickup(entity, player, level);
+                // A bag of the same player may have taken all the rest since, which empties or replaces the ground stack.
                 if (!proof.returned || !proof.committed || proof.invalid
-                        || entity.getItem() != source || !unchangedOrLaterDecrease(proof.remainder, source)
-                        || !livePickup(entity, player, level)) {
+                        || !stillThere && !GroundTakes.restIsProved(entity, accepted)) {
                     rejectSack("the committed ground remainder changed or was unproved");
                     return;
                 }
@@ -482,10 +505,12 @@ public final class NeoForgeItemPickupAuditBridge {
                         || isCommandDelivery(commandTossed(entity), entity.getTarget(), player.getUUID())
                         || !EventTrailConfig.TRACK_ITEM_PICKUPS.get()
                         || !EventTrailManager.getInstance().admitCapture()) {
+                    GroundTakes.taken(entity, accepted);
                     return;
                 }
 
-                proof.publishReceipts();
+                // What a Sack no longer holds stays with the general rule, which counts it as a gap.
+                GroundTakes.taken(entity, proof.publishReceipts());
             } catch (RuntimeException | LinkageError failure) {
                 logFailure("verify Sack pickup proof", failure);
             }
@@ -663,19 +688,22 @@ public final class NeoForgeItemPickupAuditBridge {
                     && ItemStack.isSameItemSameComponents(filterInput, remainder);
         }
 
-        private void publishReceipts() {
+        /** Writes the proved receipts; returns how many items they are. */
+        private int publishReceipts() {
             int witnessed = receipts.stream().mapToInt(sackReceipt -> sackReceipt.amount).sum();
             ItemStack accepted = ItemPickupEvidenceVerifier.acceptedStack(attempt.original, remainder);
             if (witnessed == 0 || witnessed != accepted.getCount()) {
                 rejectSack("the source loss did not match the observed writes");
-                return;
+                return 0;
             }
 
+            int written = 0;
             for (SackReceipt receipt : receipts) {
                 if (!possessed(receipt) || !receipt.verifiedCells()) {
                     rejectSack("the Sack or its witnessed cells changed after the write");
                     continue;
                 }
+                written += receipt.amount;
                 ItemPickupEvidenceVerifier.verifySackReceipt(attempt.timestamp, attempt.entity.getUUID(), actor,
                                 attempt.level.dimension().location(), attempt.position, accepted, receipt.amount,
                                 receipt.disposed)
@@ -683,6 +711,7 @@ public final class NeoForgeItemPickupAuditBridge {
                                 evidence, EventTrailManager.getInstance().canAcceptAuditWrite()))
                         .ifPresent(entry -> EventTrailManager.getInstance().log(entry));
             }
+            return written;
         }
     }
 

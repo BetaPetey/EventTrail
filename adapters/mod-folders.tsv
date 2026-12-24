@@ -32,6 +32,7 @@ io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartPlacement	inte
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartReader	integrated	integrateddynamics	part-reader
 io.github.betapetey.eventtrail.events.parts.IntegratedDynamicsPartSlots	integrated	integrateddynamics	support
 io.github.betapetey.eventtrail.events.platform.McjtylibModuleInstallActions	mcjtylib	mcjtylib	support
+io.github.betapetey.eventtrail.events.platform.SophisticatedPickupAuditBridge	sophisticated	sophisticatedbackpacks	support
 io.github.betapetey.eventtrail.events.platform.SupplementariesCannonAuditBridge	supplementaries	supplementaries	support
 io.github.betapetey.eventtrail.events.platform.SupplementariesLitCannon	supplementaries	supplementaries	support
 io.github.betapetey.eventtrail.events.platform.SupplementariesPickupAuditBridge	supplementaries	supplementaries	support
@@ -51,6 +52,7 @@ io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MachineMenuAdapter	ae2	
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MachineMenuProof	ae2	ae2	support
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MenuAdapter	ae2	ae2	adapter
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MonitorReceipts	ae2	ae2	support
+io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2TerminalActions	ae2	ae2	support
 io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2WtlibMenuAdapter	ae2	ae2wtlib	adapter
 io.github.betapetey.eventtrail.inventory.adapters.aeroworks.AeroworksDirectActions	aeroworks	aeroworks	support
 io.github.betapetey.eventtrail.inventory.adapters.apothicenchanting.ApothicEnchantingBinding	apothicenchanting	apothic_enchanting	support
@@ -61,9 +63,13 @@ io.github.betapetey.eventtrail.inventory.adapters.bumblezone.BumblezoneMenuAdapt
 io.github.betapetey.eventtrail.inventory.adapters.cobblemon.CobblemonLecternFossilActions	cobblemon	cobblemon	support
 io.github.betapetey.eventtrail.inventory.adapters.corpse.CorpseGraveSpec	corpse	corpse	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateBlockTargets	create	create	support
+io.github.betapetey.eventtrail.inventory.adapters.create.CreateBracketActions	create	create	support
+io.github.betapetey.eventtrail.inventory.adapters.create.CreateCopycatActions	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateDirectStoreReader	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEnderMountedAnchor	create+enderstorage	create,enderstorage	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEntityCarrier	create	create	support
+io.github.betapetey.eventtrail.inventory.adapters.create.CreateHandMoves	create	create	support
+io.github.betapetey.eventtrail.inventory.adapters.create.CreateItemHatchActions	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateLogisticsActions	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateMountedBinding	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateMountedMenuAdapter	create	create	adapter
@@ -187,8 +193,11 @@ io.github.betapetey.eventtrail.inventory.adapters.translocators.TranslocatorsGri
 io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystoneModifierMenuAdapter	waystones	waystones	adapter
 io.github.betapetey.eventtrail.inventory.adapters.waystones.WaystonesWarpPlateActions	waystones	waystones	support
 io.github.betapetey.eventtrail.inventory.adapters.yigd.YigdGraveSpec	yigd	yigd	support
+io.github.betapetey.eventtrail.mixin.Ae2CraftingTerminalClearMixin	ae2	ae2	mixin
 io.github.betapetey.eventtrail.mixin.Ae2MEStorageMenuMixin	ae2	ae2	mixin
+io.github.betapetey.eventtrail.mixin.Ae2RecipeTransferMixin	ae2	ae2	mixin
 io.github.betapetey.eventtrail.mixin.Ae2StorageHelperMixin	ae2	ae2	mixin
+io.github.betapetey.eventtrail.mixin.Ae2TerminalSlotActionMixin	ae2	ae2	mixin
 io.github.betapetey.eventtrail.mixin.ArsAbstractCasterMixin	ars	ars_nouveau	mixin
 io.github.betapetey.eventtrail.mixin.ArsCastPacketMixin	ars	ars_nouveau	mixin
 io.github.betapetey.eventtrail.mixin.ArsChimeraProjectileMixin	ars	ars_nouveau	mixin
@@ -285,11 +294,15 @@ io.github.betapetey.eventtrail.mixin.bossesrise.BossesRiseStateBossDeathMixin	bo
 io.github.betapetey.eventtrail.mixin.cobblemon.CobblemonPlayerPacketMixin	cobblemon	cobblemon	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateBasinDirectStoreMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateBeltDirectStoreMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateBracketPutMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateBracketWrenchMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCarriageMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateControlledMotionMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateCopycatMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateDepotDirectStoreMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateEntityBindingMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateInteractionPacketMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateItemHatchMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateMountedItemInteractionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateOrderPackagerMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateOrderRequestMixin	create	create	mixin
@@ -414,6 +427,8 @@ io.github.betapetey.eventtrail.mixin.snowyspirit.SnowySpiritWreathHandlerMixin	s
 io.github.betapetey.eventtrail.mixin.someassemblyrequired.SomeAssemblyRequiredPacketMixin	someassemblyrequired	someassemblyrequired	mixin
 io.github.betapetey.eventtrail.mixin.someassemblyrequired.SomeAssemblyRequiredSandwichMixin	someassemblyrequired	someassemblyrequired	mixin
 io.github.betapetey.eventtrail.mixin.sophisticated.SophisticatedLinkedCommitMixin	sophisticated	sophisticatedcore	mixin
+io.github.betapetey.eventtrail.mixin.sophisticated.SophisticatedMagnetPullMixin	sophisticated	sophisticatedbackpacks	mixin
+io.github.betapetey.eventtrail.mixin.sophisticated.SophisticatedPickupUpgradeMixin	sophisticated	sophisticatedbackpacks	mixin
 io.github.betapetey.eventtrail.mixin.storagemotion.StorageInMotionMotionMixin	storagemotion	sophisticatedstorageinmotion	mixin
 io.github.betapetey.eventtrail.mixin.storagenetwork.StorageNetworkDrawerMixin	storagenetwork	storagenetwork	mixin
 io.github.betapetey.eventtrail.mixin.storageracks.StorageRacksClickMixin	storageracks	storageracks	mixin

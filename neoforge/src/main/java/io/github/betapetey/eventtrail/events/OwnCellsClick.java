@@ -1,6 +1,7 @@
 package io.github.betapetey.eventtrail.events;
 
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.UnverifiedMoves;
 import io.github.betapetey.eventtrail.inventory.action.AuthoritativeTransactionCollector.Transfer;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
@@ -11,10 +12,12 @@ import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * One action in a screen that keeps real cells beside its item list, as a storage terminal keeps its crafting cells. The
@@ -36,6 +39,8 @@ final class OwnCellsClick {
     private final int slotIndex;
     /** Set while a key is pressed over one of the cells that holds the same item as the key's own cell. */
     private KeySwap swap;
+    /** Items whose settled count can include what a script gave or took in the same action. */
+    private final Set<InventoryItemIdentity> unsure = new HashSet<>();
     private final boolean inCommand = CommandPresence.inCommand();
 
     OwnCellsClick(ServerPlayer player, AbstractContainerMenu menu, OwnCells cells, ItemStack result, int slotIndex,
@@ -68,27 +73,35 @@ final class OwnCellsClick {
     Optional<List<Transfer>> settle(ServerPlayer player, AbstractContainerMenu menu, List<Transfer> reported,
                                     List<ItemStack> tossed, Optional<OwnCells> now, boolean commandRan) {
         Map<InventoryItemIdentity, Long> inCells = new LinkedHashMap<>();
+        boolean touched = false;
         for (int cell = 0; cell < stored.size(); cell++) {
+            ItemStack there = cells.cells().get(cell).read();
+            touched |= !ItemStack.matches(stored.get(cell), there);
             add(inCells, stored.get(cell), -1);
-            add(inCells, cells.cells().get(cell).read(), 1);
+            add(inCells, there, 1);
         }
         inCells.values().removeIf(count -> count == 0L);
-        if (swap == null && inCells.isEmpty() && result.isEmpty()) return Optional.of(reported);
+        if (swap == null && !touched && result.isEmpty()) return Optional.of(reported);
         Map<InventoryItemIdentity, Long> held = heldChange(player, menu, tossed);
         if (reported.isEmpty() && !commandRan && !inCommand && now.filter(cells::sameAs).isPresent()
                 && traded(inCells, held)) {
             return Optional.of(List.of(new Transfer(TransactionDirection.DEPOSIT, swap.item(), swap.put()),
                     take(swap.item(), swap.took())));
         }
-        if (inCells.isEmpty() && (held.isEmpty() || result.isEmpty())) return Optional.of(reported);
+        if (!touched && (held.isEmpty() || result.isEmpty())) return Optional.of(reported);
 
         if (commandRan || inCommand || now.filter(cells::sameAs).isEmpty()) return Optional.empty();
         // Carried cells live in their item's own data. If that did not change, the screen writes to an item that is gone.
-        if (keeper != null && !inCells.isEmpty()
+        if (keeper != null && touched
                 && (keeper.isEmpty() || ItemStack.isSameItemSameComponents(keeper, cells.keeper()))) {
             return Optional.empty();
         }
         return result.isEmpty() ? moved(reported, inCells, held) : crafted(reported, inCells, held);
+    }
+
+    /** The provider of a row: the screen's own, or the "not verified" one when the count is not certain. */
+    static String provider(OwnCellsClick action, Transfer row, String adapterId) {
+        return action != null && action.unsure.contains(row.item()) ? UnverifiedMoves.PROVIDER_ID : adapterId;
     }
 
     /**
@@ -114,9 +127,14 @@ final class OwnCellsClick {
             unexplained.merge(transfer.item(), stowed ? transfer.quantity() : -transfer.quantity(), Long::sum);
         }
         for (var item : unexplained.entrySet()) {
-            if (item.getValue() != 0L && !storageMadeUp(held.getOrDefault(item.getKey(), 0L),
-                    inCells.getOrDefault(item.getKey(), 0L))) return Optional.empty();
+            if (item.getValue() == 0L) continue;
+            if (!storageMadeUp(held.getOrDefault(item.getKey(), 0L), inCells.getOrDefault(item.getKey(), 0L))) {
+                return Optional.empty();
+            }
+            unsure.add(item.getKey());
         }
+        // What such a storage gives and a script takes can cancel out unseen, so no count of its buttons is certain.
+        if (click == null && cells.silent()) unsure.addAll(held.keySet());
         List<Transfer> rows = new ArrayList<>();
         held.forEach((item, count) -> { if (count > 0L) rows.add(take(item, count)); });
         held.forEach((item, count) -> {
@@ -145,6 +163,8 @@ final class OwnCellsClick {
         }
         long taken = held.getOrDefault(made, 0L);
         if (taken < 0L || click != ClickType.QUICK_MOVE && taken > result.getCount()) return Optional.empty();
+        // One craft gives exactly the shown count. A craft that repeats, or another count, can hold a script's gift or fee.
+        if (click == ClickType.QUICK_MOVE || taken != result.getCount()) unsure.add(made);
         return Optional.of(taken == 0L ? List.of() : List.of(take(made, taken)));
     }
 

@@ -326,7 +326,8 @@ final class PlayerActionScopeRules {
      * The vanilla families an ordinary click changes without a different block being put down (plan review), and the
      * vanilla shape-update conversions a change next to them causes (review-01 MAJOR-2). Each conversion is bound
      * only to the block the vanilla code converts to.
-     * A cauldron pair and a copper pair are a family only outside his own use scope (ASK-VANFAMILY).
+     * A cauldron pair and a copper pair are a family only outside his own use scope (ASK-VANFAMILY), and so is a cake
+     * that gets a candle.
      */
     static boolean sameFamily(BlockState before, BlockState after, Kind kind) {
         Block a = before.getBlock();
@@ -336,8 +337,10 @@ final class PlayerActionScopeRules {
         boolean own = kind != null && kind.isUse();
         if (a instanceof AbstractCauldronBlock && b instanceof AbstractCauldronBlock) return !own;
         if (a instanceof FlowerPotBlock && b instanceof FlowerPotBlock) return true;
-        if (cake(a) && cake(b)) return true;
-        if (cake(a) && after.isAir() && kind != null && kind.isUse()) return true;
+        // The Owner, 2:52 PM 12-14 (log every player action): a candle put on a cake is his swap row, and a cake that goes
+        // with its last piece is his break. A bite or a cut that takes the candle off leaves a plain cake he never
+        // placed: no row, like any bite that leaves the cake.
+        if (cake(a) && cake(b)) return !own || b instanceof CakeBlock;
         // Pumpkin to carved pumpkin is not here: PumpkinBlock#useItemOn sets it on his own shears click (no shape
         // update), so it stays his swap row (brief r2 item 2; NOTES).
         // GrowingPlantHeadBlock/GrowingPlantBodyBlock#updateShape: a head becomes its body and a body its head.

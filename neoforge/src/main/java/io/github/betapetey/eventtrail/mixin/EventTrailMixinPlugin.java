@@ -75,6 +75,7 @@ public final class EventTrailMixinPlugin implements IMixinConfigPlugin {
             "LaunchTickBracketMixin",
             "LivingEntityDeathMixin",
             "MenuButtonCaptureMixin",
+            "NeoForgeItemReplacementMixin",
             "PayloadInputCountMixin",
             "PlayerActionScopeButtonMixin",
             "PlayerActionScopeChunkTaskMixin",

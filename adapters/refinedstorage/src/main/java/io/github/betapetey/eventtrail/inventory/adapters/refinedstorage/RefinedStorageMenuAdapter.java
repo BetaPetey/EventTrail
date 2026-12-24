@@ -183,7 +183,7 @@ public final class RefinedStorageMenuAdapter implements MenuTransactionAdapter {
         var cells = context.menu().slots.stream().filter(own)
                 .map(slot -> OwnCells.Cell.of(slot.container, slot.getContainerSlot())).toList();
         ItemStack keeper = PORTABLE_ITEM_MENU.equals(menuClass) ? carriedGrid(context) : null;
-        return cells.isEmpty() ? Optional.empty() : Optional.of(new OwnCells(cells, keeper));
+        return cells.isEmpty() ? Optional.empty() : Optional.of(new OwnCells(cells, keeper, true));
     }
 
     private static ItemStack carriedGrid(MenuAdapterContext context) {

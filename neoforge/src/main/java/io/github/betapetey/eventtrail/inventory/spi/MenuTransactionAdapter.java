@@ -91,9 +91,14 @@ public interface MenuTransactionAdapter {
     /**
      * The real cells an exact screen keeps beside its item list, such as a terminal's crafting cells: no filter, preview
      * or result cell. {@code keeper} is the player's own item that the cells are part of, as it lies in their inventory now
-     * (empty when it is not there any more), or null for the cells of a block.
+     * (empty when it is not there any more), or null for the cells of a block. {@code silent} when the storage behind the
+     * list does not report what the screen's buttons move between it and the cells.
      */
-    record OwnCells(List<Cell> cells, ItemStack keeper) {
+    record OwnCells(List<Cell> cells, ItemStack keeper, boolean silent) {
+        public OwnCells(List<Cell> cells, ItemStack keeper) {
+            this(cells, keeper, false);
+        }
+
         /** One cell, known by its store and index; {@code reader} gives what lies in it now. */
         public record Cell(Object store, int index, Supplier<ItemStack> reader) {
             public static Cell of(Container store, int index) {
@@ -121,8 +126,20 @@ public interface MenuTransactionAdapter {
     /**
      * The cells of an exact screen whose moves its storage operations do not report. The tracker compares them, and what
      * the player holds, before and after each action; a row is written for the player's own gains and losses only.
+     *
+     * <p>A physical screen names here the proven cells beside the block's own store in which the mod changes an item as
+     * it is laid down. They are compared by kind of item, never by exact item.</p>
      */
     default Optional<OwnCells> ownCells(MenuAdapterContext context) { return Optional.empty(); }
+
+    /** What lies now in cells that only this open screen has, and that the mod gives the player when it closes. */
+    default List<ItemStack> handedBackOnClose(MenuAdapterContext context) { return List.of(); }
+
+    /**
+     * A copy of the item whose own data the screen's filters are written into, as it would be without any filter; empty
+     * for every other screen, and while no such item lies there.
+     */
+    default Optional<ItemStack> withoutFilters(MenuAdapterContext context) { return Optional.empty(); }
 
     enum PreviousCustody { DEVICE, PLAYER, CURSOR }
 

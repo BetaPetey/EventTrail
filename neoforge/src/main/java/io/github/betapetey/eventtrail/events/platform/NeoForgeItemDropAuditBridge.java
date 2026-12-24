@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -325,8 +326,29 @@ public final class NeoForgeItemDropAuditBridge {
         if (proof == null && !genericClose) return INACTIVE;
         var io = new RobitDropIo(route, proof, genericClose, commands, commandAtEntry);
         var drops = new ForcedCloseDropAuditSession(System.currentTimeMillis(), actor.orElseThrow(),
-                level.dimension().location());
+                level.dimension().location(), CommandPresence.inCommand());
         return activate(new ActiveOperation(player, level, null, drops, io));
+    }
+
+    /** The replaced throws of the drop window open on this thread, or null when none is open. */
+    static List<ReplacedToss> openReplacements() {
+        ActiveOperation operation = ACTIVE.get();
+        return operation == null ? null : operation.replaced;
+    }
+
+    /**
+     * Writes one kept drop. A throw whose item swapped its ground entity is written when the new entity has entered
+     * the world, which is after this window ends, and names the place where it did.
+     */
+    private static void write(
+            ActiveOperation operation, CommittedItemDropEvidence evidence, Consumer<CommittedItemDropEvidence> row) {
+        for (ReplacedToss toss : operation.replaced) {
+            if (toss.replacement().getUUID().equals(evidence.itemEntityId())) {
+                toss.keep(() -> row.accept(toss.placed(evidence)));
+                return;
+            }
+        }
+        row.accept(evidence);
     }
 
     /** Called by the tracker while the close event still names the exact live menu. */
@@ -407,7 +429,8 @@ public final class NeoForgeItemDropAuditBridge {
             ForcedCloseDropAuditSession closeSession = new ForcedCloseDropAuditSession(
                     System.currentTimeMillis(),
                     actor.get(),
-                    level.dimension().location());
+                    level.dimension().location(),
+                    CommandPresence.inCommand());
             return activate(new ActiveOperation(player, level, null, closeSession, io));
         } catch (RuntimeException | LinkageError failure) {
             ACTIVE.remove();
@@ -820,6 +843,9 @@ public final class NeoForgeItemDropAuditBridge {
         try {
             ActorProvenance candidateActor = player == operation.player ? operation.actor() : null;
             if (operation.forcedClose()) {
+                // A command that began during the close throws this (/give always throws one), not the player. What falls
+                // because a command closed the screen is still the player's: a command inside that one waits for its end.
+                if (!operation.closeSession.openedInCommand() && CommandPresence.knownInCommand()) candidateActor = null;
                 if (operation.closeIo instanceof ScopedDropIo scoped) {
                     if (scoped.spill != null) scoped.spill.beginToss(player, operation.player, candidateStack);
                     if (CommandPresence.inCommand()) candidateActor = null;
@@ -853,6 +879,10 @@ public final class NeoForgeItemDropAuditBridge {
      * FU-417: every returned toss is first offered to the pickup bridge, which marks it only while a command runs
      * (/give's overflow), so the player's pickup of it writes no row. A command's toss opens no operation here, so it
      * writes no drop row either (neither /give's overflow nor its short-lived pickup-animation item).
+     *
+     * <p>An item that swaps its ground entity (see {@link ReplacedToss}) returns the discarded entity here. It counts
+     * as admitted under the new entity's id when NeoForge queued a faithful replacement of that exact entity; the row
+     * is still written only once the new entity is in the world.</p>
      */
     public static void observeTossResult(Player player, ItemEntity entity) {
         CannonBoatThrow boat = ACTIVE_CANNON_BOAT_THROW.get();
@@ -880,8 +910,13 @@ public final class NeoForgeItemDropAuditBridge {
                     && entity.isAddedToLevel()
                     && !entity.isRemoved()
                     && operation.level.getEntity(entity.getUUID()) == entity;
+            ReplacedToss replaced = admitted || !actorMatches || entity == null
+                    ? null : ReplacedToss.of(operation.replaced, entity, operation.level);
+            ItemEntity admittedEntity = admitted ? entity : null;
+            admitted |= replaced != null;
             ActorProvenance observedActor = actorMatches ? operation.actor() : null;
-            UUID entityId = entity == null ? null : entity.getUUID();
+            UUID entityId = replaced != null ? replaced.replacement().getUUID()
+                    : entity == null ? null : entity.getUUID();
             ResourceLocation dimension = entity == null ? null : entity.level().dimension().location();
             BlockPos position = entity == null ? null : entity.blockPosition();
             ItemStack admittedStack = entity == null ? ItemStack.EMPTY : entity.getItem();
@@ -902,7 +937,7 @@ public final class NeoForgeItemDropAuditBridge {
                         scoped.observedEntities.put(evidenceIndex, entity);
                     }
                     if (scoped.spill != null
-                            && scoped.spill.endToss(admitted ? entity : null, admittedStack, evidenceIndex)
+                            && scoped.spill.endToss(admittedEntity, admittedStack, evidenceIndex)
                             && evidenceIndex >= 0) {
                         // Reserve this observation before the native call returns. It must never spend generic custody.
                         if (scoped.nativeTosses == null) scoped.nativeTosses = new HashMap<>();
@@ -996,10 +1031,10 @@ public final class NeoForgeItemDropAuditBridge {
                 }
             }
             if (operation.logWorldDrop) {
-                completion.evidence().ifPresent(evidence -> EventTrailManager.getInstance().log(
-                        ItemDropEvidenceNormalizer.toAuditRecord(
-                                evidence,
-                                EventTrailManager.getInstance().canAcceptAuditWrite())));
+                completion.evidence().ifPresent(evidence -> write(operation, evidence,
+                        drop -> EventTrailManager.getInstance().log(ItemDropEvidenceNormalizer.toAuditRecord(
+                                drop,
+                                EventTrailManager.getInstance().canAcceptAuditWrite()))));
             }
         } catch (RuntimeException | LinkageError failure) {
             operation.abortSession();
@@ -1086,7 +1121,7 @@ public final class NeoForgeItemDropAuditBridge {
 
         ACTIVE.remove();
         for (CommittedItemDropEvidence evidence : completion.evidence()) {
-            operation.closeIo.write(evidence);
+            write(operation, evidence, operation.closeIo::write);
         }
     }
 
@@ -1105,6 +1140,7 @@ public final class NeoForgeItemDropAuditBridge {
         }
         Set<UUID> seen = new HashSet<>();
         List<CommittedItemDropEvidence> rows = new ArrayList<>();
+        Set<CommittedItemDropEvidence> atTheRobit = Collections.newSetFromMap(new IdentityHashMap<>());
         for (var drop : completion.evidence()) {
             if (!seen.add(drop.itemEntityId())) continue;
             RobitToss toss = robit.receipts.get(drop.itemEntityId());
@@ -1121,8 +1157,10 @@ public final class NeoForgeItemDropAuditBridge {
                     }
                 } else {
                     var location = robit.proof.location();
-                    rows.add(new CommittedItemDropEvidence(drop.timestamp(), drop.operationId(), drop.itemEntityId(),
-                            drop.actor(), location.dimensionId(), location.position(), drop.stack()));
+                    var own = new CommittedItemDropEvidence(drop.timestamp(), drop.operationId(), drop.itemEntityId(),
+                            drop.actor(), location.dimensionId(), location.position(), drop.stack());
+                    rows.add(own);
+                    atTheRobit.add(own);
                 }
             }
             if (command && !robit.commandAtEntry && robit.route == RobitDropRoute.THROW
@@ -1131,7 +1169,10 @@ public final class NeoForgeItemDropAuditBridge {
                 rows.add(drop);
             }
         }
-        if (!rows.isEmpty() && robit.admitCapture()) rows.forEach(robit::write);
+        if (!rows.isEmpty() && robit.admitCapture()) {
+            // The Robit's own row stays at the Robit, wherever the item fell.
+            rows.forEach(row -> write(operation, row, drop -> robit.write(atTheRobit.contains(row) ? row : drop)));
+        }
     }
 
     private static void finishScopedDrop(ActiveOperation operation, ScopedDropIo scoped) {
@@ -1153,7 +1194,7 @@ public final class NeoForgeItemDropAuditBridge {
                 scoped, possession(operation.player, scoped.menu), completion.evidence(), commandDuringResult);
         if (kept.isEmpty() || !scoped.admitCapture()) return;
         for (CommittedItemDropEvidence evidence : kept) {
-            scoped.write(evidence);
+            write(operation, evidence, scoped::write);
         }
     }
 
@@ -1472,11 +1513,19 @@ public final class NeoForgeItemDropAuditBridge {
             ForcedCloseIo closeIo,
             StockToss stockToss,
             ThrownCell thrownCell,
-            boolean logWorldDrop) {
+            boolean logWorldDrop,
+            List<ReplacedToss> replaced) {
         ActiveOperation(ServerPlayer player, ServerLevel level, ItemDropAuditSession session,
                 ForcedCloseDropAuditSession closeSession, ForcedCloseIo closeIo) {
             this(player, level, session, closeSession, closeIo, null, null, true);
         }
+
+        private ActiveOperation(ServerPlayer player, ServerLevel level, ItemDropAuditSession session,
+                ForcedCloseDropAuditSession closeSession, ForcedCloseIo closeIo, StockToss stockToss,
+                ThrownCell thrownCell, boolean logWorldDrop) {
+            this(player, level, session, closeSession, closeIo, stockToss, thrownCell, logWorldDrop, new ArrayList<>(0));
+        }
+
         private boolean forcedClose() {
             return closeSession != null;
         }

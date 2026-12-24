@@ -1,11 +1,17 @@
 package io.github.betapetey.eventtrail.inventory.adapters.ae2;
 
 import appeng.api.behaviors.ContainerItemStrategies;
+import appeng.api.implementations.menuobjects.ItemMenuHost;
 import appeng.api.parts.IPartHost;
 import appeng.api.stacks.GenericStack;
 import appeng.helpers.WirelessTerminalMenuHost;
 import appeng.items.contents.PortableCellMenuHost;
+import appeng.menu.SlotSemantics;
 import appeng.menu.me.common.MEStorageMenu;
+import appeng.menu.slot.AppEngSlot;
+import appeng.menu.slot.CraftingMatrixSlot;
+import appeng.menu.slot.CraftingTermSlot;
+import appeng.menu.slot.RestrictedInputSlot;
 import appeng.parts.AEBasePart;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.inventory.access.AccessPointMembers;
@@ -26,10 +32,12 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -87,6 +95,34 @@ public final class Ae2MenuAdapter implements MenuTransactionAdapter {
     @Override
     public Map<Object, Long> containedFluids(ItemStack container) {
         return fluidsIn(container);
+    }
+
+    @Override
+    public Optional<OwnCells> ownCells(MenuAdapterContext context) {
+        return match(context) == AdapterMatch.SUPPORTED ? terminalCells((MEStorageMenu) context.menu()) : Optional.empty();
+    }
+
+    @Override
+    public boolean isWorldGridCraftOutput(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
+        return slot instanceof CraftingTermSlot && match(context) == AdapterMatch.SUPPORTED;
+    }
+
+    /**
+     * The real cells of a terminal: crafting cells, view cells, patterns, upgrade cards and a wireless terminal's singularity.
+     * Filters and previews are other kinds of slot. The Network Tool's cells belong to another item, so they are left out.
+     */
+    static Optional<OwnCells> terminalCells(MEStorageMenu menu) {
+        List<OwnCells.Cell> cells = new ArrayList<>();
+        for (Slot slot : menu.slots) {
+            if (!(slot instanceof CraftingMatrixSlot || slot instanceof RestrictedInputSlot)
+                    || menu.getSlotSemantic(slot) == SlotSemantics.TOOLBOX) continue;
+            var store = ((AppEngSlot) slot).getInventory();
+            int index = slot.getContainerSlot();
+            // Read from the store itself: a slot that is switched off shows nothing.
+            cells.add(new OwnCells.Cell(store, index, () -> store.getStackInSlot(index)));
+        }
+        ItemStack keeper = menu.getTarget() instanceof ItemMenuHost<?> carried ? carried.getItemStack() : null;
+        return cells.isEmpty() ? Optional.empty() : Optional.of(new OwnCells(cells, keeper));
     }
 
     /** What a bucket or tank holds, as AE2 itself reads it on every screen that pours. */

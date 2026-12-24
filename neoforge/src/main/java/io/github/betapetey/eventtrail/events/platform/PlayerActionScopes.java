@@ -8,6 +8,7 @@ import io.github.betapetey.eventtrail.audit.AuditRecord;
 import io.github.betapetey.eventtrail.audit.SchemaV1RowCodec;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.BlockAuditPreimage;
 import io.github.betapetey.eventtrail.events.evidence.DigitalMinerParts;
@@ -230,10 +231,14 @@ public final class PlayerActionScopes {
         EntityStoreActions.Watch entityStore;
         /** The clicked Create Toolbox or Backtank as the item it becomes, or null. */
         CreateHandPickup handPickup;
+        /** The clicked flower pot's watch, or null. */
+        FlowerPotMoves.Watch flowerPot;
         /** GF-PICKUP-DIRECT: the click's kept takes, in order. */
         final List<PlayerActionScopePickups.Taken> taken = new ArrayList<>();
         /** GF-PICKUP-DIRECT: takes over the cap, counted and never credited. */
         int takenNotKept;
+        /** The clicked feast's, pie's or cake's watch, or null. */
+        BlockServings.Watch servings;
         /**
          * FC-1 (FU-220): the cart a pulled scope ({@link #openPulled}) was opened for, set once right after the open;
          * null for every other scope. A sow permit names it ({@link #pulledActor}).
@@ -416,6 +421,8 @@ public final class PlayerActionScopes {
             if (scope instanceof Open open) open.useOnHand = packet.getHand();
             watchDirectStore(scope, clicked, packet.getHand());
             watchHandPickup(scope, clicked, false);
+            watchFlowerPot(scope, clicked, packet.getHand());
+            watchServings(scope, clicked, packet.getHand());
             return scope;
         } catch (Throwable failure) {
             report("open", failure);
@@ -511,6 +518,24 @@ public final class PlayerActionScopes {
         return context.getPlayer() == open.player && context.getLevel() == open.frame.clickedLevel
                 && open.player.level() == context.getLevel() && !open.frame.foreign() && !open.frame.suspended()
                 && !CommandPresence.inCommand() && !externallyMasked(context.getLevel());
+    }
+
+    private static void watchFlowerPot(Scope scope, BlockPos clicked, InteractionHand hand) {
+        if (!(scope instanceof Open open)) return;
+        try {
+            open.flowerPot = FlowerPotMoves.begin(open.player, clicked, hand);
+        } catch (Throwable failure) {
+            report("flower pot", failure);
+        }
+    }
+
+    private static void watchServings(Scope scope, BlockPos clicked, InteractionHand hand) {
+        if (!(scope instanceof Open open)) return;
+        try {
+            open.servings = BlockServings.begin(open.player, clicked, hand);
+        } catch (Throwable failure) {
+            report("block servings", failure);
+        }
     }
 
     @FunctionalInterface
@@ -683,6 +708,11 @@ public final class PlayerActionScopes {
             if (watch != null) DirectStoreActions.enterBlockUse(watch, level, hit.getBlockPos(), actor);
         } catch (Throwable failure) {
             report("block use start", failure);
+        }
+        try {
+            if (open != null && open.flowerPot != null) open.flowerPot.enterUse(actor);
+        } catch (Throwable failure) {
+            report("flower pot use", failure);
         }
         ItemInteractionResult result;
         try {
@@ -2993,6 +3023,8 @@ public final class PlayerActionScopes {
                 if (event.isCanceled() && open.directStore != null && open.directStore.mysticalPedestal != null) {
                     open.directStore.mysticalPedestal.cancelJoin();
                 }
+                if (open.flowerPot != null) open.flowerPot.itemJoined(item);
+                if (open.servings != null) open.servings.itemJoined(item);
             }
             if (entity instanceof ItemEntity item) {
                 joined(open.frame, event.getLevel(), false,
@@ -3075,9 +3107,14 @@ public final class PlayerActionScopes {
         }
     }
 
+    /**
+     * The stacks in a block that the click is about to change. Null when its loot is still to roll: reading a slot would
+     * roll it with no player, and a click that only changes the block's look (a chest set beside it, water) leaves it be.
+     */
     private static List<ItemStack> heldStacks(Level level, BlockPos position, BlockState state) {
         List<ItemStack> held = new ArrayList<>();
         BlockEntity blockEntity = level.getBlockEntity(position);
+        if (DirectStoreSources.lootBehind(blockEntity)) return null;
         if (blockEntity instanceof Container container) {
             for (int slot = 0; slot < container.getContainerSize() && held.size() < MAX_HELD_STACKS; slot++) {
                 ItemStack stack = container.getItem(slot);
@@ -3087,6 +3124,7 @@ public final class PlayerActionScopes {
         }
         IItemHandler handler = level.getCapability(Capabilities.ItemHandler.BLOCK, position, state, blockEntity, null);
         if (handler == null) return held;
+        if (DirectStoreSources.lootBehind(handler)) return null;
         for (int slot = 0; slot < handler.getSlots() && held.size() < MAX_HELD_STACKS; slot++) {
             ItemStack stack = handler.getStackInSlot(slot);
             if (!stack.isEmpty()) held.add(stack.copy());
@@ -3134,6 +3172,33 @@ public final class PlayerActionScopes {
         }
         finishDirectStore(open, clickedRow);
         finishEntityStore(open);
+        finishFlowerPot(open, clickedRow);
+        finishServings(open, clickedRow);
+    }
+
+    private static void finishFlowerPot(Open open, boolean clickedRow) {
+        FlowerPotMoves.Watch watch = open.flowerPot;
+        if (watch == null) return;
+        try {
+            FlowerPotMoves.finish(watch, DirectStoreActions.scopeEvidence(open.frame,
+                    new PlayerActionScopeFrame.Key(watch.level, watch.position), open.itemRows,
+                    !open.blockRowsWritten.isEmpty(), clickedRow));
+        } catch (Throwable failure) {
+            report("flower pot", failure);
+        }
+    }
+
+    private static void finishServings(Open open, boolean clickedRow) {
+        BlockServings.Watch watch = open.servings;
+        if (watch == null) return;
+        if (watch.creative != null) watch.creative.close();
+        try {
+            BlockServings.finish(watch, DirectStoreActions.scopeEvidence(open.frame,
+                    new PlayerActionScopeFrame.Key(watch.level, watch.position), open.itemRows,
+                    !open.blockRowsWritten.isEmpty(), clickedRow));
+        } catch (Throwable failure) {
+            report("block servings", failure);
+        }
     }
 
     /**
@@ -3357,6 +3422,7 @@ public final class PlayerActionScopes {
                 ? PlayerActionScopeGains.reservePackedReceipt(gains, packed.sample()) : gains;
         groups.addAll(withdrawals(open, vanished, looseGains, packedStacks, packed, now));
         groups.addAll(directPickups(open, plan, vanished, looseGains, now));
+        countLootNeverRead(vanished, looseGains);
         if (open.quarkPlanting != null) groups.add(quarkPlantingWithdrawal(open, quarkPlaces, now));
         if (open.infinityDrillBreak && open.ticket == null) {
             publishDrillBreak(groups);
@@ -3570,8 +3636,21 @@ public final class PlayerActionScopes {
         return item == null || item == Items.AIR ? null : item;
     }
 
+    /**
+     * One gap for a click in which a block went away with its loot never rolled and the player got more than the blocks
+     * themselves and what is known to have been in them: whether the rest came from that block is unknown.
+     */
+    private static void countLootNeverRead(List<PlayerActionScopeGains.Vanished> vanished,
+                                           Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains) {
+        if (vanished.stream().noneMatch(block -> block.touch().contents == null)) return;
+        if (!PlayerActionScopePickups.leftover(gains, PlayerActionScopeGains.allocate(vanished, gains)).isEmpty()) {
+            UniversalContainerTracker.reportUnattributableAction(null, "a block removed with its loot not rolled yet");
+        }
+    }
+
     private static List<ItemStack> stacks(List<?> contents) {
         List<ItemStack> stacks = new ArrayList<>();
+        if (contents == null) return stacks;
         for (Object content : contents) if (content instanceof ItemStack stack) stacks.add(stack);
         return stacks;
     }
@@ -3693,7 +3772,8 @@ public final class PlayerActionScopes {
             Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> gains, long now) {
         if (gains.isEmpty() || !open.frame.kind.isUse() || open.inventoryBefore == null || open.ticket != null
                 || open.frame.hadBreakSession() || open.itemRows || !open.withdrawalsWritten.isEmpty()
-                || open.directStore != null || open.entityStore != null || open.frame.foreignWrites() != 0
+                || open.directStore != null || open.entityStore != null || open.flowerPot != null
+                || open.servings != null && open.servings.served() || open.frame.foreignWrites() != 0
                 || open.frame.ticketWorkWrites() != 0 || open.frame.ticketWorkSeen()
                 || open.frame.touchesNotChecked() != 0 || open.takenNotKept != 0 || !pickupsEnabled()) {
             return List.of();
@@ -3706,6 +3786,12 @@ public final class PlayerActionScopes {
         if (left.isEmpty()) return List.of();
         List<PlayerActionScopePickups.Credit> credits = PlayerActionScopePickups.allocate(
                 open.taken, left, () -> plan == null ? List.of() : targets(open, plan));
+        if (open.frame.kind == PlayerActionScopeRules.Kind.USE_ON && !quarkPackingWithoutCommand(open)
+                && credits.stream().anyMatch(PlayerActionScopePickups.Credit::fromBlock)) {
+            // Only the inventory says how much of a block's drops reached it, and the command may have given some.
+            credits = credits.stream().filter(credit -> !credit.fromBlock()).toList();
+            UniversalContainerTracker.reportUnattributableAction(null, "Block drops into the inventory during command");
+        }
         List<List<AuditRecord>> groups = new ArrayList<>();
         for (PlayerActionScopePickups.Credit credit : credits) {
             groups.add(PlayerActionScopePickups.rows(credit, actor.get(), now,

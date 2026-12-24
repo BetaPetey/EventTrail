@@ -16,6 +16,7 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidenc
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
 import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
+import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
@@ -558,7 +559,7 @@ public final class EntityStoreActions {
             }
             UUID uuid = target.getUUID();
             ContainerTarget nativeTarget = ContainerTarget.entity(level.dimension().location().toString(), position,
-                    ContainerTarget.entityLabel(target.getName().getString()), uuid);
+                    ContainerTarget.entityLabel(DisplayNameResolver.entityName(target)), uuid);
             BooleanSupplier guard = EntityBackingGuard.capture(nativeTarget, level, target,
                     UniversalContainerTracker::runtimeGeneration, () -> true,
                     () -> !player.isRemoved() && player.isAlive() && player.level() == level, () -> true,

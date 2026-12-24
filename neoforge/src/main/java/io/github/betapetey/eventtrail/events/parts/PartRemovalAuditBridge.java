@@ -18,6 +18,7 @@ import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.events.platform.CreativeSkips;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
+import io.github.betapetey.eventtrail.events.platform.UnverifiedMoves;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -863,6 +864,12 @@ public final class PartRemovalAuditBridge {
                 long taken = item.registryId().equals(body) ? facts.playerGains().getOrDefault(item, 0L) : count;
                 if (taken > 0L) rows.add(new ItemRow(item, taken, false));
             });
+            // Its facades stay pieces of their own; one of which no item was made nobody got.
+            if (cable != null) {
+                unnamed = pieceLine(considered.stream().filter(piece -> facade(piece.slot())
+                        && (piece.item().isEmpty() || !noItemAtAll(explained.kept(), itemType(piece.item().getItem()),
+                                facts.refusedTypes()))).toList(), explained.kept(), rows);
+            }
         } else {
             // No piece at all: a machine taken down whole. One item of its own on the ground is the machine itself.
             String machine = gone && considered.isEmpty() ? facts.ownItemType() : null;
@@ -932,26 +939,41 @@ public final class PartRemovalAuditBridge {
     }
 
     /**
-     * The one cable (AE2) or conduit (Ender IO) a gone block consisted of, when it did not reach the player, else null
-     * (the Owner's words of 12-23: "Alex broke", never "took"; with room in the inventory both). A cable beside a
-     * facade, and a part or facade that was a block's last piece, are not meant: they keep their rows.
+     * The one cable or conduit a gone block consisted of, alone or with nothing but facades on it, when it did not
+     * reach the player, else null (the Owner's words of 12-23: "Alex broke", never "took"; with room in the inventory
+     * both). A facade that was handed over keeps its row, as nothing else names it. A part or facade that was a block's
+     * last piece is not meant, nor a cable beside any other piece or beside one of its own item type.
      */
     static InventoryItemIdentity cableNotReceived(
             List<PartReader.Piece> pieces, Map<InventoryItemIdentity, Long> handedOver,
             Map<InventoryItemIdentity, Long> playerGains, Set<String> refusedTypes) {
-        if (pieces.size() != 1 || pieces.getFirst().item().isEmpty()) return null;
-        if (!cableOrConduit(pieces.getFirst().slot())) return null;
-        InventoryItemIdentity cable = InventoryItemIdentity.of(pieces.getFirst().item());
-        long handed = countOfType(handedOver, cable.registryId());
-        boolean onTheGround = handed > countOfType(playerGains, cable.registryId());
-        // Ender IO creates no item in creative: nobody got one. A refused gain is no such case: the player may have it.
-        boolean noItemAtAll = handed == 0L && !refusedTypes.contains(cable.registryId());
-        return onTheGround || noItemAtAll ? cable : null;
+        List<PartReader.Piece> bare = pieces.stream().filter(piece -> !facade(piece.slot())).toList();
+        if (bare.size() != 1 || bare.getFirst().item().isEmpty()) return null;
+        if (!cableOrConduit(bare.getFirst().slot())) return null;
+        Item type = bare.getFirst().item().getItem();
+        if (pieces.stream().filter(piece -> piece.item().is(type)).count() != 1L) return null;
+        InventoryItemIdentity cable = InventoryItemIdentity.of(bare.getFirst().item());
+        boolean onTheGround = countOfType(handedOver, cable.registryId()) > countOfType(playerGains, cable.registryId());
+        return onTheGround || noItemAtAll(handedOver, cable.registryId(), refusedTypes) ? cable : null;
+    }
+
+    /**
+     * Nothing of this type was handed over: Ender IO creates no item in creative, so nobody got one. A gain that could
+     * not be read (KL-134) is no such case: the player may have it.
+     */
+    private static boolean noItemAtAll(
+            Map<InventoryItemIdentity, Long> handedOver, String type, Set<String> refusedTypes) {
+        return countOfType(handedOver, type) == 0L && !refusedTypes.contains(type);
     }
 
     /** The slot keys the readers give a block's cable and a conduit. */
     static boolean cableOrConduit(String slot) {
         return slot.equals("cable") || slot.startsWith("conduit:") || slot.startsWith("conduit-h:");
+    }
+
+    /** The slot keys the readers give a facade: AE2 one per side, Ender IO and Integrated Dynamics one. */
+    static boolean facade(String slot) {
+        return slot.equals("facade") || slot.startsWith("facade:");
     }
 
     private static long countOfType(Map<InventoryItemIdentity, Long> items, String type) {
@@ -1242,7 +1264,9 @@ public final class PartRemovalAuditBridge {
     /**
      * The rows of one outcome, the break row first: a BLOCK_BREAK row from the before snapshot (proof kind
      * {@code MOD_PIECE_REMOVAL_POST_STATE}) when the block is gone, then one CONTAINER_WITHDRAWAL row per item row,
-     * only when the withdrawals switch is on.
+     * only when the withdrawals switch is on. A row counted from what arrived in the action carries the
+     * {@link UnverifiedMoves} mark: a script can hand over the same item in the same click. A piece line's row is
+     * counted from the pieces that left and carries none.
      */
     static List<AuditRecord> assemble(Outcome outcome, RowContext context, boolean withdrawalsEnabled) {
         if (outcome.kind() == Outcome.Kind.NOTHING) return List.of();
@@ -1278,7 +1302,8 @@ public final class PartRemovalAuditBridge {
                 InventoryTransactionEvidence evidence = new InventoryTransactionEvidence(
                         context.preimage().timestamp(), context.playerId(), context.playerName(), false,
                         sessionId, 1L, TransactionDirection.WITHDRAWAL, item.item(), item.count(), target,
-                        context.providerId(), EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
+                        item.pieceLine() ? context.providerId() : UnverifiedMoves.PROVIDER_ID,
+                        EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
                 rows.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, context.captureFullMetadata()));
             }
         }

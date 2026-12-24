@@ -28,7 +28,7 @@ public final class ItemPickupEvidenceNormalizer {
     public static AuditRecord toAuditRecord(
             CommittedItemPickupEvidence evidence,
             boolean captureFullMetadata) {
-        return toAuditRecord(evidence, captureFullMetadata, false);
+        return toAuditRecord(evidence, captureFullMetadata, "");
     }
 
     /** Adds named presentation for a verified Quark handoff without changing the picked-up subject or evidence. */
@@ -36,21 +36,32 @@ public final class ItemPickupEvidenceNormalizer {
             CommittedItemPickupEvidence evidence,
             boolean captureFullMetadata,
             boolean viaPickarang) {
-        return toAuditRecord(evidence, captureFullMetadata, DisplayNameResolver::stackDisplayName, viaPickarang);
+        return toAuditRecord(evidence, captureFullMetadata, viaPickarang ? PICKARANG_MEANS : "");
+    }
+
+    /**
+     * Adds what took the item and where it went, for example " via Magnet Upgrade (id) into Backpack (id)". Only the
+     * shown text changes, never the picked-up subject or evidence; an empty text adds nothing.
+     */
+    public static AuditRecord toAuditRecord(
+            CommittedItemPickupEvidence evidence,
+            boolean captureFullMetadata,
+            String means) {
+        return toAuditRecord(evidence, captureFullMetadata, DisplayNameResolver::stackDisplayName, means);
     }
 
     static AuditRecord toAuditRecord(
             CommittedItemPickupEvidence evidence,
             boolean captureFullMetadata,
             Function<ItemStack, String> displayNameResolver) {
-        return toAuditRecord(evidence, captureFullMetadata, displayNameResolver, false);
+        return toAuditRecord(evidence, captureFullMetadata, displayNameResolver, "");
     }
 
     private static AuditRecord toAuditRecord(
             CommittedItemPickupEvidence evidence,
             boolean captureFullMetadata,
             Function<ItemStack, String> displayNameResolver,
-            boolean viaPickarang) {
+            String means) {
         Objects.requireNonNull(evidence, "evidence");
         Objects.requireNonNull(displayNameResolver, "displayNameResolver");
         ItemStack stack = evidence.stack();
@@ -70,9 +81,9 @@ public final class ItemPickupEvidenceNormalizer {
             displayName = DisplayNameResolver.unresolvedItemDisplay(itemId.toString());
         }
         String presentation = stack.getCount() + "x " + displayName;
-        if (viaPickarang) {
+        if (!means.isEmpty()) {
             presentation = EventTrailText.boundWithEllipsis(presentation,
-                    EventTrailTextBounds.MAX_AUDIT_DESCRIPTION_CHARS - PICKARANG_MEANS.length()) + PICKARANG_MEANS;
+                    EventTrailTextBounds.MAX_AUDIT_DESCRIPTION_CHARS - means.length()) + means;
         }
         ItemAuditPayload payload = ItemAuditPayload.captured(
                 ItemAuditPayload.Outcome.PICKUP,

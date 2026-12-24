@@ -14,6 +14,7 @@ import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.StringUtil;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -141,6 +142,20 @@ public final class DisplayNameResolver {
             if (!hasText(sibling)) return false;
         }
         return true;
+    }
+
+    /**
+     * An entity's name as the game gives it. Only a name that has no text on the server, so that a raw key would
+     * show, gives way to the name of the entity's kind: Supplementaries' Cannon Boat is named after an item whose
+     * text exists on the player's side only. A name given to this one entity always stays.
+     */
+    public static String entityName(Entity entity) {
+        Component name = entity.getName();
+        if (!hasText(name) && !entity.hasCustomName()) {
+            Component kind = entity.getType().getDescription();
+            if (hasText(kind)) return kind.getString();
+        }
+        return name.getString();
     }
 
     public static String blockDisplayName(Block block) {

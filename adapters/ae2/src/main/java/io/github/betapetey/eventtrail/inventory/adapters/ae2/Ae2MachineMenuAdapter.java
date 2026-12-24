@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import appeng.api.ids.AEComponents;
 import appeng.api.inventories.ISegmentedInventory;
 import appeng.api.inventories.InternalInventory;
 import appeng.api.stacks.AEItemKey;
@@ -237,6 +238,54 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         return Ae2MenuAdapter.fluidsIn(container);
     }
 
+    /**
+     * The proven cells beside the block's own in which AE2 changes an item: a card is written into the storage cell lying
+     * in a Cell Workbench, and a terminal is linked and moved on in the open screen of a Wireless Access Point.
+     */
+    @Override
+    public Optional<OwnCells> ownCells(MenuAdapterContext context) {
+        if (context == null || !(context.menu() instanceof AEBaseMenu menu)) return Optional.empty();
+        List<OwnCells.Cell> cells = new ArrayList<>();
+        for (Slot slot : menu.slots) {
+            boolean beside = menu.getClass() == CellWorkbenchMenu.class
+                    ? slot.getClass() == OptionalRestrictedInputSlot.class
+                    : menu.getClass() == WirelessAccessPointMenu.class && isLinkCell(menu, slot);
+            if (beside) cells.add(new OwnCells.Cell(shownBy(slot), slot.getContainerSlot(), slot::getItem));
+        }
+        return cells.isEmpty() ? Optional.empty() : Optional.of(new OwnCells(cells, null));
+    }
+
+    /** A Wireless Access Point's screen drops what still lies in its two link cells at the player's feet. */
+    @Override
+    public List<ItemStack> handedBackOnClose(MenuAdapterContext context) {
+        if (context == null || context.menu() == null || context.menu().getClass() != WirelessAccessPointMenu.class) {
+            return List.of();
+        }
+        AEBaseMenu menu = (AEBaseMenu) context.menu();
+        List<ItemStack> left = new ArrayList<>();
+        for (Slot slot : menu.slots) {
+            if (isLinkCell(menu, slot) && !slot.getItem().isEmpty()) left.add(slot.getItem().copy());
+        }
+        return left;
+    }
+
+    /** A Cell Workbench writes its filters into the storage cell lying there, as this one part of the cell's data. */
+    @Override
+    public Optional<ItemStack> withoutFilters(MenuAdapterContext context) {
+        if (context == null || context.menu() == null || context.menu().getClass() != CellWorkbenchMenu.class
+                || !(((AEBaseMenu) context.menu()).getTarget() instanceof CellWorkbenchBlockEntity workbench)) {
+            return Optional.empty();
+        }
+        ItemStack cell = workbench.getSubInventory(ISegmentedInventory.CELLS).getStackInSlot(0).copy();
+        cell.remove(AEComponents.STORAGE_CELL_CONFIG_INV);
+        return cell.isEmpty() ? Optional.empty() : Optional.of(cell);
+    }
+
+    private static boolean isLinkCell(AEBaseMenu menu, Slot slot) {
+        SlotSemantic meaning = menu.getSlotSemantic(slot);
+        return meaning == SlotSemantics.MACHINE_INPUT || meaning == SlotSemantics.MACHINE_OUTPUT;
+    }
+
     private static BlockEntity hostBlockEntity(AEBaseMenu menu) {
         Object host = menu.getTarget();
         if (host instanceof BlockEntity blockEntity) return blockEntity;
@@ -460,8 +509,8 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
 
     /**
      * AE2's own Cell Workbench: the one storage cell it holds. Beside it are its filters, which show copies, and the
-     * cells for that storage cell's own cards. Those belong to the item lying there, not to the block, and are read
-     * only as part of it: a card moved there changes the item, so that click is counted and no row is written.
+     * cells for that storage cell's own cards. Those belong to the item lying there, not to the block; a card moved there
+     * changes the item, so the tracker reads them through {@link #ownCells}.
      */
     private static boolean proveWorkbenchCell(AEBaseMenu menu, Object host, List<Owned> owned, List<View> views) {
         if (host.getClass() != CellWorkbenchBlockEntity.class) return false;
@@ -497,7 +546,8 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
 
     /**
      * AE2's own Wireless Access Point: its booster cell. The two cells beside it belong to the open screen, which links
-     * a terminal there and gives back what still lies in them when it closes, so they are never the block's.
+     * a terminal there and gives back what still lies in them when it closes ({@link #handedBackOnClose}), so they are
+     * never the block's own store.
      */
     private static boolean proveBoosterCell(AEBaseMenu menu, Object host, List<View> views) {
         if (host.getClass() != WirelessAccessPointBlockEntity.class) return false;

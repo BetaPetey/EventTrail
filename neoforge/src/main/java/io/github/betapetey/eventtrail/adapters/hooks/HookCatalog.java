@@ -184,6 +184,10 @@ public final class HookCatalog {
                 "create.CreateStorageCallSiteMixin",
                 "create.CreateOrderPackagerMixin",
                 "create.CreateOrderRequestMixin",
+                "create.CreateItemHatchMixin",
+                "create.CreateBracketPutMixin",
+                "create.CreateBracketWrenchMixin",
+                "create.CreateCopycatMixin",
                 "create.CreateToolboxEquipMixin",
                 "create.CreateToolboxDisposeMixin",
                 "create.CreateToolboxDeliveryMixin",
@@ -281,7 +285,10 @@ public final class HookCatalog {
         // F3: Applied Energistics 2 and Refined Storage.
         one(rows, AE2,
                 "Ae2MEStorageMenuMixin",
-                "Ae2StorageHelperMixin");
+                "Ae2StorageHelperMixin",
+                "Ae2TerminalSlotActionMixin",
+                "Ae2CraftingTerminalClearMixin",
+                "Ae2RecipeTransferMixin");
         one(rows, REFINED_STORAGE,
                 "RefinedStorageCraftingGridTargetMixin",
                 "RefinedStorageGridMenuMixin",
@@ -514,6 +521,10 @@ public final class HookCatalog {
                 "mysticalagriculture.InfusionPedestalEjectMixin");
         // Actually Additions: the Traveler's Sack's ground pickup (row actuallyadditions#5).
         one(rows, AdapterKey.ACTUALLYADDITIONS, "actuallyadditions.ActuallyAdditionsSackPickupMixin");
+        // Sophisticated Backpacks: the upgrade and backpack a ground pickup went through (row sophisticatedbackpacks#2).
+        one(rows, AdapterKey.SOPHISTICATED_BACKPACK_PICKUPS,
+                "sophisticated.SophisticatedPickupUpgradeMixin",
+                "sophisticated.SophisticatedMagnetPullMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
             if (byClass.put(row.hookClass(), row) != null) {

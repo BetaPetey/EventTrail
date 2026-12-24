@@ -201,7 +201,10 @@ public enum AdapterKey {
     MEKANISM_BIN(Kind.BRIDGE, "mekanism", "Mekanism Bin"),
     CREATE_ADDITION(Kind.BRIDGE, "createaddition", "Create Crafts & Additions Rolling Mill"),
     /** Draconic Evolution #8: fuel clicks in the reactor's screen. */
-    DRACONIC_REACTOR_FUEL(Kind.BRIDGE, "draconicevolution", "Draconic Evolution reactor fuel");
+    DRACONIC_REACTOR_FUEL(Kind.BRIDGE, "draconicevolution", "Draconic Evolution reactor fuel"),
+    /** Names the upgrade and backpack that took a ground item, and sees a carried magnet's pull. Its own key, so a
+     * changed upgrade class turns off only that, never the backpack menus. */
+    SOPHISTICATED_BACKPACK_PICKUPS(Kind.BRIDGE, "sophisticatedbackpacks", "Sophisticated Backpacks pickups");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

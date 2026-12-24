@@ -235,11 +235,12 @@ public final class NamedMachineStores {
     }
 
     /**
-     * Whether a screen shows at least one listed slot, or is the screen of a drawer block or of a named machine built
-     * from many blocks.
+     * Whether a screen shows at least one listed slot, or is the screen of a drawer block, of a listed SecurityCraft
+     * device or of a named machine built from many blocks.
      */
     public static boolean isListedScreen(AbstractContainerMenu menu) {
-        if (MultiblockMachineStores.isListedMenu(menu) || DrawerScreen.isMenu(menu)) return true;
+        if (MultiblockMachineStores.isListedMenu(menu) || DrawerScreen.isMenu(menu)
+                || SecurityCraftDeviceScreens.isMenu(menu)) return true;
         try {
             for (Slot slot : menu.slots) {
                 if (KNOWN.role(slot) != null || TitaniumMachineStores.shows(slot)) return true;

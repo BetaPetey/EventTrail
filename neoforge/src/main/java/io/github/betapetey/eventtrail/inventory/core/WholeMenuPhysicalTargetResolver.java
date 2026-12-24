@@ -378,6 +378,8 @@ public final class WholeMenuPhysicalTargetResolver {
                 described = FramingTableScreen.describe(menu, playerInventory, owner);
             } else if (DrawerScreen.isMenu(menu)) {
                 described = DrawerScreen.describe(menu, playerInventory, owner);
+            } else if (SecurityCraftDeviceScreens.isMenu(menu)) {
+                described = SecurityCraftDeviceScreens.describe(menu, playerInventory, owner);
             } else {
             boolean poweredFramingSaw = menu.getClass().getName().equals(POWERED_SAW_MENU);
             if (poweredFramingSaw && (level.isClientSide()
@@ -1148,7 +1150,8 @@ public final class WholeMenuPhysicalTargetResolver {
                 && menu.slots.size() <= maximumSlots && menu.slots.size() <= MenuInventoryLimits.MAX_MENU_DESCRIPTORS;
     }
 
-    static String blockKey(Level level, BlockPos pos) {
+    /** The key of one placed block, the same for every way its items are moved, so its rows stand together in a lookup. */
+    public static String blockKey(Level level, BlockPos pos) {
         return level.dimension().location() + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ();
     }
 

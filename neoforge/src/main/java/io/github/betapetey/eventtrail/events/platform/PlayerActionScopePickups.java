@@ -52,6 +52,10 @@ final class PlayerActionScopePickups {
     }
 
     record Credit(UUID entityId, AuditLocation location, ItemStack sample, long count) {
+        /** No item entity was seen: the block's drops went straight into the inventory. */
+        boolean fromBlock() {
+            return NO_ENTITY.equals(entityId);
+        }
     }
 
     @FunctionalInterface

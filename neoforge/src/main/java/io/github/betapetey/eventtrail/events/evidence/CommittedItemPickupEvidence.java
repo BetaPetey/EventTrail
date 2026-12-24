@@ -44,6 +44,8 @@ public record CommittedItemPickupEvidence(
     public enum ProofKind {
         PLAYER_INVENTORY_NET_GAIN,
         SACK_STORAGE_GAIN,
-        SACK_FILTER_DISPOSAL
+        SACK_FILTER_DISPOSAL,
+        /** A mod took exactly this many from the ground item for the player who touched it. */
+        GROUND_LOSS
     }
 }

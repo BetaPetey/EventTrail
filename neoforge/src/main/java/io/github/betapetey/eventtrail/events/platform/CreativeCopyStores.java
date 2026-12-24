@@ -6,6 +6,7 @@ import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
+import net.neoforged.neoforge.common.Tags;
 
 import java.util.List;
 import java.util.Map;
@@ -22,6 +23,8 @@ final class CreativeCopyStores {
     private static final String DISPLAY_STAND = "de.ellpeck.actuallyadditions.mod.blocks.BlockDisplayStand";
     private static final String CUTTING_BOARD = "vectorwing.farmersdelight.common.block.CuttingBoardBlock";
     private static final String SKILLET = "vectorwing.farmersdelight.common.block.SkilletBlock";
+    private static final String COPYCAT_PANEL = "com.simibubi.create.content.decoration.copycat.CopycatPanelBlock";
+    private static final String COPYCAT_STEP = "com.simibubi.create.content.decoration.copycat.CopycatStepBlock";
 
     static final Set<String> BLOCKS = Set.of(
             // Handcrafted 4.0.3, plate and cup sets: setStack keeps one; an empty hand makes it fall out.
@@ -60,6 +63,10 @@ final class CreativeCopyStores {
             "ironfurnaces.blocks.furnaces.other.BlockAllthemodiumFurnace",
             "ironfurnaces.blocks.furnaces.other.BlockUnobtainiumFurnace",
             "ironfurnaces.blocks.furnaces.other.BlockVibraniumFurnace",
+            // Create 6.0.10: heldItem keeps one; a left click gives it back, and so does breaking the block.
+            "com.simibubi.create.content.decoration.placard.PlacardBlock",
+            // Create 6.0.10: consumedItem keeps the block it now looks like; a wrench takes it out again.
+            COPYCAT_PANEL, COPYCAT_STEP,
             // Silent Gear 4.2.1.1: the whole held stack lies on the anvil; the next click makes it fall off.
             "net.silentchaos512.gear.block.stoneanvil.StoneAnvilBlock",
             // Farmer's Delight 1.3.4: as many of the held stack as fit; an empty hand takes them all off.
@@ -99,11 +106,12 @@ final class CreativeCopyStores {
     }
 
     /**
-     * Three mods take an item out in creative and give nothing. Farmer's Delight 1.3.4 empties its Cutting Board and its
+     * Four mods take an item out in creative and give nothing. Farmer's Delight 1.3.4 empties its Cutting Board and its
      * Skillet for an empty hand and drops what was there; the board looks at the main hand, whichever hand clicked, and
      * would cut with a knife in it. The Display Stand (Actually Additions 1.3.26) empties for a
      * hand that holds the same item and never adds to it. The Jar (Supplementaries 4.0.2) gives its cookie to an empty hand
-     * through the game's {@code ItemUtils.createFilledResult}, which gives a creative player nothing he already has.
+     * through the game's {@code ItemUtils.createFilledResult}, which gives a creative player nothing he already has. A
+     * wrench empties both Copycats (Create 6.0.10) and hands the block out in survival only.
      */
     private static boolean givesNothing(ServerPlayer player, Block block, ItemStack held, InventoryItemIdentity item,
                                         Map<InventoryItemIdentity, Long> playerBefore) {
@@ -112,23 +120,24 @@ final class CreativeCopyStores {
             case JAR -> held.isEmpty() && playerBefore.getOrDefault(item, 0L) > 0;
             case CUTTING_BOARD -> held.isEmpty() && player.getMainHandItem().isEmpty();
             case SKILLET -> held.isEmpty();
+            case COPYCAT_PANEL, COPYCAT_STEP -> held.is(Tags.Items.TOOLS_WRENCH);
             default -> false;
         };
     }
 
     /**
      * Whether a block's store lost an item in a creative click while his inventory stayed as it was: with no row, a gap. At
-     * the Jar and the Display Stand always; at any other block only for a right click with an empty hand after which the
-     * store holds nothing more than before. A tool or an ingredient in the hand may use the item up, and an item that turned
-     * into another one was made, not taken.
+     * the Jar, the Display Stand and the two Copycats always; at any other block only for a right click with an empty hand
+     * after which the store holds nothing more than before. A tool or an ingredient in the hand may use the item up, and an
+     * item that turned into another one was made, not taken.
      */
     static boolean lostUnseen(Block block, boolean useOn, ItemStack held, Map<InventoryItemIdentity, Long> storeBefore,
                               Map<InventoryItemIdentity, Long> playerBefore, Map<InventoryItemIdentity, Long> storeAfter,
                               Map<InventoryItemIdentity, Long> playerAfter) {
         if (!playerBefore.equals(playerAfter) || storeBefore.entrySet().stream()
                 .noneMatch(had -> storeAfter.getOrDefault(had.getKey(), 0L) < had.getValue())) return false;
-        String name = block.getClass().getName();
-        return name.equals(DISPLAY_STAND) || name.equals(JAR) || useOn && held.isEmpty() && storeAfter.entrySet().stream()
+        return Set.of(DISPLAY_STAND, JAR, COPYCAT_PANEL, COPYCAT_STEP).contains(block.getClass().getName())
+                || useOn && held.isEmpty() && storeAfter.entrySet().stream()
                 .noneMatch(has -> has.getValue() > storeBefore.getOrDefault(has.getKey(), 0L));
     }
 }

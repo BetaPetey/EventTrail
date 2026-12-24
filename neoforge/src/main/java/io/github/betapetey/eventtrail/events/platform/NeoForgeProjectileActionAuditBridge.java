@@ -62,6 +62,7 @@ public final class NeoForgeProjectileActionAuditBridge {
                 && !context.player.isRemoved()
                 && projectile.level() == context.player.level()
                 && !projectile.isAddedToLevel()
+                && !CommandCreditGuard.active()
                 // GF-LAUNCH P2-K8: an owner set inside a victim's hit-back (a VICTIM frame or a being-hurt entry,
                 // in an attack packet say) is never proven the packet player's own.
                 && !RetaliationScope.hitBackOpen()) {

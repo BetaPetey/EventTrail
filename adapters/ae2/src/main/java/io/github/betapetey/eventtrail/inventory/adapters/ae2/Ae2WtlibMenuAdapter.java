@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.adapters.ae2;
 import appeng.helpers.WirelessTerminalMenuHost;
 import appeng.menu.me.common.MEStorageMenu;
 import appeng.menu.me.items.PatternEncodingTermMenu;
+import appeng.menu.slot.CraftingTermSlot;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
@@ -12,6 +13,7 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuAccessTarget;
 import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.Map;
@@ -89,6 +91,16 @@ public final class Ae2WtlibMenuAdapter implements MenuTransactionAdapter {
     @Override
     public Map<Object, Long> containedFluids(ItemStack container) {
         return Ae2MenuAdapter.fluidsIn(container);
+    }
+
+    @Override
+    public Optional<OwnCells> ownCells(MenuAdapterContext context) {
+        return match(context) == AdapterMatch.SUPPORTED ? Ae2MenuAdapter.terminalCells((MEStorageMenu) context.menu()) : Optional.empty();
+    }
+
+    @Override
+    public boolean isWorldGridCraftOutput(MenuAdapterContext context, int menuSlotIndex, Slot slot) {
+        return slot instanceof CraftingTermSlot && match(context) == AdapterMatch.SUPPORTED;
     }
 
     @Override

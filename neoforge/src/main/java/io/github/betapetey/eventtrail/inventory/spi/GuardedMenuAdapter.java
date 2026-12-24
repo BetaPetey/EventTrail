@@ -549,6 +549,16 @@ public final class GuardedMenuAdapter implements MenuTransactionAdapter {
         return guarded("menu ownCells", delegate -> delegate.ownCells(context), Optional.empty());
     }
 
+    @Override
+    public List<ItemStack> handedBackOnClose(MenuAdapterContext context) {
+        return guarded("menu handedBackOnClose", delegate -> delegate.handedBackOnClose(context), List.of());
+    }
+
+    @Override
+    public Optional<ItemStack> withoutFilters(MenuAdapterContext context) {
+        return guarded("menu withoutFilters", delegate -> delegate.withoutFilters(context), Optional.empty());
+    }
+
     private <T> T guarded(String site, Function<MenuTransactionAdapter, T> work, T skipped) {
         Built current = built;
         if (current == null || switchedOff()) return skipped;

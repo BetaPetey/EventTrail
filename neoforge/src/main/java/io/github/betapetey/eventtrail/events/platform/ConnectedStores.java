@@ -56,6 +56,7 @@ final class ConnectedStores {
     private int upgrade = -1;
     private boolean tooMany;
     private boolean incomplete;
+    private boolean leftOver;
 
     private ConnectedStores(Inventory inventory) {
         for (int slot = 0; slot < DirectStoreActions.PLAYER_SLOTS; slot++) {
@@ -191,6 +192,95 @@ final class ConnectedStores {
         }
         if (!fits) return changed ? List.of() : null;
         return Arrays.stream(puts).filter(put -> put != null).toList();
+    }
+
+    /**
+     * The same for a click that a listener cancelled, or in which one moved items before the controller's own use: a script
+     * that charges a fee does. Here a put is only what the blocks show, kind by kind: what arrived where, and never more
+     * than left the player after that use began ({@code atUse}). A barrel may turn nuggets into the very ingot that was the
+     * fee. When the use never began ({@code atUse} is null), what arrived counts only if nothing of another kind moved,
+     * or as an upgrade in its own place. A kind of which a part is missing counts nowhere, and none does when a block that
+     * may turn items into others changed. For anything beyond that, see {@link #leftOver}. Null when no block shows a thing
+     * and none can have taken items without a trace.
+     */
+    List<Put> arrived(Level level, List<Transfer> moved, Map<InventoryItemIdentity, Long> before,
+                      Map<InventoryItemIdentity, Long> atUse, boolean otherJoined) {
+        boolean allPut = !moved.isEmpty()
+                && moved.stream().allMatch(transfer -> transfer.direction() == TransactionDirection.DEPOSIT);
+        if (tooMany) return allPut ? List.of() : null;
+        var saved = new DirectStoreSources.Saved[stores.size()];
+        List<long[]> now = new ArrayList<>(stores.size());
+        List<long[]> shown = new ArrayList<>(stores.size());
+        List<DirectStoreSources.Upgrades> upgradesNow = new ArrayList<>(stores.size());
+        boolean trace = false;
+        boolean converted = false;
+        for (Store store : stores) {
+            IItemHandler handler = level.hasChunkAt(store.position()) && !store.holder().isRemoved()
+                    && level.getBlockEntity(store.position()) == store.holder()
+                    ? handler(level, store.position(), store.holder()) : null;
+            shown.add(new long[kinds.size()]);
+            // A block that cannot be read any more shows no arrival.
+            now.add(handler == null ? store.held() : held(handler, shown.getLast()));
+            upgradesNow.add(handler == null ? new DirectStoreSources.Upgrades(store.upgrades(), false)
+                    : upgrades(level, store.holder()));
+            boolean itemsChanged = !Arrays.equals(store.held(), now.getLast());
+            trace |= handler == null || itemsChanged || store.upgrades() != upgradesNow.getLast().count();
+            // It may have made any of the kinds itself, while another block swallowed what the player put in. An upgrade that
+            // went into its own place makes no item: Sophisticated Storage cancels its own sneak-click with one.
+            converted |= itemsChanged && saved(level, saved, now.size() - 1).converts();
+        }
+        Put[] puts = new Put[stores.size()];
+        boolean onlyPuts = true;
+        for (Transfer transfer : moved) {
+            onlyPuts &= left(transfer, fee(transfer, before, atUse)) >= 0 || atUse == null;
+        }
+        // As many put in as a script had given: in the end the player has what they had, and nothing seems to have moved.
+        leftOver = atUse != null && atUse.entrySet().stream().anyMatch(
+                held -> held.getValue() > before.getOrDefault(held.getKey(), 0L)
+                        && moved.stream().noneMatch(transfer -> transfer.item().equals(held.getKey())));
+        for (Transfer transfer : moved) {
+            int kind = kind(transfer.item());
+            long fee = fee(transfer, before, atUse);
+            long rest = left(transfer, fee);
+            boolean clear = kind >= 0 && onlyPuts;
+            for (int i = 0; i < puts.length && clear; i++) {
+                long gained = now.get(i)[kind] - stores.get(i).held()[kind];
+                long upgraded = kind == upgrade ? upgradesNow.get(i).count() - stores.get(i).upgrades() : 0;
+                clear = gained >= 0 && upgraded >= 0 && (gained == 0 || atUse != null || moved.size() == 1);
+                rest -= gained + upgraded;
+            }
+            // More arrived than left the player, or a block lost some: nothing says whose they are.
+            clear &= rest >= 0;
+            leftOver |= !clear || converted || rest > 0 || fee != 0;
+            for (int i = 0; i < puts.length && clear; i++) {
+                Store store = stores.get(i);
+                trace |= rest + fee > 0 && !otherJoined && now.get(i)[kind] != 0 && saved(level, saved, i).swallows();
+                long gained = now.get(i)[kind] - store.held()[kind];
+                long upgraded = kind == upgrade ? upgradesNow.get(i).count() - store.upgrades() : 0;
+                if (rest > 0 || converted || gained + upgraded == 0) continue;
+                if (puts[i] == null) puts[i] = new Put(store.position(), store.holder(), new ArrayList<>(), new ArrayList<>());
+                boolean own = (upgraded == 0 || !upgradesNow.get(i).shared()) && (gained == 0
+                        || saved(level, saved, i).holds(kinds.get(kind).getItem(), shown.get(i)[kind]));
+                (own ? puts[i].own() : puts[i].marked()).add(
+                        new Transfer(TransactionDirection.DEPOSIT, transfer.item(), gained + upgraded));
+            }
+        }
+        return trace ? Arrays.stream(puts).filter(put -> put != null).toList() : null;
+    }
+
+    /** What a script took before the controller's own use began; less than nothing if it gave some. */
+    private static long fee(Transfer transfer, Map<InventoryItemIdentity, Long> before, Map<InventoryItemIdentity, Long> atUse) {
+        return atUse == null ? 0 : before.getOrDefault(transfer.item(), 0L) - atUse.getOrDefault(transfer.item(), 0L);
+    }
+
+    /** What left the player after that; less than nothing if some reached the player. */
+    private static long left(Transfer transfer, long fee) {
+        return (transfer.direction() == TransactionDirection.DEPOSIT ? transfer.quantity() : -transfer.quantity()) - fee;
+    }
+
+    /** Whether {@link #arrived} found items that left or reached the player and that no block accounts for. */
+    boolean leftOver() {
+        return leftOver;
     }
 
     /**

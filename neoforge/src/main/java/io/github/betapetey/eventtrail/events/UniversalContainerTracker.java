@@ -63,6 +63,7 @@ import io.github.betapetey.eventtrail.events.platform.DirectStoreActions;
 import io.github.betapetey.eventtrail.events.platform.LecternTakes;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
+import io.github.betapetey.eventtrail.events.platform.UnverifiedMoves;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
 import io.github.betapetey.eventtrail.inventory.spi.AdapterMatch;
@@ -607,7 +608,15 @@ public final class UniversalContainerTracker {
     /** Whether the device still holds exactly what it held before this packet. */
     private static boolean deviceUnmoved(ActionToken packet, Session session) {
         return session.physicalBacking.capture()
-                .filter(now -> now.slots().equals(packet.before.device().slots())).isPresent();
+                .filter(now -> now.slots().equals(packet.before.device().slots())).isPresent()
+                && (packet.besideBefore == null || besideUnmoved(packet, session));
+    }
+
+    /** Whether the cells beside the block's own store still hold as many of each kind as before this packet. */
+    private static boolean besideUnmoved(ActionToken packet, Session session) {
+        BesideCells now = packet.besideBefore == null ? null : besideCells(packet.player, session);
+        return now != null && packet.besideBefore.cells().sameAs(now.cells())
+                && packet.besideBefore.kinds().equals(now.kinds());
     }
 
     /** The press {@code player}'s packet may be, in the machine screen open for that player now, or null. */
@@ -778,7 +787,7 @@ public final class UniversalContainerTracker {
 
         String label;
         try {
-            label = event.getTarget().getName().getString();
+            label = DisplayNameResolver.entityName(event.getTarget());
         } catch (Throwable ignored) {
             label = null;
         }
@@ -802,7 +811,7 @@ public final class UniversalContainerTracker {
 
         String label;
         try {
-            label = event.getTarget().getName().getString();
+            label = DisplayNameResolver.entityName(event.getTarget());
         } catch (Throwable ignored) {
             label = null;
         }
@@ -2062,9 +2071,45 @@ public final class UniversalContainerTracker {
         try {
             captureRobitInputClose(player);
             heldTakeBeforeForcedClose(player, PRODUCTION_FORCED_CLOSE_IO);
+            handedBackBeforeClose(player);
         } catch (Throwable failure) {
             entryFailed("forced close", player, failure);
         }
+    }
+
+    /**
+     * Every close of the open screen comes through here before the screen gives anything back. What still lies in cells
+     * that only this player's screen has then leaves the block for the player: one take of each stack, as it is now.
+     */
+    private static void handedBackBeforeClose(ServerPlayer player) {
+        Session session = player == null ? null : SESSIONS.get(player.getUUID());
+        if (session == null || session.handedBack || !session.isAe2Machine() || !trackedActorType(player)
+                || !isExactMenuIdentity(session.menu, player.containerMenu)
+                || OptionalMenuAdapterLoader.isRuntimeAdapterDisabled(session.adapter.adapterId())) return;
+        List<ItemStack> left;
+        try {
+            left = session.adapter.handedBackOnClose(new MenuAdapterContext(session.menu, player, false));
+        } catch (RuntimeException | LinkageError failure) {
+            adapterFailed(session.adapter, SITE_ACTION_CAPTURE, failure);
+            return;
+        }
+        if (left.isEmpty()) return;
+        // A death, a disconnect and a dimension change close the screen twice; the first one is this take.
+        session.handedBack = true;
+        Optional<ContainerTarget> target = currentPhysicalTarget(player, session)
+                .or(() -> lostStoreOfTheHeldTake(player, session));
+        // A mod's own packet can open another screen (a key for a backpack); it proves nothing about what it moved first.
+        ActionToken packet = session.screenPacket;
+        if (session.actionInProgress && (packet == null || !besideUnmoved(packet, session)) || target.isEmpty()) {
+            reportUnattributableAction(session.adapter, "handed back on close");
+            return;
+        }
+        if (!EventTrailManager.getInstance().admitCapture()) return;
+        long sequence = session.nextActionSequence();
+        publishTransfers(player, left.stream().map(stack -> physicalTransferEvidence(player, session, sequence,
+                new PhysicalInventoryRoleResolver.RoleTransfer(TransactionDirection.WITHDRAWAL,
+                        InventoryItemIdentity.of(stack), stack.getCount(), InventorySlotRole.STORAGE),
+                target.orElseThrow())).toList());
     }
 
     /** What {@link #heldTakeBeforeForcedClose} did; a refusal names the failed check. */
@@ -2320,7 +2365,7 @@ public final class UniversalContainerTracker {
             }
             if (token.clickType != ClickType.THROW || index < 0 || index >= session.menu.slots.size()
                     || !token.clickedRole.isRealDeviceCustody() && token.resultProbe == null
-                            && token.clickedRole != InventorySlotRole.PLAYER
+                            && token.clickedRole != InventorySlotRole.PLAYER && token.besideBefore == null
                     || session.isAdapterEntityMenu() || token.isCannonBoatThrow()) return null;
             ItemStack shown = session.menu.slots.get(index).getItem();
             return shown.isEmpty() ? null : new ThrowClick(player, shown.copy());
@@ -2500,7 +2545,7 @@ public final class UniversalContainerTracker {
             List<GuessedOutput> guessedOutputs =
                     probeGuessedOutputs(player, session, clickedSlotIndex, clickType, clickedRole);
             MenuResultProbe resultProbe = clickType == ClickType.THROW && session.isAdapterEntityMenu() ? null
-                    : probeMenuResult(player, session, clickedSlotIndex, clickType, clickedRole);
+                    : probeMenuResult(player, session, clickedSlotIndex, button, clickType, clickedRole);
             var stackTransition = session.adapter.captureStackTransition(
                     new MenuAdapterContext(menu, player, false), clickedSlotIndex, clickType);
             Map<InventoryItemIdentity, Long> filterCells = filterCells(session);
@@ -2542,6 +2587,10 @@ public final class UniversalContainerTracker {
                     chestCommand,
                     creativeDrag);
             session.creativeChestDrag = creativeDrag;
+            if (session.isAe2Machine()) {
+                token.besideBefore = besideCells(player, session);
+                token.withoutFiltersBefore = withoutFilters(player, session);
+            }
             return token;
         } catch (RuntimeException | LinkageError failure) {
             endActionOrSession(player, session, adapterFailures, "pre-action");
@@ -2706,7 +2755,8 @@ public final class UniversalContainerTracker {
         }
     }
 
-    private record MenuResultProbe(WorldGridCraft.Probe result, Optional<BooleanSupplier> repairCommit) {}
+    /** {@code given}: how many of the shown items the game gives at an ordinary click of this kind. */
+    private record MenuResultProbe(WorldGridCraft.Probe result, Optional<BooleanSupplier> repairCommit, long given) {}
 
     /** An output cell of the general block route before a click: what it held and which items it accepted. */
     private record GuessedOutput(Slot slot, ItemStack held, Set<InventoryItemIdentity> accepted) {
@@ -2792,7 +2842,7 @@ public final class UniversalContainerTracker {
     }
 
     private static MenuResultProbe probeMenuResult(
-            ServerPlayer player, Session session, int clickedSlotIndex, ClickType clickType,
+            ServerPlayer player, Session session, int clickedSlotIndex, int button, ClickType clickType,
             InventorySlotRole clickedRole) {
         try {
             if (clickedRole != InventorySlotRole.CRAFTING_OUTPUT
@@ -2816,8 +2866,12 @@ public final class UniversalContainerTracker {
             } catch (IllegalArgumentException unidentified) {
                 return null; // no audit identity, so no transfer of it can be proven: nothing to probe
             }
+            // A right click takes half of a Framing Table's cell. Every other table gives all that it shows.
+            boolean half = FramingTableScreen.isMenu(session.menu) && clickType == ClickType.PICKUP && button == 1
+                    && session.menu.getCarried().isEmpty();
             return new MenuResultProbe(
-                    new WorldGridCraft.Probe(item, stack.getCount(), clickType != ClickType.QUICK_MOVE), repair);
+                    new WorldGridCraft.Probe(item, stack.getCount(), clickType != ClickType.QUICK_MOVE), repair,
+                    half ? (stack.getCount() + 1) / 2 : stack.getCount());
         } catch (RuntimeException | LinkageError failure) {
             adapterFailed(session.adapter, SITE_ACTION_ROLE, failure);
             return null;
@@ -3221,7 +3275,7 @@ public final class UniversalContainerTracker {
                                 transfer.item(),
                                 transfer.quantity(),
                                 transfer.target() != null ? transfer.target() : token.authoritativeTarget,
-                                session.adapter.adapterId(),
+                                OwnCellsClick.provider(token.ownCells, transfer, session.adapter.adapterId()),
                                 EvidenceKind.AUTHORITATIVE_MOD_OPERATION,
                                 InventorySlotRole.STORAGE);
                         action.add(evidence);
@@ -3289,7 +3343,9 @@ public final class UniversalContainerTracker {
                     return;
                 }
 
-                if (settledPour(player, session, token, after, currentTarget.orElseThrow(), adapterFailures)
+                if (settledChangedItem(player, session, token, throwClick, after, currentTarget.orElseThrow(), adapterFailures)
+                        || settledPour(player, session, token, after, currentTarget.orElseThrow(), adapterFailures)
+                        || settledFilterPacket(player, session, token, after, adapterFailures)
                         || settledUnmovedPacket(
                                 player, session, token, after, currentTarget.orElseThrow(), adapterFailures)) {
                     return;
@@ -3459,8 +3515,9 @@ public final class UniversalContainerTracker {
                     // The player and the cursor hold what they held, so a take held on the cursor stays as it is.
                     var transfer = new PhysicalInventoryRoleResolver.RoleTransfer(TransactionDirection.DEPOSIT,
                             token.resultProbe.result().result(), kept.getAsLong(), InventorySlotRole.STORAGE);
-                    publishTransfers(player, List.of(physicalTransferEvidence(
-                            player, session, token.actionSequence, transfer, currentTarget.orElseThrow())));
+                    // A script can add to the table what the craft lost there: the count is not sure.
+                    publishTransfers(player, List.of(UnverifiedMoves.marked(physicalTransferEvidence(
+                            player, session, token.actionSequence, transfer, currentTarget.orElseThrow()))));
                     return;
                 }
                 boolean cookingPotCommand = WholeMenuPhysicalTargetResolver.isCookingPotMenu(menu)
@@ -3511,7 +3568,7 @@ public final class UniversalContainerTracker {
                             session.cursorRoleEscrow = priorRoleEscrow;
                             session.robitCraftedCursorQuantity = creditedCursorQuantity;
                             session.lastPlayerTotals = after.custody().player();
-                            publishTransfers(player, List.of(physicalTransferEvidence(
+                            publishTransfers(player, List.of(craftTakeEvidence(token,
                                     player, session, token.actionSequence, transfer, currentTarget.orElseThrow())));
                             return;
                         }
@@ -3734,13 +3791,7 @@ public final class UniversalContainerTracker {
         Map<Object, Long> now = machineFluids(player, session);
         if (now == null || now.equals(token.fluidsBefore)) return false;
 
-        Map<InventoryItemIdentity, Long> changed = new HashMap<>();
-        after.custody().player().forEach((item, count) -> changed.merge(item, count, Long::sum));
-        after.custody().cursor().forEach((item, count) -> changed.merge(item, count, Long::sum));
-        token.tossed.forEach(stack -> add(changed, stack));
-        token.before.custody().player().forEach((item, count) -> changed.merge(item, -count, Long::sum));
-        token.before.custody().cursor().forEach((item, count) -> changed.merge(item, -count, Long::sum));
-        changed.values().removeIf(count -> count == 0L);
+        Map<InventoryItemIdentity, Long> changed = playerChange(token, after, Optional.empty());
         Map<Object, Long> gained = new HashMap<>(now);
         token.fluidsBefore.forEach((fluid, amount) -> gained.merge(fluid, -amount, Long::sum));
 
@@ -3771,6 +3822,102 @@ public final class UniversalContainerTracker {
         }
         moves.addAll(pourMoves(changed));
         publishTransfers(player, moves.stream()
+                .map(move -> physicalTransferEvidence(player, session, token.actionSequence, move, target)).toList());
+        return true;
+    }
+
+    /** What the player gained and lost in this action, the thrown stacks included: those went through the player's hands. */
+    private static Map<InventoryItemIdentity, Long> playerChange(
+            ActionToken token, CapturedActionState after, Optional<ItemStack> thrown) {
+        Map<InventoryItemIdentity, Long> changed = new HashMap<>();
+        after.custody().player().forEach((item, count) -> changed.merge(item, count, Long::sum));
+        after.custody().cursor().forEach((item, count) -> changed.merge(item, count, Long::sum));
+        token.tossed.forEach(stack -> add(changed, stack));
+        thrown.ifPresent(stack -> add(changed, stack));
+        token.before.custody().player().forEach((item, count) -> changed.merge(item, -count, Long::sum));
+        token.before.custody().cursor().forEach((item, count) -> changed.merge(item, -count, Long::sum));
+        changed.values().removeIf(count -> count == 0L);
+        return changed;
+    }
+
+    /** A physical screen's cells beside the block's own store, and how many of each kind of item lie in them. */
+    private record BesideCells(MenuTransactionAdapter.OwnCells cells, Map<Item, Long> kinds) {}
+
+    private static Map<Item, Long> kinds(Map<InventoryItemIdentity, Long> items) {
+        Map<Item, Long> kinds = new HashMap<>();
+        items.forEach((item, count) -> kinds.merge(item.stackWithCount(1).getItem(), count, Long::sum));
+        return kinds;
+    }
+
+    /** Null for a screen without such cells, and when they could not be read (counted). */
+    private static BesideCells besideCells(ServerPlayer player, Session session) {
+        try {
+            var cells = session.adapter.ownCells(new MenuAdapterContext(session.menu, player, false));
+            if (cells.isEmpty()) return null;
+            Map<Item, Long> kinds = new HashMap<>();
+            for (var cell : cells.orElseThrow().cells()) {
+                ItemStack lies = cell.read();
+                if (!lies.isEmpty()) kinds.merge(lies.getItem(), (long) lies.getCount(), Long::sum);
+            }
+            return new BesideCells(cells.orElseThrow(), kinds);
+        } catch (RuntimeException | LinkageError failure) {
+            adapterFailed(session.adapter, SITE_ACTION_CAPTURE, failure);
+            return null;
+        }
+    }
+
+    /**
+     * An item that the screen changes as it is laid down or picked up: AE2 writes a card and kept filters into the
+     * storage cell in a Cell Workbench, and links a terminal in a Wireless Access Point. The block then never holds the
+     * exact item that left the hand, so the exact comparison refuses the click. Here the two sides are compared by kind
+     * of item, only to find that they balance; each row carries the exact item that left or reached the player. Two
+     * different items of one kind could stand for each other, so such a click writes nothing and is counted, and so is
+     * one with a command in it. Returns whether the action is settled; every other click goes on to the usual rules.
+     *
+     * <p>A filter set at a Cell Workbench is written into the storage cell lying there too. The player and the block hold
+     * as many of each item as before, so nothing moved, and what is on the cursor stays known for the next click.</p>
+     */
+    private static boolean settledChangedItem(ServerPlayer player, Session session, ActionToken token,
+            ThrowClick throwClick, CapturedActionState after, ContainerTarget target, long adapterFailures) {
+        BesideCells before = token.besideBefore;
+        if (before != null && token.clickedRole == InventorySlotRole.GHOST_FILTER
+                && playerChange(token, after, Optional.empty()).isEmpty()
+                && kinds(token.before.custody().device()).equals(kinds(after.custody().device()))) {
+            markHeldTakeIfCommandRan(session, token);
+            return true;
+        }
+        if (before == null || session.cursorEscrow.isPresent() || session.cursorRoleEscrow.isPresent()) return false;
+        // These clicks move only the clicked cell's item, and the player's own cell is none of the screen's.
+        boolean ownCell = token.clickedRole == InventorySlotRole.PLAYER && token.clickType != ClickType.QUICK_MOVE
+                && token.clickType != ClickType.PICKUP_ALL;
+        Optional<ItemStack> thrown = throwClick == null ? Optional.empty() : throwClick.onlyToss();
+        if (ownCell || throwClick != null && !throwClick.tossed.isEmpty() && thrown.isEmpty()) return false;
+
+        Map<InventoryItemIdentity, Long> changed = playerChange(token, after, thrown);
+        Map<InventoryItemIdentity, Long> exact = new HashMap<>(changed);
+        after.custody().device().forEach((item, count) -> exact.merge(item, count, Long::sum));
+        token.before.custody().device().forEach((item, count) -> exact.merge(item, -count, Long::sum));
+        BesideCells now = besideCells(player, session);
+        if (changed.isEmpty() || exact.values().stream().allMatch(count -> count == 0L)
+                || now == null || !before.cells().sameAs(now.cells())) return false;
+
+        Map<Item, Long> kinds = kinds(exact);
+        if (!kinds.values().stream().allMatch(count -> count == 0L)) {
+            // A storage cell that goes in shows its own cards with it, so the block's store is asked alone first.
+            now.kinds().forEach((item, count) -> kinds.merge(item, count, Long::sum));
+            before.kinds().forEach((item, count) -> kinds.merge(item, -count, Long::sum));
+            if (!kinds.values().stream().allMatch(count -> count == 0L)) return false;
+        }
+        long items = changed.keySet().stream().map(item -> item.stackWithCount(1).getItem()).distinct().count();
+        if (items != changed.size() || token.commandDuringAction() || adapterFailedSince(adapterFailures)) {
+            discardUnattributableAction(session);
+            reportUnattributableAction(session.adapter, "item changed by its own screen");
+            return true;
+        }
+        session.lastPlayerTotals = after.custody().player();
+        session.lastCursorTotals = after.custody().cursor();
+        session.lastClickTarget = target;
+        publishTransfers(player, pourMoves(changed).stream()
                 .map(move -> physicalTransferEvidence(player, session, token.actionSequence, move, target)).toList());
         return true;
     }
@@ -3818,6 +3965,34 @@ public final class UniversalContainerTracker {
                 : Optional.of(new PhysicalInventoryActionCorrelator.CursorEscrow(item, held));
         session.cursorRoleEscrow = held == 0L ? Optional.empty()
                 : Optional.of(new PhysicalInventoryRoleResolver.RoleEscrow(item, held, role));
+    }
+
+    /** Null for a screen that writes no filters into an item lying there, and when it could not be read (counted). */
+    private static ItemStack withoutFilters(ServerPlayer player, Session session) {
+        try {
+            return session.adapter.withoutFilters(new MenuAdapterContext(session.menu, player, false)).orElse(null);
+        } catch (RuntimeException | LinkageError failure) {
+            adapterFailed(session.adapter, SITE_ACTION_CAPTURE, failure);
+            return null;
+        }
+    }
+
+    /**
+     * AE2's screen sends a click on a filter, and its buttons that fill or clear the filters, as a packet that names no
+     * slot. At a Cell Workbench the filters are written into the storage cell lying there, so the block no longer holds
+     * the exact item it held. Nothing moved only if the inventory and the cursor each hold exactly what they held, and
+     * the cell is the same one apart from its filters, with its cards in it. Then what is on the cursor stays known, a
+     * take from this machine included. A command in the packet, a failed read, or anything else that changed leaves it
+     * to the usual refusals.
+     */
+    private static boolean settledFilterPacket(ServerPlayer player, Session session, ActionToken token,
+            CapturedActionState after, long adapterFailures) {
+        ItemStack before = token.withoutFiltersBefore;
+        if (session.screenPacket != token || before == null || token.commandDuringAction()
+                || !token.before.custody().player().equals(after.custody().player())
+                || !token.before.custody().cursor().equals(after.custody().cursor())) return false;
+        ItemStack now = withoutFilters(player, session);
+        return now != null && ItemStack.matches(before, now) && !adapterFailedSince(adapterFailures);
     }
 
     /**
@@ -5422,6 +5597,21 @@ public final class UniversalContainerTracker {
                 transfer.role());
     }
 
+    /**
+     * The take of a finished craft. A shift-click can craft several times, so its count is what the player gained, and a
+     * script that hands over the same item in that click is counted with it: that take carries the
+     * {@link UnverifiedMoves} mark. At any other click more than the shown stack is refused, and any other count than the
+     * game gives at this click means that a script gave or took some, and is marked too. A repair counts exactly, and a
+     * throw is seen itself.
+     */
+    private static InventoryTransactionEvidence craftTakeEvidence(ActionToken token, ServerPlayer player,
+            Session session, long actionSequence, PhysicalInventoryRoleResolver.RoleTransfer transfer, ContainerTarget target) {
+        var take = physicalTransferEvidence(player, session, actionSequence, transfer, target);
+        MenuResultProbe craft = token.resultProbe;
+        if (craft.repairCommit().isPresent() || token.clickType == ClickType.THROW) return take;
+        return craft.result().singleTake() && take.quantity() == craft.given() ? take : UnverifiedMoves.marked(take);
+    }
+
     public enum RobitDropRoute { THROW, CRAFT_SPILL, GRID_CLOSE }
 
     /** Captures the already admitted Robit and the bounded source of this native toss. */
@@ -5447,14 +5637,14 @@ public final class UniversalContainerTracker {
             if (!slot.mayPickup(player) || slot.getItem().isEmpty()) return Optional.empty();
             if (role == InventorySlotRole.CRAFTING_OUTPUT) {
                 if (!menu.getCarried().isEmpty()) return Optional.empty();
-                result = probeMenuResult(player, session, index, ClickType.THROW, role);
+                result = probeMenuResult(player, session, index, button, ClickType.THROW, role);
                 if (result == null) return Optional.empty();
             } else {
                 source = slot.getItem().copy();
                 expectedCount = button == 0 ? 1 : source.getCount();
             }
         } else if (route == RobitDropRoute.CRAFT_SPILL) {
-            result = probeMenuResult(player, session, index, ClickType.QUICK_MOVE, session.ownedSlotRole(index));
+            result = probeMenuResult(player, session, index, button, ClickType.QUICK_MOVE, session.ownedSlotRole(index));
             if (result == null || result.repairCommit().isPresent()) return Optional.empty();
         }
 
@@ -5837,7 +6027,7 @@ public final class UniversalContainerTracker {
         if (uuid == null || level.getEntity(uuid) != vehicle) return null;
         String label;
         try {
-            label = vehicle.getName().getString();
+            label = DisplayNameResolver.entityName(vehicle);
         } catch (Throwable ignored) {
             label = null;
         }
@@ -7735,6 +7925,10 @@ public final class UniversalContainerTracker {
         private final Set<InventorySlotRole> beforeExtractableRoles;
         /** For a screen's own packet: what the machine held besides items, and what the packet threw out. */
         private Map<Object, Long> fluidsBefore;
+        /** For a screen that changes items as they are laid down: its cells beside the block's own before the action. */
+        private BesideCells besideBefore;
+        /** The storage cell in a Cell Workbench before the action, as it would be without its filters. */
+        private ItemStack withoutFiltersBefore;
         /** For an exact action: set by the first fluid its storage was asked about. */
         private Pour pour;
         /** For an exact action: the screen's own cells and the player's items before it. */
@@ -8008,6 +8202,8 @@ public final class UniversalContainerTracker {
         private boolean cursorProvenanceLost;
         /** A command ran inside a click that built up the held take. Dropping it outside the window writes no row. */
         private boolean heldTakeCommandTainted;
+        /** What this screen's own cells still held is written as taken; a death and a disconnect close it twice. */
+        private boolean handedBack;
         /** Set only while a click that throws items runs. */
         private ThrowClick throwClick;
         /**

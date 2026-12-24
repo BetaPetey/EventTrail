@@ -38,6 +38,7 @@ public final class ForcedCloseDropAuditSession {
     private final long timestamp;
     private final ActorProvenance actor;
     private final ResourceLocation inputDimension;
+    private final boolean openedInCommand;
     private final Deque<Candidate> openCandidates = new ArrayDeque<>();
     private final List<CommittedItemDropEvidence> committed = new ArrayList<>();
 
@@ -50,6 +51,16 @@ public final class ForcedCloseDropAuditSession {
             long timestamp,
             ActorProvenance actor,
             ResourceLocation inputDimension) {
+        this(timestamp, actor, inputDimension, false);
+    }
+
+    /** {@code openedInCommand}: a command was already running as the window opened. */
+    public ForcedCloseDropAuditSession(
+            long timestamp,
+            ActorProvenance actor,
+            ResourceLocation inputDimension,
+            boolean openedInCommand) {
+        this.openedInCommand = openedInCommand;
         if (timestamp < 0L) {
             throw new IllegalArgumentException("timestamp must not be negative");
         }
@@ -67,6 +78,10 @@ public final class ForcedCloseDropAuditSession {
 
     public ResourceLocation inputDimension() {
         return inputDimension;
+    }
+
+    public boolean openedInCommand() {
+        return openedInCommand;
     }
 
     /**

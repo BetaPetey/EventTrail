@@ -32,6 +32,22 @@ abstract class SupplementariesQuiverPickupMixin {
                 source, player, arrows);
     }
 
+    /**
+     * A shot arrow that stuck in a block. The mod offers it to the Quiver at the head of the game's own touch and ends
+     * the touch if the Quiver took it, so the game's arrow pickup ({@code ArrowPickupMixin}) never sees the same arrow.
+     */
+    @WrapOperation(method = "onArrowPickup(Lnet/minecraft/world/entity/projectile/AbstractArrow;"
+            + "Lnet/minecraft/world/entity/player/Player;Ljava/util/function/Supplier;)Z", at = @At(value = "INVOKE",
+            target = "Lnet/mehvahdjukaar/supplementaries/common/events/ServerEvents;" + TAKE_ARROW),
+            require = 0, expect = 0)
+    @HookSite(require = 1, expect = 1, allow = 1)
+    private static boolean eventtrail$shotQuiver(Entity source, Player player, ItemStack arrows,
+            Operation<Boolean> original) {
+        return HookGuard.wrap(AdapterKey.SUPPLEMENTARIES, "hook:SupplementariesQuiverPickupMixin.shotQuiver",
+                original, once -> SupplementariesPickupAuditBridge.quiverPickup(source, player, arrows, once::call),
+                source, player, arrows);
+    }
+
     @WrapOperation(method = TAKE_ARROW, at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/item/ItemStack;setCount(I)V"), require = 0, expect = 0)
     @HookSite(require = 1, expect = 1, allow = 1)
