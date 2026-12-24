@@ -1,9 +1,12 @@
 package io.github.betapetey.eventtrail.inventory.core;
 
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ContainerLevelAccess;
+import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.inventory.ResultSlot;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.inventory.TransientCraftingContainer;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
@@ -193,18 +196,41 @@ public final class NamedMachineStores {
         return menu.getClass().getName().equals(IE_CRAFTING_TABLE);
     }
 
-    /** Vanilla's grid at the one named block that puts its own list into it. */
-    static boolean isGridOfAKeptList(Object store, Object owner) {
-        return store.getClass() == TransientCraftingContainer.class && owner != null
-                && owner.getClass().getName().equals(IE_CRAFTING_BLOCK);
+    /** Vanilla's grid, at the one named block that puts its own list into it or when its list is one of the block's. */
+    static boolean isGridOfAKeptList(Object store, Object owner) throws ReflectiveOperationException {
+        if (store.getClass() != TransientCraftingContainer.class || !(owner instanceof BlockEntity block)) return false;
+        return owner.getClass().getName().equals(IE_CRAFTING_BLOCK)
+                || OwnedBackingProof.keepsList(block, gridList(store));
     }
 
-    /** Vanilla's result cell, when its grid belongs to the screen of Immersive Engineering's crafting table. */
+    /**
+     * Vanilla's result cell, when its grid belongs to the screen of Immersive Engineering's crafting table, or to
+     * vanilla's crafting screen at a block that keeps the grid's items.
+     */
     private static boolean isResultOfAKeptGrid(Slot slot) throws ReflectiveOperationException {
         Object grid = OwnedBackingProof.readMachineMenuField(ResultSlot.class, "craftSlots", slot);
         if (grid == null || grid.getClass() != TransientCraftingContainer.class) return false;
         Object menu = OwnedBackingProof.readMachineMenuField(TransientCraftingContainer.class, "menu", grid);
-        return menu != null && menu.getClass().getName().equals(IE_CRAFTING_TABLE);
+        return menu != null && (menu.getClass().getName().equals(IE_CRAFTING_TABLE)
+                || menu instanceof CraftingMenu table && keepsItsGrid(table, grid));
+    }
+
+    /**
+     * Whether the grid's list is one the block at this screen's place keeps, as Visual Workbench makes it. The items
+     * then stay in the block when the screen closes. A vanilla crafting table has no block entity to keep any.
+     */
+    private static boolean keepsItsGrid(CraftingMenu menu, Object grid) throws ReflectiveOperationException {
+        if (grid == null || grid.getClass() != TransientCraftingContainer.class
+                || !(OwnedBackingProof.readMachineMenuField(CraftingMenu.class, "access", menu)
+                        instanceof ContainerLevelAccess access)) return false;
+        Object list = gridList(grid);
+        return access.evaluate((level, position) -> level.hasChunkAt(position)
+                && level.getBlockEntity(position) instanceof BlockEntity block
+                && OwnedBackingProof.keepsList(block, list), false);
+    }
+
+    private static Object gridList(Object grid) throws ReflectiveOperationException {
+        return OwnedBackingProof.readMachineMenuField(TransientCraftingContainer.class, "items", grid);
     }
 
     /**

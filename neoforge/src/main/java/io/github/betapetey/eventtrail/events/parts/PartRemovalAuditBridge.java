@@ -81,8 +81,9 @@ import java.util.function.Supplier;
  * <p>Rule (the Owner's depot rule): every stack the removal hands over (into the inventory, or onto the floor in the
  * claimed block's cell or at the player's drop point) gets one "Removed Item" row at the block, if a removed piece,
  * the block's saved data taken before the action or (the block gone) the block's own item explains its type (F6, the
- * Owner's option A; anything else is counted, never written); if the block is gone, one break row as well. Changes
- * made in place write nothing. A break the existing break path records stays exactly as today: the bridge never
+ * Owner's option A; anything else is counted, never written); if the block is gone, one break row as well. A block
+ * whose only piece is the block itself (a plain Integrated Dynamics cable) gets the break row alone, unless the item
+ * went into the player's own inventory or cursor ({@link #blockItself}). Changes made in place write nothing. A break the existing break path records stays exactly as today: the bridge never
  * writes a second row for it. Anything unrecognised is refused with a warning or
  * counted, never a wrong row.</p>
  *
@@ -747,6 +748,8 @@ public final class PartRemovalAuditBridge {
      * @param savedTypes          F6: the item types (registry ids) in the block's saved data taken before the action
      * @param ownItemType         F6: the registry id of the before block's own item, or null when it has none
      * @param refusedTypes        F6 (KL-134): the item types {@link PartRemovalItemCollector#refusedTypes} refused
+     * @param blockItself         {@link #blockItself}: the block's only piece was the block itself
+     * @param playerGains         the part of {@code handedOver} that went into the player's own inventory or cursor
      */
     record FinishFacts(
             boolean ownedByExistingPath,
@@ -757,10 +760,26 @@ public final class PartRemovalAuditBridge {
             Map<InventoryItemIdentity, Long> handedOver,
             Set<String> savedTypes,
             String ownItemType,
-            Set<String> refusedTypes) {
+            Set<String> refusedTypes,
+            boolean blockItself,
+            Map<InventoryItemIdentity, Long> playerGains) {
         FinishFacts {
             savedTypes = savedTypes == null ? Set.of() : Set.copyOf(savedTypes);
             refusedTypes = refusedTypes == null ? Set.of() : Set.copyOf(refusedTypes);
+        }
+
+        FinishFacts(
+                boolean ownedByExistingPath,
+                boolean checksPassed,
+                BlockState beforeFluidBlock,
+                List<PartReader.Piece> beforePieces,
+                PartSnapshot.After after,
+                Map<InventoryItemIdentity, Long> handedOver,
+                Set<String> savedTypes,
+                String ownItemType,
+                Set<String> refusedTypes) {
+            this(ownedByExistingPath, checksPassed, beforeFluidBlock, beforePieces, after, handedOver, savedTypes,
+                    ownItemType, refusedTypes, false, Map.of());
         }
 
         FinishFacts(
@@ -788,6 +807,10 @@ public final class PartRemovalAuditBridge {
      * removed pieces' types, is in the block's saved data taken before the action, or is the block's own item when
      * the block is gone. Anything else is left out of the rows and of the piece line's count, and counted
      * ({@link Outcome#unexplainedItems}).</p>
+     *
+     * <p>The block gone and its only piece the block itself ({@link #blockItself}): the break row already names that
+     * item, so it gets an item row only for what went into the player's own inventory or cursor. Thrown into the
+     * world it is an ordinary pickup later; in creative the mod may create no item at all.</p>
      */
     static Outcome decide(FinishFacts facts) {
         if (facts.ownedByExistingPath() || !facts.checksPassed() || facts.after() == null) return Outcome.NOTHING;
@@ -810,10 +833,57 @@ public final class PartRemovalAuditBridge {
         PartRemovalItemCollector.Explained explained =
                 PartRemovalItemCollector.explained(facts.handedOver(), explainedTypes);
         List<ItemRow> rows = new ArrayList<>();
-        explained.kept().forEach((item, count) -> rows.add(new ItemRow(item, count, false)));
-        int unnamed = pieceLine(considered, explained.kept(), rows);
+        int unnamed = 0;
+        if (gone && facts.blockItself()) {
+            explained.kept().forEach((item, count) -> {
+                long taken = item.registryId().equals(facts.ownItemType())
+                        ? facts.playerGains().getOrDefault(item, 0L) : count;
+                if (taken > 0L) rows.add(new ItemRow(item, taken, false));
+            });
+        } else {
+            explained.kept().forEach((item, count) -> rows.add(new ItemRow(item, count, false)));
+            unnamed = pieceLine(considered, explained.kept(), rows);
+        }
         return new Outcome(gone ? Outcome.Kind.BLOCK_GONE : Outcome.Kind.PIECES_LEFT, rows, unnamed,
                 explained.unexplained(), facts.refusedTypes().size());
+    }
+
+    /**
+     * The block's only piece is the block itself: exactly the block's own item, with nothing added to it. A plain
+     * Integrated Dynamics cable is. An AE2 cable is another item than its cable bus, and an Ender IO conduit carries
+     * the data that says which conduit it is, which the break row does not name: both stay pieces with their own row.
+     */
+    static boolean blockItself(BlockState before, List<PartReader.Piece> pieces) {
+        if (before == null || pieces.size() != 1) return false;
+        ItemStack piece = pieces.getFirst().item();
+        return !piece.isEmpty() && ItemStack.isSameItemSameComponents(piece, new ItemStack(before.getBlock()));
+    }
+
+    /**
+     * The decision of one action that passed the finish checks, from the inventory (and cursor) before and now and the
+     * item entities that joined the world in the action and are still there.
+     */
+    static Outcome removalOutcome(
+            PartSnapshot before,
+            PartSnapshot.After after,
+            List<ItemStack> heldBefore,
+            List<ItemStack> heldNow,
+            List<ItemStack> entityStacks,
+            Set<String> savedTypes) {
+        Map<InventoryItemIdentity, Long> playerGains =
+                PartRemovalItemCollector.inventoryGains(heldBefore, heldNow, before.usedSlot());
+        return decide(new FinishFacts(false, true, before.fluidBlock(), before.pieces(), after,
+                PartRemovalItemCollector.handedOver(playerGains, entityStacks), savedTypes,
+                ownItemType(before.state()),
+                PartRemovalItemCollector.refusedTypes(heldBefore, heldNow, before.usedSlot()),
+                blockItself(before.state(), before.pieces()), playerGains));
+    }
+
+    /** The inventory's slots, then the cursor: an item a removal puts on the cursor is in the player's hands too. */
+    static List<ItemStack> withCursor(List<ItemStack> inventory, ItemStack cursor) {
+        List<ItemStack> held = new ArrayList<>(inventory);
+        held.add(cursor);
+        return held;
     }
 
     /** F6: an item's type as {@link InventoryItemIdentity#registryId} names it. */
@@ -1497,6 +1567,7 @@ public final class PartRemovalAuditBridge {
             OpenAction action = new OpenAction(reader, handle, level, player, actor, position.immutable(), before,
                     player.getItemInHand(hand).getItem());
             action.commandEntriesAtOpen = commandEntries;
+            action.cursorAtOpen = cursorCopy(player);
             action.freeUseAtOpen = player.isCreative() || player.getAbilities().instabuild;
             // F6: the block's saved data taken before the action. The preimage's captured save is read at finish;
             // when the preimage kept none (writer pressure, too large, failed), the bridge takes its own save now.
@@ -1613,14 +1684,11 @@ public final class PartRemovalAuditBridge {
                 unrecorded(action, FINISH_CHECK);
                 return;
             }
-            List<ItemStack> afterInventory = inventoryCopy(action.player);
-            Map<InventoryItemIdentity, Long> handedOver = PartRemovalItemCollector.handedOver(
-                    PartRemovalItemCollector.inventoryGains(before.inventory(), afterInventory, before.usedSlot()),
-                    presentStacks(action));
-            Outcome outcome = decide(new FinishFacts(false, true, before.fluidBlock(), before.pieces(), after,
-                    handedOver, savedTypes(before.preimage().blockEntityEvidence(), action.savedAtOpen),
-                    ownItemType(before.state()),
-                    PartRemovalItemCollector.refusedTypes(before.inventory(), afterInventory, before.usedSlot())));
+            Outcome outcome = removalOutcome(before, after,
+                    withCursor(before.inventory(), action.cursorAtOpen),
+                    withCursor(inventoryCopy(action.player), cursorCopy(action.player)),
+                    presentStacks(action),
+                    savedTypes(before.preimage().blockEntityEvidence(), action.savedAtOpen));
             if (outcome.kind() == Outcome.Kind.NOTHING) return;
             RowContext context = new RowContext(
                     action.actor,
@@ -2089,6 +2157,8 @@ public final class PartRemovalAuditBridge {
         boolean commandSeen;
         /** FU-058b: the command runner's entry count when the action opened ({@link CommandEntryCount}). */
         long commandEntriesAtOpen;
+        /** The stack on the player's cursor at open. */
+        ItemStack cursorAtOpen = ItemStack.EMPTY;
         /** Creative mode or the instabuild ability at open: the mod may take nothing from the hand. */
         boolean freeUseAtOpen;
         CreativeSkips.Watch creative;
@@ -2198,6 +2268,11 @@ public final class PartRemovalAuditBridge {
         List<ItemStack> copy = new ArrayList<>(inventory.getContainerSize());
         for (int slot = 0; slot < inventory.getContainerSize(); slot++) copy.add(inventory.getItem(slot).copy());
         return copy;
+    }
+
+    private static ItemStack cursorCopy(ServerPlayer player) {
+        // No menu, no cursor: an action is never lost over it.
+        return player.containerMenu == null ? ItemStack.EMPTY : player.containerMenu.getCarried().copy();
     }
 
     private static String name(AdapterKey key) {

@@ -250,7 +250,10 @@ public final class UniversalContainerTracker {
             "appeng.menu.implementations.MolecularAssemblerMenu",
             "appeng.menu.implementations.VibrationChamberMenu",
             "appeng.menu.implementations.SkyChestMenu",
-            "appeng.menu.implementations.SpatialIOPortMenu");
+            "appeng.menu.implementations.SpatialIOPortMenu",
+            "appeng.menu.implementations.CellWorkbenchMenu",
+            "appeng.menu.implementations.WirelessAccessPointMenu",
+            "appeng.menu.implementations.PatternProviderMenu");
     /** Mekanism's QIO Dashboard, the block and the item, by exact class name for the same reason. */
     private static final Set<String> MEKANISM_DASHBOARDS = Set.of(
             "mekanism.common.inventory.container.tile.QIODashboardContainer",
@@ -273,6 +276,9 @@ public final class UniversalContainerTracker {
     private static volatile long runtimeGeneration;
     private static final StandardPhysicalMenuAdapter STANDARD_PHYSICAL = new StandardPhysicalMenuAdapter();
     private static final HeldItemHandlerMenuAdapter HELD_ITEM = new HeldItemHandlerMenuAdapter();
+    /** Its screen is titled "Crafting", whatever table it is. All its rows carry the block's own name instead. */
+    private static final String VISUAL_WORKBENCH_TABLE =
+            "fuzs.visualworkbench.world.level.block.entity.CraftingTableBlockEntity";
     private static volatile MenuTransactionAdapterRegistry ADAPTERS =
             createAdapterRegistry(List.of());
 
@@ -3356,6 +3362,18 @@ public final class UniversalContainerTracker {
                                 EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
                         return;
                     }
+                    if (throwClick != null && throwClick.cell.isEmpty() && session.cursorEscrow.isEmpty()
+                            && token.before.device().slots().equals(after.device().slots())) {
+                        // A throw out of the window, and something else ran in the same click, such as a pack's command.
+                        // The player held nothing taken from the container, and none of its cells changed, so nothing of
+                        // it moved: no row, and no recording gap. What is on the cursor now didn't come from it either,
+                        // so the next put is recorded with the items that really go in.
+                        session.clearUnresolvedActionEvidence();
+                        session.lastPlayerTotals = after.custody().player();
+                        LOGGER.debug("Something else ran while {} threw items out of the window; the container is unchanged",
+                                EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64));
+                        return;
+                    }
                     if (token.resultProbe != null && overrideProof.isEmpty()
                             && !adapterFailedSince(adapterFailures)) {
                         OptionalLong delivered = committedMenuResult(player, session, token, after, result,
@@ -4909,9 +4927,10 @@ public final class UniversalContainerTracker {
                 || session.adapter == STANDARD_PHYSICAL && NamedMachineStores.partOfAResultUsesItAllUp(session.menu);
         WorldGridCraft.Result craft;
         if (token.clickType == ClickType.THROW) {
-            // The drop key throws the whole shown result. ThrowClick already matched the toss to the shown item.
+            // The drop key throws the shown result, or one item of it at a Framing Table. ThrowClick already matched the
+            // toss to the shown item.
             if (toss.isEmpty()) return OptionalLong.empty();
-            craft = WorldGridCraft.classifyFullDiscard(probe, token.before.custody(), after.custody(),
+            craft = WorldGridCraft.classifyDiscard(probe, token.before.custody(), after.custody(),
                     roleSnapshot(token.before.device()), roleSnapshot(after.device()), toss.orElseThrow().getCount());
         } else {
             craft = WorldGridCraft.classify(probe, token.before.custody(), after.custody(),
@@ -5411,7 +5430,7 @@ public final class UniversalContainerTracker {
                 if (result.repairCommit().isPresent() && !result.repairCommit().orElseThrow().getAsBoolean()) {
                     return false;
                 }
-                return WorldGridCraft.classifyFullDiscard(shown, before.custody(), after.custody(),
+                return WorldGridCraft.classifyDiscard(shown, before.custody(), after.custody(),
                         roleSnapshot(before.device()), roleSnapshot(after.device()), candidate.getCount()).craft();
             }
             var craft = WorldGridCraft.classify(shown, before.custody(), after.custody(),
@@ -7049,6 +7068,9 @@ public final class UniversalContainerTracker {
             ServerPlayer player, BlockPos pos, String recentLabel) {
         try {
             BlockEntity blockEntity = player.level().getBlockEntity(pos);
+            if (blockEntity != null && blockEntity.getClass().getName().equals(VISUAL_WORKBENCH_TABLE)) {
+                return physicalContainerLabel(player, pos, recentLabel);
+            }
             if (blockEntity instanceof MenuProvider provider) {
                 var title = provider.getDisplayName();
                 String customOrMenuName = title.getString();

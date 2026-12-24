@@ -801,7 +801,7 @@ public final class OwnedBackingProof {
         /**
          * NeoForge's own store, laid over a list the block keeps its items in. Some screens make such a store each
          * time they open. The store is then nobody's field, but each of its cells is a cell of the block's own list.
-         * One named crafting table puts its list into vanilla's grid instead.
+         * Some crafting tables put their list into vanilla's grid instead.
          */
         private Leaf ownListLeaf(Object value) throws ReflectiveOperationException, Rejected {
             boolean grid = NamedMachineStores.isGridOfAKeptList(value, owner);
@@ -809,30 +809,13 @@ public final class OwnedBackingProof {
                     || machineShape != null || securityCraftModules || !(owner instanceof BlockEntity block)
                     || !((grid ? readField(TransientCraftingContainer.class, "items", value)
                             : readField(ItemStackHandler.class, "stacks", value)) instanceof NonNullList<?> list)
-                    || list.getClass() != NonNullList.class || !holdsList(block, list)) {
+                    || list.getClass() != NonNullList.class || !holdsList(block, list, fieldReader)) {
                 throw new Rejected(Refusal.NO_OWNER_FIELD);
             }
             if (list.isEmpty() || list.size() > MAX_CELLS) throw new Rejected(Refusal.LIMIT);
             var leaf = new Leaf(list, Kind.HANDLER, list.size(), owner, list, cell -> (ItemStack) list.get(cell));
             registerLeaf(leaf);
             return leaf;
-        }
-
-        private boolean holdsList(BlockEntity block, NonNullList<?> list) throws Rejected {
-            int fields = 0;
-            for (Class<?> at = block.getClass(); at != BlockEntity.class; at = at.getSuperclass()) {
-                for (Field field : at.getDeclaredFields()) {
-                    if (Modifier.isStatic(field.getModifiers()) || field.getType() != NonNullList.class) continue;
-                    if (++fields > MAX_FIELDS) throw new Rejected(Refusal.LIMIT);
-                    if (!field.trySetAccessible()) throw new Rejected(Refusal.INACCESSIBLE_FIELD);
-                    try {
-                        if (fieldReader.read(field, block) == list) return true;
-                    } catch (IllegalAccessException inaccessible) {
-                        throw new Rejected(Refusal.INACCESSIBLE_FIELD);
-                    }
-                }
-            }
-            return false;
         }
 
         private void registerLeaf(Leaf leaf) throws Rejected {
@@ -845,6 +828,32 @@ public final class OwnedBackingProof {
                 if (contents != value) register(contents, value.getClass(), block);
             }
         }
+    }
+
+    /** Whether one of the block's own fields is exactly this list. False when they cannot all be read. */
+    static boolean keepsList(BlockEntity block, Object list) {
+        try {
+            return list != null && holdsList(block, list, Field::get);
+        } catch (Rejected unreadable) {
+            return false;
+        }
+    }
+
+    private static boolean holdsList(BlockEntity block, Object list, OwnerFieldReader reader) throws Rejected {
+        int fields = 0;
+        for (Class<?> at = block.getClass(); at != BlockEntity.class; at = at.getSuperclass()) {
+            for (Field field : at.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.getType() != NonNullList.class) continue;
+                if (++fields > MAX_FIELDS) throw new Rejected(Refusal.LIMIT);
+                if (!field.trySetAccessible()) throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+                try {
+                    if (reader.read(field, block) == list) return true;
+                } catch (IllegalAccessException inaccessible) {
+                    throw new Rejected(Refusal.INACCESSIBLE_FIELD);
+                }
+            }
+        }
+        return false;
     }
 
     private static Leaf interfaceExportLeaf(BlockEntity owner, Object value)

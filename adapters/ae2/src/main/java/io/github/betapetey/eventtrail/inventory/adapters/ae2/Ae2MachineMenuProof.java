@@ -20,7 +20,8 @@ final class Ae2MachineMenuProof {
         INSCRIBER_PLATE_BOTTOM, MACHINE_CRAFTING_GRID, ENCODED_PATTERN, TOOLBOX, OTHER
     }
 
-    enum Kind { PLAYER, FILTER, TOOLBOX, BACKED, OTHER }
+    /** BESIDE: a proven cell of the screen that is no cell of the block, so nothing is read from it. */
+    enum Kind { PLAYER, FILTER, TOOLBOX, BESIDE, BACKED, OTHER }
 
     record Owned(Object identity, int size, IntFunction<ItemStack> reader) {}
 
@@ -64,7 +65,7 @@ final class Ae2MachineMenuProof {
             InventorySlotRole slotRole = switch (view.kind()) {
                 case PLAYER -> InventorySlotRole.PLAYER;
                 case FILTER -> InventorySlotRole.GHOST_FILTER;
-                case TOOLBOX -> InventorySlotRole.DISPLAY_ONLY;
+                case TOOLBOX, BESIDE -> InventorySlotRole.DISPLAY_ONLY;
                 case BACKED -> role(view.semantic());
                 case OTHER -> InventorySlotRole.UNKNOWN;
             };

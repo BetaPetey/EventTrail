@@ -20,6 +20,10 @@ import java.util.Set;
  * in with Titanium's lock names an owner only when the mod sets one, which the Potion Brewer does not; the list then
  * says whose it is. Their overrides repeat NeoForge's insert and extract on the store's own cells. Any other class or
  * override is refused as before.</p>
+ *
+ * <p>Functional Storage's drawers are Titanium machines too. The cells for their storage upgrades are a class of the mod's
+ * own, one for item drawers and one for fluid drawers. Each adds one thing to Titanium's take: it refuses to give out an
+ * upgrade that is locked or that the drawer needs for what it holds. These two are let in by name.</p>
  */
 final class TitaniumMachineStores {
     private static final String TITANIUM = "com.hrznstudio.titanium.";
@@ -27,6 +31,9 @@ final class TitaniumMachineStores {
     private static final String STORE_LIST = TITANIUM + "component.inventory.MultiInventoryComponent";
     private static final String STORE = TITANIUM + "component.inventory.InventoryComponent";
     private static final String SIDED_STORE = TITANIUM + "component.inventory.SidedInventoryComponent";
+    private static final String DRAWER = "com.buuz135.functionalstorage.block.tile.";
+    private static final String ITEM_DRAWER_UPGRADES = DRAWER + "ItemControllableDrawerTile$1";
+    private static final String FLUID_DRAWER_UPGRADES = DRAWER + "FluidDrawerTile$2";
     private static final Set<String> WRITES = Set.of("insertItem", "extractItem");
 
     private TitaniumMachineStores() {}
@@ -55,7 +62,7 @@ final class TitaniumMachineStores {
         return false;
     }
 
-    /** Whether the slot shows a cell of one of Titanium's two store classes. */
+    /** Whether the slot shows a cell of a store class that counts. */
     static boolean shows(Slot slot) {
         IItemHandler store = slot instanceof SlotItemHandler itemSlot ? itemSlot.getItemHandler() : null;
         return store != null && isStoreClass(store.getClass());
@@ -71,6 +78,8 @@ final class TitaniumMachineStores {
 
     private static boolean isStoreClass(Class<?> type) {
         return NamedMachineStores.matches(type, ItemStackHandler.class, List.of(STORE))
-                || NamedMachineStores.matches(type, ItemStackHandler.class, List.of(SIDED_STORE, STORE));
+                || NamedMachineStores.matches(type, ItemStackHandler.class, List.of(SIDED_STORE, STORE))
+                || NamedMachineStores.matches(type, ItemStackHandler.class, List.of(ITEM_DRAWER_UPGRADES, STORE))
+                || NamedMachineStores.matches(type, ItemStackHandler.class, List.of(FLUID_DRAWER_UPGRADES, STORE));
     }
 }

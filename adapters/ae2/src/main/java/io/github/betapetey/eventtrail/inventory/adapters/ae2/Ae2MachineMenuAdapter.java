@@ -13,9 +13,12 @@ import appeng.api.stacks.GenericStack;
 import appeng.api.upgrades.IUpgradeableObject;
 import appeng.blockentity.AEBaseInvBlockEntity;
 import appeng.blockentity.crafting.MolecularAssemblerBlockEntity;
+import appeng.blockentity.crafting.PatternProviderBlockEntity;
+import appeng.blockentity.misc.CellWorkbenchBlockEntity;
 import appeng.blockentity.misc.InscriberBlockEntity;
 import appeng.blockentity.misc.InterfaceBlockEntity;
 import appeng.blockentity.misc.VibrationChamberBlockEntity;
+import appeng.blockentity.networking.WirelessAccessPointBlockEntity;
 import appeng.blockentity.spatial.SpatialIOPortBlockEntity;
 import appeng.blockentity.storage.DriveBlockEntity;
 import appeng.blockentity.storage.IOPortBlockEntity;
@@ -27,6 +30,7 @@ import appeng.helpers.patternprovider.PatternProviderLogicHost;
 import appeng.menu.AEBaseMenu;
 import appeng.menu.SlotSemantic;
 import appeng.menu.SlotSemantics;
+import appeng.menu.implementations.CellWorkbenchMenu;
 import appeng.menu.implementations.CondenserMenu;
 import appeng.menu.implementations.DriveMenu;
 import appeng.menu.implementations.FormationPlaneMenu;
@@ -42,14 +46,19 @@ import appeng.menu.implementations.SkyChestMenu;
 import appeng.menu.implementations.SpatialIOPortMenu;
 import appeng.menu.implementations.StorageBusMenu;
 import appeng.menu.implementations.VibrationChamberMenu;
+import appeng.menu.implementations.WirelessAccessPointMenu;
 import appeng.menu.slot.AppEngSlot;
+import appeng.menu.slot.CellPartitionSlot;
 import appeng.menu.slot.FakeSlot;
 import appeng.menu.slot.MolecularAssemblerPatternSlot;
+import appeng.menu.slot.OptionalRestrictedInputSlot;
 import appeng.menu.slot.OutputSlot;
 import appeng.menu.slot.RestrictedInputSlot;
 import appeng.parts.AEBasePart;
+import appeng.parts.crafting.PatternProviderPart;
 import appeng.parts.misc.InterfacePart;
 import appeng.util.ConfigMenuInventory;
+import appeng.util.inv.AppEngInternalInventory;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.inventory.adapters.ae2.Ae2MachineMenuProof.Kind;
@@ -63,6 +72,7 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBlockTarget;
 import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapter;
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import net.minecraft.world.Container;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -70,11 +80,12 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 /**
  * Physical click backing for the Interface, Pattern Provider, ME Drive, ME Chest, Sky Chest, IO Port,
  * Inscriber, Condenser, Vibration Chamber, Molecular Assembler, Quantum Network Bridge,
- * Spatial IO Port, import and export buses, Storage Bus, and Formation Plane screens.
- * The tracker admits only AE2's own Interface, ME Drive and ME Chest cell screens, and the Inscriber, IO Port,
- * Molecular Assembler, Vibration Chamber, Sky Chest and Spatial IO Port, each proven whole below. The Condenser stays
- * out: its input cell destroys the item inside the click and always reads empty, and the same click can fill its
- * output, so what the player moved can't be read from its cells.
+ * Spatial IO Port, Cell Workbench, Wireless Access Point, import and export buses, Storage Bus, and Formation Plane
+ * screens. The tracker admits only AE2's own Interface, ME Drive and ME Chest cell screens, and the Inscriber, IO Port,
+ * Molecular Assembler, Vibration Chamber, Sky Chest, Spatial IO Port, Cell Workbench, Wireless Access Point and
+ * Pattern Provider, each proven whole below; only a Pattern Provider may show other mods' cells beside its own.
+ * The Condenser stays out: its input cell destroys the item inside the click and always reads
+ * empty, and the same click can fill its output, so what the player moved can't be read from its cells.
  *
  * <p>{@link Ae2MachineMenuProof} checks custody. This adapter maps each physical slot to its
  * inventory (or the config wrapper's delegate) and the container slot index. Ae2MachineMenuProofTest
@@ -90,6 +101,10 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
     public static final String ID = "ae2machine-19-physical";
     /** The ME Chest's screen shows only this cell of its two-cell inventory; cell 0 is its automation input. */
     private static final int CHEST_CELL = 1;
+    /** The Cell Workbench shows this many cells for the cards of the storage cell lying in it. */
+    private static final int WORKBENCH_CARDS = 8;
+    /** The Wireless Access Point's screen links a terminal in two cells of its own: one in, one out. */
+    private static final int LINK_CELLS = 2;
 
     @Override
     public String adapterId() {
@@ -127,6 +142,8 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
                 || menu instanceof MolecularAssemblerMenu
                 || menu instanceof QNBMenu
                 || menu instanceof SpatialIOPortMenu
+                || menu instanceof CellWorkbenchMenu
+                || menu instanceof WirelessAccessPointMenu
                 || menu instanceof IOBusMenu
                 || menu instanceof StorageBusMenu
                 || menu instanceof FormationPlaneMenu
@@ -153,6 +170,9 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         if (screen == InterfaceMenu.class && !proveInterfaceCells((InterfaceMenu) menu, context, host, views)
                 || screen == DriveMenu.class && !proveDriveCells(host, views)
                 || screen == MEChestMenu.class && !proveChestCell(host, owned, views)
+                || screen == CellWorkbenchMenu.class && !proveWorkbenchCell(menu, host, owned, views)
+                || screen == WirelessAccessPointMenu.class && !proveBoosterCell(menu, host, views)
+                || screen == PatternProviderMenu.class && !proveProviderCells(menu, host, owned, views)
                 || machineBlock(screen) != null && !proveMachineCells(screen, host, views)) {
             return shapeFailed();
         }
@@ -190,11 +210,14 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         return -1;
     }
 
-    /** An Interface's stock cells hold fluids beside items; its own screen pours them into and out of a container. */
+    /**
+     * An Interface's stock cells and a Pattern Provider's return cells hold fluids beside items; their own screens pour
+     * them into a container and out of one.
+     */
     @Override
     public Map<Object, Long> heldFluids(MenuAdapterContext context) {
-        if (context == null || !(context.menu() instanceof InterfaceMenu menu)) return Map.of();
-        GenericStackInv stock = menu.getHost().getInterfaceLogic().getStorage();
+        GenericStackInv stock = context == null ? null : shownStacks(context.menu());
+        if (stock == null) return Map.of();
         Map<Object, Long> held = new HashMap<>();
         for (int cell = 0; cell < stock.size(); cell++) {
             GenericStack stack = stock.getStack(cell);
@@ -202,6 +225,11 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
             held.merge(stack.what(), stack.amount(), Long::sum);
         }
         return held;
+    }
+
+    private static GenericStackInv shownStacks(AbstractContainerMenu menu) {
+        if (menu instanceof InterfaceMenu screen) return screen.getHost().getInterfaceLogic().getStorage();
+        return menu instanceof PatternProviderMenu screen ? screen.getReturnInv() : null;
     }
 
     @Override
@@ -234,6 +262,7 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
             var logic = provider.getLogic();
             add(owned, logic.getPatternInv());
             add(owned, logic.getReturnInv());
+            add(owned, importCards(logic));
         }
         if (host instanceof InterfaceLogicHost interfaceHost) add(owned, interfaceHost.getInterfaceLogic().getStorage());
         return owned;
@@ -285,8 +314,7 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         if (menu.getHost() != host || menu.getPlayer() != context.player()
                 || !(host instanceof InterfaceLogicHost interfaceHost)) return false;
         if (host.getClass() == InterfacePart.class) {
-            InterfacePart part = (InterfacePart) host;
-            if (part.getHost() == null || part.getHost().getPart(part.getSide()) != part) return false;
+            if (!inItsCable((InterfacePart) host)) return false;
         } else if (host.getClass() != InterfaceBlockEntity.class) {
             return false;
         }
@@ -327,6 +355,10 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
         }
         return witnessedStock == stockCells.length && witnessedGhosts == ghostCells.length
                 && witnessedUpgrades == upgradeCells.length;
+    }
+
+    private static boolean inItsCable(AEBasePart part) {
+        return part.getHost() != null && part.getHost().getPart(part.getSide()) == part;
     }
 
     /** AE2's own ME Drive: each of its cells is shown once, beside only the player's slots. */
@@ -424,6 +456,161 @@ public final class Ae2MachineMenuAdapter implements MenuTransactionAdapter {
             }
         }
         return witnessed == shown.length && witnessedCards == cards.length;
+    }
+
+    /**
+     * AE2's own Cell Workbench: the one storage cell it holds. Beside it are its filters, which show copies, and the
+     * cells for that storage cell's own cards. Those belong to the item lying there, not to the block, and are read
+     * only as part of it: a card moved there changes the item, so that click is counted and no row is written.
+     */
+    private static boolean proveWorkbenchCell(AEBaseMenu menu, Object host, List<Owned> owned, List<View> views) {
+        if (host.getClass() != CellWorkbenchBlockEntity.class) return false;
+        CellWorkbenchBlockEntity workbench = (CellWorkbenchBlockEntity) host;
+        InternalInventory cells = workbench.getSubInventory(ISegmentedInventory.CELLS);
+        GenericStackInv filters = workbench.getConfig();
+        if (cells == null || cells.size() != 1 || filters == null) return false;
+        boolean[] cell = new boolean[1];
+        boolean[] filterCells = new boolean[filters.size()];
+        boolean[] cardCells = new boolean[WORKBENCH_CARDS];
+        Object cards = null;
+        for (int i = 0; i < views.size(); i++) {
+            View view = views.get(i);
+            if (view.semantic() == Semantic.STORAGE_CELL) {
+                if (!claimCell(view, cells, cell)) return false;
+            } else if (view.kind() == Kind.FILTER) {
+                if (!claimShown(menu, view.slot(), CellPartitionSlot.class, SlotSemantics.CONFIG,
+                        filters, filterCells)) return false;
+            } else if (view.kind() == Kind.OTHER) {
+                if (cards == null) cards = shownBy(view.slot());
+                if (!claimShown(menu, view.slot(), OptionalRestrictedInputSlot.class, SlotSemantics.UPGRADE,
+                        cards, cardCells)) return false;
+                views.set(i, nonCustody(view.slot(), Kind.BESIDE));
+            } else if (view.kind() != Kind.PLAYER && view.kind() != Kind.TOOLBOX) {
+                return false;
+            }
+        }
+        // With no storage cell in it, the block's card store has no cell at all, so only its item store is named.
+        owned.clear();
+        add(owned, cells);
+        return allShown(cell) && allShown(filterCells) && allShown(cardCells);
+    }
+
+    /**
+     * AE2's own Wireless Access Point: its booster cell. The two cells beside it belong to the open screen, which links
+     * a terminal there and gives back what still lies in them when it closes, so they are never the block's.
+     */
+    private static boolean proveBoosterCell(AEBaseMenu menu, Object host, List<View> views) {
+        if (host.getClass() != WirelessAccessPointBlockEntity.class) return false;
+        InternalInventory boosters = ((WirelessAccessPointBlockEntity) host).getInternalInventory();
+        if (boosters == null || boosters.size() != 1) return false;
+        boolean[] booster = new boolean[1];
+        boolean[] linkCells = new boolean[LINK_CELLS];
+        Object links = null;
+        for (int i = 0; i < views.size(); i++) {
+            View view = views.get(i);
+            if (view.semantic() == Semantic.STORAGE) {
+                if (!claimCell(view, boosters, booster)) return false;
+            } else if (view.kind() == Kind.OTHER) {
+                if (links == null) links = shownBy(view.slot());
+                boolean in = view.slot().getContainerSlot() == 0;
+                if (!(links instanceof AppEngInternalInventory own) || own.getHost() != menu || own.size() != LINK_CELLS
+                        || !claimShown(menu, view.slot(), in ? RestrictedInputSlot.class : OutputSlot.class,
+                                in ? SlotSemantics.MACHINE_INPUT : SlotSemantics.MACHINE_OUTPUT, links, linkCells)) {
+                    return false;
+                }
+                views.set(i, nonCustody(view.slot(), Kind.BESIDE));
+            } else if (view.kind() != Kind.PLAYER) {
+                return false;
+            }
+        }
+        return allShown(booster) && allShown(linkCells);
+    }
+
+    /**
+     * AE2's own Pattern Provider, the block or the cable part: every pattern cell and every return cell once, in AE2's
+     * own slots. Other mods add cells to this screen. Those of a card store that is proven the provider's are read as
+     * its upgrade cards. Any other is no cell of the provider: nothing is read from it, so a click that moves an item
+     * there is counted and writes no row, and the provider's own cells stay tracked.
+     */
+    private static boolean proveProviderCells(AEBaseMenu menu, Object host, List<Owned> owned, List<View> views) {
+        if (host.getClass() == PatternProviderPart.class) {
+            if (!inItsCable((PatternProviderPart) host)) return false;
+        } else if (host.getClass() != PatternProviderBlockEntity.class) {
+            return false;
+        }
+        var logic = ((PatternProviderLogicHost) host).getLogic();
+        InternalInventory patterns = logic.getPatternInv();
+        GenericStackInv returned = logic.getReturnInv();
+        if (patterns == null || returned == null || patterns.size() < 1 || returned.size() < 1) return false;
+        boolean[] patternCells = new boolean[patterns.size()];
+        boolean[] returnCells = new boolean[returned.size()];
+        for (int i = 0; i < views.size(); i++) {
+            View view = views.get(i);
+            if (view.kind() == Kind.PLAYER || view.kind() == Kind.TOOLBOX) continue;
+            boolean known = view.inventory() != null;
+            if (view.inventory() == patterns) {
+                known = view.semantic() == Semantic.ENCODED_PATTERN && claimCell(view, patterns, patternCells);
+            } else if (view.inventory() == returned) {
+                known = claimShown(menu, view.slot(), AppEngSlot.class, SlotSemantics.STORAGE, returned, returnCells);
+            }
+            if (!known) views.set(i, nonCustody(view.slot(), Kind.BESIDE));
+        }
+        if (!allShown(patternCells) || !allShown(returnCells)) return false;
+        owned.clear();
+        add(owned, patterns);
+        add(owned, returned);
+        // Applied Flux makes the provider an upgradeable object of AE2's own kind, with one card cell.
+        claimCards(host instanceof IUpgradeableObject upgradeable ? upgradeable.getUpgrades() : null, owned, views);
+        claimCards(importCards(logic), owned, views);
+        return true;
+    }
+
+    /** Cards the provider itself names as its own, when each cell is shown once in AE2's card slot; else no cell of it. */
+    private static void claimCards(InternalInventory cards, List<Owned> owned, List<View> views) {
+        if (cards == null || cards.size() < 1) return;
+        boolean[] shown = new boolean[cards.size()];
+        boolean exact = true;
+        for (View view : views) {
+            if (view.inventory() == cards) exact &= claimCell(view, cards, shown);
+        }
+        boolean proven = exact && allShown(shown);
+        views.replaceAll(view -> view.inventory() != cards ? view : proven
+                ? new View(view.slot(), view.kind(), cards, view.index(), Semantic.UPGRADE)
+                : nonCustody(view.slot(), Kind.BESIDE));
+        if (proven) add(owned, cards);
+    }
+
+    /** The cell AE2 Helpers adds to a provider for its import card, by that mod's own accessor; null without the mod. */
+    private static InternalInventory importCards(Object logic) {
+        try {
+            return logic.getClass().getMethod("ae2helpers$getUpgradeInventory").invoke(logic)
+                    instanceof InternalInventory cards ? cards : null;
+        } catch (ReflectiveOperationException absent) {
+            return null;
+        }
+    }
+
+    /** Exactly this slot class and AE2 meaning over this inventory, for a cell no other slot shows. */
+    private static boolean claimShown(
+            AEBaseMenu menu, Slot slot, Class<?> type, SlotSemantic semantic, Object inventory, boolean[] shown) {
+        int cell = slot.getContainerSlot();
+        if (slot.getClass() != type || menu.getSlotSemantic(slot) != semantic
+                || inventory == null || shownBy(slot) != inventory
+                || cell < 0 || cell >= shown.length || shown[cell]) return false;
+        shown[cell] = true;
+        return true;
+    }
+
+    private static Object shownBy(Slot slot) {
+        if (!(slot instanceof AppEngSlot cell)) return null;
+        return cell.getInventory() instanceof ConfigMenuInventory wrapper ? wrapper.getDelegate() : cell.getInventory();
+    }
+
+    private static boolean allShown(boolean[] shown) {
+        for (boolean cell : shown) {
+            if (!cell) return false;
+        }
+        return true;
     }
 
     /** How many distinct storage cells are shown, or -1 when any other slot than the player's is beside them. */

@@ -19,14 +19,14 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
-import java.util.OptionalLong;
 
 /**
  * Measures what one ammunition take of a bow, a crossbow or any weapon on the same vanilla method cost the player:
  * {@code ProjectileWeaponItem#draw}, called by a bow's release after its cancel and power checks and by a crossbow
  * when it finishes loading. One take is one row however many projectiles it makes (Multishot), and a take that cost
- * nothing (creative, Infinity) is a row with a count of zero. Shooting a loaded crossbow takes nothing and never
- * comes here, so whoever shoots it gets no second row.
+ * nothing (creative, Infinity) is a row with a count of zero. A count is only ever a loss that was seen, in the
+ * player's slots or in a holder; a take whose cost nothing shows is no row. Shooting a loaded crossbow takes nothing
+ * and never comes here, so whoever shoots it gets no second row.
  *
  * <p>Only a real player's own input counts: that player's packet, or their item's use tick or mod payload when no
  * packet is open ({@link NeoForgeLaunchEvidence#scopeActor}). A mob, a fake player and a take inside a command or a
@@ -56,8 +56,8 @@ public final class NeoForgeAmmoUseAuditBridge {
             return new Boundary(new PendingTake(
                     System.currentTimeMillis(), player, level,
                     NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null).orElse(null),
-                    player.blockPosition(), ammo, kind, carried, count(player, ammo, kind, carried),
-                    carried ? null : holders(player)));
+                    player.blockPosition(), kind, carried, carried ? possessed(player, kind) : 0L,
+                    carried ? null : holders(player, level)));
         } catch (RuntimeException | LinkageError failure) {
             logFailure("capture ammunition-use input", failure);
             return INACTIVE;
@@ -70,10 +70,13 @@ public final class NeoForgeAmmoUseAuditBridge {
 
         try {
             if (!pending.level.getServer().isSameThread()) return;
-            // A mod that hands the item back inside the same take leaves the player no worse off: none taken.
-            long taken = Math.max(0L, pending.carried
-                    ? pending.before - count(pending.player, pending.ammo, pending.kind, true)
-                    : outsideLoss(pending, drawn));
+            CarriedContents.Loss loss = pending.carried
+                    // A mod that hands the item back inside the same take leaves the player no worse off: none taken.
+                    ? new CarriedContents.Loss(pending.kind,
+                            Math.max(0L, pending.before - possessed(pending.player, pending.kind)))
+                    : outsideLoss(pending, drawn);
+            if (loss == null) return;
+            long taken = loss.count();
 
             if (taken > 0L) {
                 try {
@@ -92,7 +95,7 @@ public final class NeoForgeAmmoUseAuditBridge {
 
             CommittedItemUseEvidence evidence = new CommittedItemUseEvidence(
                     pending.timestamp, pending.actor, pending.level.dimension().location(), pending.position,
-                    pending.kind, Math.toIntExact(taken));
+                    loss.kind(), Math.toIntExact(taken));
             EventTrailManager.getInstance().log(ItemUseEvidenceNormalizer.toAuditRecord(
                     evidence, EventTrailManager.getInstance().canAcceptAuditWrite()));
         } catch (RuntimeException | LinkageError failure) {
@@ -118,55 +121,47 @@ public final class NeoForgeAmmoUseAuditBridge {
     }
 
     /**
-     * The loss when the stack is in none of the player's slots: made for a creative player, or handed over by a mod.
-     * First what a quiver the player carries or wears lost from its own contents (Supplementaries hands over a copy
-     * and never shrinks it), then what the stack itself lost. That stack may be a copy, and the game splits one off
-     * whatever stack it is given, so its shrinking shows the game's charge and not the player's loss. Only when
-     * neither can show a loss is the count inferred: one per drawn projectile the game charged for. It marks each
-     * one it gives away (creative, Infinity, Multishot's extra copies) as intangible, so those stay at none.
+     * The loss when the stack is in none of the player's slots: made for a creative player, or handed over by a mod. It
+     * is what a quiver the player carries or wears lost from its own contents. When none shows a loss, the take cost
+     * nothing if the game gave every projectile away: it marks those (creative, Infinity) as intangible. Otherwise
+     * nothing shows what the player lost, and the answer is null.
      *
-     * <p>The first of these that can answer decides alone; they are never added up or compared. A holder whose
-     * readable contents changed answers even when it lost none of this item, so the row then says none taken although
-     * the handed-over stack itself shrank. The other way round, a source nothing can read gives a positive inferred
-     * count although no loss was seen. The row does not say which measure its count came from.</p>
+     * <p>The handed-over stack itself proves nothing, though the game splits one off it. It can be a copy whose
+     * original lost another number, or an arrow made for this shot that nobody lost (Genetics Resequenced's Infinity
+     * gene).</p>
      */
-    private static long outsideLoss(PendingTake pending, List<ItemStack> drawn) {
-        OptionalLong held = heldLoss(pending);
-        if (held.isPresent()) return held.getAsLong();
-        long shrunk = pending.before - count(pending.player, pending.ammo, pending.kind, false);
-        if (shrunk > 0L) return shrunk;
-        return drawn.stream()
-                .filter(stack -> !stack.isEmpty() && !stack.has(DataComponents.INTANGIBLE_PROJECTILE))
-                .count();
+    private static CarriedContents.Loss outsideLoss(PendingTake pending, List<ItemStack> drawn) {
+        CarriedContents.Loss held = heldLoss(pending);
+        if (held != null) return held;
+        return drawn.stream().allMatch(stack -> stack.isEmpty() || stack.has(DataComponents.INTANGIBLE_PROJECTILE))
+                ? new CarriedContents.Loss(pending.kind, 0L)
+                : null;
     }
 
-    /** A holder that cannot be read costs only this measure, never the row. */
-    private static CarriedContents holders(ServerPlayer player) {
+    private static CarriedContents holders(ServerPlayer player, ServerLevel level) {
         try {
-            return CarriedContents.of(player);
+            return CarriedContents.of(player, level.registryAccess());
         } catch (RuntimeException | LinkageError failure) {
             logFailure("read carried holders", failure);
             return null;
         }
     }
 
-    private static OptionalLong heldLoss(PendingTake pending) {
+    private static CarriedContents.Loss heldLoss(PendingTake pending) {
         try {
-            if (pending.holders != null) return pending.holders.lost(pending.kind, pending.level.registryAccess());
+            if (pending.holders != null) return pending.holders.lost(pending.kind);
         } catch (RuntimeException | LinkageError failure) {
             logFailure("measure a carried holder", failure);
         }
-        return OptionalLong.empty();
+        return null;
     }
 
-    /** A carried stack is measured by everything of its kind in the player's slots, any other by itself. */
-    private static long count(ServerPlayer player, ItemStack ammo, ItemStack kind, boolean carried) {
-        return carried
-                ? NeoForgeItemPickupAuditBridge.exactPossessionCount(player.getInventory(), kind)
-                : ammo.getCount();
+    /** Everything of this kind in the player's slots. */
+    private static long possessed(ServerPlayer player, ItemStack kind) {
+        return NeoForgeItemPickupAuditBridge.exactPossessionCount(player.getInventory(), kind);
     }
 
-    private static void logFailure(String phase, Throwable failure) {
+    static void logFailure(String phase, Throwable failure) {
         FAILURE_DIAGNOSTICS.acquire().ifPresent(emission -> {
             long suppressed = emission.suppressedSinceLastEmission();
             if (suppressed == 0L) {
@@ -195,7 +190,7 @@ public final class NeoForgeAmmoUseAuditBridge {
 
     private record PendingTake(
             long timestamp, ServerPlayer player, ServerLevel level, ActorProvenance actor, BlockPos position,
-            ItemStack ammo, ItemStack kind, boolean carried, long before, CarriedContents holders) {
+            ItemStack kind, boolean carried, long before, CarriedContents holders) {
         private PendingTake {
             position = position.immutable();
         }

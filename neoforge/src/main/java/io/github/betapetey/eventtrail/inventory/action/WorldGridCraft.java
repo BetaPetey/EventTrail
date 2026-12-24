@@ -41,11 +41,10 @@ public final class WorldGridCraft {
         return classify(probe, before, after, rolesBefore, rolesAfter, allowPartialQuickMove, 0L);
     }
 
-    /** A native result throw must account for the whole taken batch with no other delivery. */
-    public static Result classifyFullDiscard(Probe probe, Snapshot before, Snapshot after,
-                                             RoleSnapshot rolesBefore, RoleSnapshot rolesAfter, long discarded) {
-        if (!probe.singleTake() || discarded != probe.countBefore()
-                || !before.cursor().isEmpty() || !after.cursor().isEmpty()
+    /** A native result throw delivers nothing else. It throws the shown batch, or a part of it where the block makes less. */
+    public static Result classifyDiscard(Probe probe, Snapshot before, Snapshot after,
+                                         RoleSnapshot rolesBefore, RoleSnapshot rolesAfter, long discarded) {
+        if (!probe.singleTake() || !before.cursor().isEmpty() || !after.cursor().isEmpty()
                 || !before.player().equals(after.player())) {
             return refused("discard-changed");
         }
