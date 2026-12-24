@@ -50,21 +50,36 @@ final class CarriedContents {
 
     /** The arrow as its holder stored it, and how many are gone. */
     record Loss(ItemStack kind, long count) {
+        /** Arrows are gone, but nothing shows how many or which kind the shot cost. */
+        static final Loss UNCLEAR = new Loss(ItemStack.EMPTY, 0L);
     }
 
     private record Held(ItemStack holder, DataComponentType<?> type, List<ItemStack> before) {
     }
 
-    private final HolderLookup.Provider registries;
-    private final List<Held> held = new ArrayList<>();
-
-    private CarriedContents(HolderLookup.Provider registries) {
-        this.registries = registries;
+    /** One component of one holder, before and after the take. */
+    private record Change(ItemStack holder, List<ItemStack> before, List<ItemStack> now) {
+        private boolean lost(ItemStack kind) {
+            return count(before, kind) > count(now, kind);
+        }
     }
 
-    static CarriedContents of(ServerPlayer player, HolderLookup.Provider registries) {
-        CarriedContents contents = new CarriedContents(registries);
+    private final Inventory inventory;
+    private final HolderLookup.Provider registries;
+    private final List<Held> held = new ArrayList<>();
+    /** The player's own stacks of the shot item; null when the shot stack is none of the player's. */
+    private final List<ItemStack> own;
+
+    private CarriedContents(Inventory inventory, HolderLookup.Provider registries, ItemStack ownShot) {
+        this.inventory = inventory;
+        this.registries = registries;
+        this.own = ownShot == null ? null : ownStacks(ownShot);
+    }
+
+    /** {@code ownShot} is the shot arrow when it comes from the player's own slots, else null. */
+    static CarriedContents of(ServerPlayer player, HolderLookup.Provider registries, ItemStack ownShot) {
         Inventory inventory = player.getInventory();
+        CarriedContents contents = new CarriedContents(inventory, registries, ownShot);
         for (int slot = 0; slot < inventory.getContainerSize(); slot++) contents.hold(inventory.getItem(slot));
         IItemHandler worn = player.getCapability(CURIOS);
         for (int slot = 0; worn != null && slot < worn.getSlots(); slot++) contents.hold(worn.getStackInSlot(slot));
@@ -80,36 +95,85 @@ final class CarriedContents {
         }
     }
 
+    private List<ItemStack> ownStacks(ItemStack shot) {
+        List<ItemStack> stacks = new ArrayList<>();
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            if (ItemStack.isSameItem(inventory.getItem(slot), shot)) stacks.add(inventory.getItem(slot).copy());
+        }
+        return stacks;
+    }
+
     /**
-     * What the holders have lost of the arrow that was shot since; null when they show no such loss. A mod may put a
-     * mark of its own on the arrow it hands over, so when no holder stored exactly that arrow, one that is the same
-     * apart from what the shot arrow has on top counts. If two such kinds are gone, nothing shows which was shot.
+     * What the shot has cost since; null when no arrow of its item is gone. Looks at the holders, and at the player's slots
+     * too when the shot stack is the player's own: a mod can pay out of a quiver for an arrow drawn from the hand (Spell
+     * Engine takes any arrow of the same item), or fill the hand up again from the quiver.
+     *
+     * <p>A mod may put a mark of its own on the arrow it hands over, and the hand may hold a named arrow while a plain one is
+     * paid. So an arrow that is the same apart from what the shot arrow has on top counts too, unless a mod handed the shot
+     * arrow over and a holder stored exactly that one.</p>
+     *
+     * <p>{@link Loss#UNCLEAR} when any other arrow of the item is gone, or two kinds are, or when two components of one stack
+     * both lost it: they may be two records of the same arrows. So is a holder of such arrows that can no longer be read.
+     * A count would then be a guess, or too small.</p>
      */
     Loss lost(ItemStack shot) {
         List<ItemStack> before = new ArrayList<>();
         List<ItemStack> after = new ArrayList<>();
+        List<Change> changes = new ArrayList<>();
         for (Held entry : held) {
-            // The value in force, not the stack's own patch: an emptied quiver can be back at its item's default.
-            Object value = entry.holder.get(entry.type);
-            List<ItemStack> now = value == null ? null : read(entry.type, value);
-            if (now == null) continue;
+            List<ItemStack> now = now(entry);
+            if (now == null) {
+                if (entry.before.stream().anyMatch(stack -> ItemStack.isSameItem(stack, shot))) return Loss.UNCLEAR;
+                continue;
+            }
             before.addAll(entry.before);
             after.addAll(now);
+            changes.add(new Change(entry.holder, entry.before, now));
         }
-        boolean exact = count(before, shot) > 0L;
+        boolean storedExactly = count(before, shot) > 0L;
+        if (own != null) {
+            before.addAll(own);
+            after.addAll(ownStacks(shot));
+        }
         List<ItemStack> kinds = new ArrayList<>();
         for (ItemStack stored : before) {
-            boolean same = exact ? ItemStack.isSameItemSameComponents(stored, shot) : isUnmarked(stored, shot);
-            if (same && count(kinds, stored) == 0L) kinds.add(stored.copyWithCount(1));
+            if (ItemStack.isSameItem(stored, shot) && count(kinds, stored) == 0L) kinds.add(stored.copyWithCount(1));
         }
         Loss loss = null;
         for (ItemStack kind : kinds) {
             long gone = count(before, kind) - count(after, kind);
             if (gone <= 0L) continue;
-            if (loss != null) return null;
+            if (loss != null || lostTwiceByOneStack(changes, kind)) return Loss.UNCLEAR;
             loss = new Loss(kind, gone);
         }
-        return loss;
+        if (loss == null || ItemStack.isSameItemSameComponents(loss.kind, shot)) return loss;
+        return isUnmarked(loss.kind, shot) && (own != null || !storedExactly) ? loss : Loss.UNCLEAR;
+    }
+
+    /** Whether every holder still holds exactly what it held; false when one can no longer be read. */
+    boolean unchanged() {
+        for (Held entry : held) {
+            List<ItemStack> now = now(entry);
+            if (now == null || !ItemStack.listMatches(entry.before, now)) return false;
+        }
+        return true;
+    }
+
+    /** What one component holds now; null when that cannot be read. */
+    private List<ItemStack> now(Held entry) {
+        // The value in force, not the stack's own patch: an emptied quiver can be back at its item's default.
+        Object value = entry.holder.get(entry.type);
+        return value == null ? null : read(entry.type, value);
+    }
+
+    private static boolean lostTwiceByOneStack(List<Change> changes, ItemStack kind) {
+        List<ItemStack> losers = changes.stream().filter(change -> change.lost(kind)).map(Change::holder).toList();
+        for (int first = 0; first < losers.size(); first++) {
+            for (int second = first + 1; second < losers.size(); second++) {
+                if (losers.get(first) == losers.get(second)) return true;
+            }
+        }
+        return false;
     }
 
     /** Whether {@code shot} is {@code stored} with nothing changed, only with something added. */

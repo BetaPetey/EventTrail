@@ -131,6 +131,7 @@ public final class NamedMachineStores {
             new Cell(List.of(GADGETS+ "TemplateManagerContainer$SlotTemplateManager"), Set.of(),
                     InventorySlotRole.STORAGE),
             new Cell(List.of(CoalGeneratorStore.FUEL_SLOT), Set.of(), InventorySlotRole.MACHINE_FUEL),
+            new Cell(List.of(TackleBoxScreen.ROD_SLOT), Set.of(), InventorySlotRole.STORAGE),
             new Cell(List.of(AA_SLOT), AA_ACCESS, "inv", null, InventorySlotRole.STORAGE),
             new Cell(List.of(AA + "inventory.ContainerEnergizer$1", AA_SLOT), AA_ACCESS, "inv", null,
                     InventorySlotRole.STORAGE),

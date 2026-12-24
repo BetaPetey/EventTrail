@@ -199,7 +199,9 @@ public enum AdapterKey {
     /** Draconic Evolution #11 M: the reactor meltdown's own block-removal process. */
     DRACONIC_REACTOR_MELTDOWN(Kind.BRIDGE, "draconicevolution", "Draconic Evolution reactor meltdown"),
     MEKANISM_BIN(Kind.BRIDGE, "mekanism", "Mekanism Bin"),
-    CREATE_ADDITION(Kind.BRIDGE, "createaddition", "Create Crafts & Additions Rolling Mill");
+    CREATE_ADDITION(Kind.BRIDGE, "createaddition", "Create Crafts & Additions Rolling Mill"),
+    /** Draconic Evolution #8: fuel clicks in the reactor's screen. */
+    DRACONIC_REACTOR_FUEL(Kind.BRIDGE, "draconicevolution", "Draconic Evolution reactor fuel");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

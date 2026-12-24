@@ -29,12 +29,17 @@ public final class BlockEvidenceNormalizer {
     /** Native preimage stays unchanged; the producer supplies its frozen commit location. */
     public static AuditRecord toAuditRecord(CommittedBlockEvidence evidence, AuditLocation location) {
         Objects.requireNonNull(evidence, "evidence");
+        return toAuditRecord(evidence, location, DisplayNameResolver.capturedBlockStateDisplayName(
+                evidence.preimage().canonicalBlockState().storageText(), evidence.preimage().blockEntityEvidence()));
+    }
+
+    /** The same row under a name the producer knows better than the block does: which cable a cable block was. */
+    public static AuditRecord toAuditRecord(CommittedBlockEvidence evidence, AuditLocation location, String presentation) {
+        Objects.requireNonNull(evidence, "evidence");
         if (!evidence.preimage().dimensionId().equals(location.dimensionId())) throw new IllegalArgumentException("Frame dimension differs");
         ActorProvenance actor = evidence.actor();
         BlockAuditPreimage preimage = evidence.preimage();
         String technicalState = preimage.canonicalBlockState().storageText();
-        String presentation = DisplayNameResolver.capturedBlockStateDisplayName(
-                technicalState, preimage.blockEntityEvidence());
         BlockEffectPayload payload = BlockEffectPayloadAdapter.from(
                 actor,
                 technicalState,

@@ -325,7 +325,12 @@ final class DirectStoreSources {
         }
 
         boolean vending() {
-            return upgrades.containsKey(VENDING_UPGRADE);
+            return upgrades.containsKey(VENDING_UPGRADE) || upgrades.containsKey(FUNCTIONAL_VENDING);
+        }
+
+        /** Functional Storage's drawers: the hook at their own click says what they took and gave. */
+        boolean tellsWhatMoved() {
+            return upgrades.containsKey(FUNCTIONAL_VENDING) || upgrades.containsKey(FUNCTIONAL_VOID);
         }
 
         /** How many upgrades of {@code held}'s kind came in; 0 when none did or any other upgrade came or went too. */
@@ -368,9 +373,22 @@ final class DirectStoreSources {
         CompoundTag data = savedData(level, holder);
         savedItems(data, null, saved, savedPicture(data));
         Map<String, Long> upgrades = savedUpgrades(data);
+        if (enderDrawerVoids(holder)) upgrades.merge(FUNCTIONAL_VOID, 1L, Long::sum);
         CompoundTag whole = Collections.disjoint(upgrades.keySet(), ENDLESS_UPGRADES) ? null : data.copy();
         if (whole != null) whole.remove(REDRAW_NOTE);
         return new HandlerStore(readHandler(handler, false), saved, upgrades, whole, linked(data), missingDrawers(data));
+    }
+
+    /**
+     * The items the clicked block's NeoForge item handler shows; null only when the block has none. One that is too large, or
+     * has a loot table still to roll, is unreadable, and none of its slots is asked.
+     */
+    static Reading handlerItems(Level level, BlockPos position, BlockEntity holder) throws Unreadable {
+        IItemHandler handler = level.getCapability(Capabilities.ItemHandler.BLOCK, position, holder.getBlockState(),
+                holder, null);
+        if (handler == null) return null;
+        if (lootBehind(handler)) throw new Unreadable("loot");
+        return readHandler(handler, false);
     }
 
     private static CompoundTag savedData(Level level, BlockEntity holder) {
@@ -419,6 +437,17 @@ final class DirectStoreSources {
                 && PLAIN_UPGRADES.contains(upgrade.substring("storagedrawers:".length()));
     }
 
+    /** How many upgrades of one kind a block holds; {@code shared}: they are its whole linked group's. */
+    record Upgrades(long count, boolean shared) {
+        static final Upgrades NONE = new Upgrades(0, false);
+    }
+
+    static Upgrades upgrades(Level level, BlockEntity holder, Item upgrade) {
+        CompoundTag data = savedData(level, holder);
+        return new Upgrades(savedUpgrades(data).getOrDefault(BuiltInRegistries.ITEM.getKey(upgrade).toString(), 0L),
+                linked(data));
+    }
+
     /** Sophisticated Storage's note to redraw a block. It says nothing about items, and any save of the block clears it. */
     private static final String REDRAW_NOTE = "updateBlockRender";
 
@@ -434,6 +463,9 @@ final class DirectStoreSources {
 
     /** Storage Drawers' creative upgrade: the drawer always shows the same huge number, whatever goes in or out. */
     private static final String VENDING_UPGRADE = "storagedrawers:creative_vending_upgrade";
+    /** Functional Storage's one, of the same kind. Its ordinary drawers have an adapter; this is for its other ones. */
+    private static final String FUNCTIONAL_VENDING = "functionalstorage:creative_vending_upgrade";
+    private static final String FUNCTIONAL_VOID = "functionalstorage:void_upgrade";
 
     static boolean vendingUpgrade(ItemStack stack) {
         return InventoryItemIdentity.of(stack).registryId().equals(VENDING_UPGRADE);
@@ -441,12 +473,27 @@ final class DirectStoreSources {
 
     /** That one, and those that let a full drawer or barrel swallow more of what it holds. */
     private static final Set<String> ENDLESS_UPGRADES = Set.of(VENDING_UPGRADE, "storagedrawers:void_upgrade",
-            "sophisticatedstorage:void_upgrade", "sophisticatedstorage:advanced_void_upgrade");
+            "sophisticatedstorage:void_upgrade", "sophisticatedstorage:advanced_void_upgrade", FUNCTIONAL_VENDING,
+            FUNCTIONAL_VOID);
 
     /**
-     * The upgrades in a Storage Drawers drawer or a Sophisticated Storage block: only the places where these mods save
-     * them, so an upgrade that lies in the block as an item is none. A linked block saves none of its own, only the
-     * picture of the group's, with an empty entry for each empty place; any other block's picture would count twice.
+     * Whether {@code holder} is an Ender Drawer of Functional Storage that voids. Within half a second it uses up the void
+     * upgrade put into it, and from then on all Ender Drawers of its frequency void: the world's data says so, not the block.
+     */
+    private static boolean enderDrawerVoids(BlockEntity holder) {
+        if (!holder.getClass().getName().equals("com.buuz135.functionalstorage.block.tile.EnderDrawerTile")) return false;
+        try {
+            return (boolean) holder.getClass().getMethod("isVoid").invoke(holder);
+        } catch (ReflectiveOperationException | LinkageError otherVersion) {
+            return false; // what it voids is then missing from the log
+        }
+    }
+
+    /**
+     * The upgrades in a drawer of Storage Drawers or Functional Storage or in a Sophisticated Storage block: only the
+     * places where these mods save them, so an upgrade that lies in the block as an item is none. A linked block saves
+     * none of its own, only the picture of the group's, with an empty entry for each empty place; any other block's
+     * picture would count twice.
      */
     private static Map<String, Long> savedUpgrades(CompoundTag data) {
         ListTag drawer = data.getList("Upgrades", Tag.TAG_COMPOUND);
@@ -454,7 +501,9 @@ final class DirectStoreSources {
         ListTag barrel = linked(data) ? wrapper.getCompound("renderInfo").getList("upgradeItems", Tag.TAG_COMPOUND)
                 : wrapper.getCompound("contents").getCompound("upgradeInventory").getList("Items", Tag.TAG_COMPOUND);
         Map<String, Long> upgrades = new HashMap<>();
-        for (ListTag list : List.of(drawer, barrel)) {
+        ListTag storage = data.getCompound("storageUpgrades").getList("Items", Tag.TAG_COMPOUND);
+        ListTag utility = data.getCompound("utilityUpgrades").getList("Items", Tag.TAG_COMPOUND);
+        for (ListTag list : List.of(drawer, barrel, storage, utility)) {
             for (Tag tag : list) {
                 CompoundTag upgrade = (CompoundTag) tag;
                 if (upgrade.isEmpty()) continue;

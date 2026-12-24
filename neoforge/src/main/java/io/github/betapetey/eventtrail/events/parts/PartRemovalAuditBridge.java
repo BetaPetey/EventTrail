@@ -31,6 +31,7 @@ import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationComp
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.EventTrailNbtUtil;
+import io.github.betapetey.eventtrail.util.EventTrailTextBounds;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -709,9 +710,17 @@ public final class PartRemovalAuditBridge {
      * @param unexplainedItems F6: the handed-over item identities left out because nothing explains them
      * @param refusedTypes     F6 (KL-134): the item types whose inventory gain was refused because a slot changed
      *                         both its data and its count
+     * @param machineUnclear   a machine fell and items of its own type were handed over beside it, so a kind of them has
+     *                         no certain count and no row
+     * @param cable            {@link #cableNotReceived}: the break row is named after it; else null
      */
-    record Outcome(Kind kind, List<ItemRow> itemRows, int unnamedPieces, int unexplainedItems, int refusedTypes) {
+    record Outcome(Kind kind, List<ItemRow> itemRows, int unnamedPieces, int unexplainedItems, int refusedTypes,
+                   boolean machineUnclear, InventoryItemIdentity cable) {
         static final Outcome NOTHING = new Outcome(Kind.NOTHING, List.of(), 0, 0, 0);
+
+        Outcome(Kind kind, List<ItemRow> itemRows, int unnamedPieces, int unexplainedItems, int refusedTypes) {
+            this(kind, itemRows, unnamedPieces, unexplainedItems, refusedTypes, false, null);
+        }
 
         Outcome(Kind kind, List<ItemRow> itemRows, int unnamedPieces) {
             this(kind, itemRows, unnamedPieces, 0, 0);
@@ -750,6 +759,8 @@ public final class PartRemovalAuditBridge {
      * @param refusedTypes        F6 (KL-134): the item types {@link PartRemovalItemCollector#refusedTypes} refused
      * @param blockItself         {@link #blockItself}: the block's only piece was the block itself
      * @param playerGains         the part of {@code handedOver} that went into the player's own inventory or cursor
+     * @param savedOwnKinds       the kinds of the block's own item that lay in it before the action
+     *                            ({@link PartRemovalItemCollector#savedKinds}), or null when that is not certain
      */
     record FinishFacts(
             boolean ownedByExistingPath,
@@ -762,12 +773,14 @@ public final class PartRemovalAuditBridge {
             String ownItemType,
             Set<String> refusedTypes,
             boolean blockItself,
-            Map<InventoryItemIdentity, Long> playerGains) {
+            Map<InventoryItemIdentity, Long> playerGains,
+            Set<InventoryItemIdentity> savedOwnKinds) {
         FinishFacts {
             savedTypes = savedTypes == null ? Set.of() : Set.copyOf(savedTypes);
             refusedTypes = refusedTypes == null ? Set.of() : Set.copyOf(refusedTypes);
         }
 
+        /** Without a word on where it went, everything handed over went to the player. */
         FinishFacts(
                 boolean ownedByExistingPath,
                 boolean checksPassed,
@@ -779,7 +792,7 @@ public final class PartRemovalAuditBridge {
                 String ownItemType,
                 Set<String> refusedTypes) {
             this(ownedByExistingPath, checksPassed, beforeFluidBlock, beforePieces, after, handedOver, savedTypes,
-                    ownItemType, refusedTypes, false, Map.of());
+                    ownItemType, refusedTypes, false, handedOver, null);
         }
 
         FinishFacts(
@@ -810,7 +823,14 @@ public final class PartRemovalAuditBridge {
      *
      * <p>The block gone and its only piece the block itself ({@link #blockItself}): the break row already names that
      * item, so it gets an item row only for what went into the player's own inventory or cursor. Thrown into the
-     * world it is an ordinary pickup later; in creative the mod may create no item at all.</p>
+     * world it is an ordinary pickup later; in creative the mod may create no item at all. The same holds for a lone
+     * cable or conduit that is another item than its block ({@link #cableNotReceived}).</p>
+     *
+     * <p>The block gone and no piece reported (an AE2 or Ender IO machine taken down with everything in it; the Owner's
+     * words of 12-23): what was inside is taken, on the ground too, but the machine itself only when it went to the
+     * player. So one item of the block's own type that lies on the ground has no item row. A machine can hold items of
+     * its own type: a kind of them (same item, same data) has a row only when its count is the same in every possible
+     * case, else none and one gap ({@link #ownItems}).</p>
      */
     static Outcome decide(FinishFacts facts) {
         if (facts.ownedByExistingPath() || !facts.checksPassed() || facts.after() == null) return Outcome.NOTHING;
@@ -834,24 +854,118 @@ public final class PartRemovalAuditBridge {
                 PartRemovalItemCollector.explained(facts.handedOver(), explainedTypes);
         List<ItemRow> rows = new ArrayList<>();
         int unnamed = 0;
-        if (gone && facts.blockItself()) {
+        boolean unclear = false;
+        InventoryItemIdentity cable = gone && !facts.blockItself()
+                ? cableNotReceived(considered, explained.kept(), facts.playerGains(), facts.refusedTypes()) : null;
+        String body = cable != null ? cable.registryId() : gone && facts.blockItself() ? facts.ownItemType() : null;
+        if (body != null) {
             explained.kept().forEach((item, count) -> {
-                long taken = item.registryId().equals(facts.ownItemType())
-                        ? facts.playerGains().getOrDefault(item, 0L) : count;
+                long taken = item.registryId().equals(body) ? facts.playerGains().getOrDefault(item, 0L) : count;
                 if (taken > 0L) rows.add(new ItemRow(item, taken, false));
             });
         } else {
-            explained.kept().forEach((item, count) -> rows.add(new ItemRow(item, count, false)));
+            // No piece at all: a machine taken down whole. One item of its own on the ground is the machine itself.
+            String machine = gone && considered.isEmpty() ? facts.ownItemType() : null;
+            Map<InventoryItemIdentity, Long> own = new LinkedHashMap<>();
+            explained.kept().forEach((item, count) -> {
+                if (item.registryId().equals(machine)) own.put(item, count);
+            });
+            OwnItems ownItems = ownItems(own, facts.playerGains(), facts.savedOwnKinds(),
+                    machine != null && facts.refusedTypes().contains(machine));
+            unclear = ownItems.unclear();
+            explained.kept().forEach((item, count) -> {
+                long taken = ownItems.taken().getOrDefault(item, count);
+                if (taken > 0L) rows.add(new ItemRow(item, taken, false));
+            });
             unnamed = pieceLine(considered, explained.kept(), rows);
         }
         return new Outcome(gone ? Outcome.Kind.BLOCK_GONE : Outcome.Kind.PIECES_LEFT, rows, unnamed,
-                explained.unexplained(), facts.refusedTypes().size());
+                explained.unexplained(), facts.refusedTypes().size(), unclear, cable);
+    }
+
+    /** What of a machine's own item type was taken, per kind, and whether a kind was left out as not certain. */
+    record OwnItems(Map<InventoryItemIdentity, Long> taken, boolean unclear) {
+    }
+
+    /**
+     * The machine is one of the items of its own type that were handed over. In the player's hands it is taken like its
+     * content; on the ground it is not. A kind counts only when its count is the same in every possible case: nothing
+     * of the type fell; one kind only, and all of it fell; or the saved data proves which one was the machine
+     * ({@link #provenMachine}). Else a kind that lies on the ground can be one too many: it is left out.
+     *
+     * @param unread a gain of the type could not be read (KL-134): the machine may be in the player's hands
+     */
+    static OwnItems ownItems(
+            Map<InventoryItemIdentity, Long> own, Map<InventoryItemIdentity, Long> playerGains,
+            Set<InventoryItemIdentity> savedKinds, boolean unread) {
+        Map<InventoryItemIdentity, Long> taken = new LinkedHashMap<>(own);
+        Set<InventoryItemIdentity> fallen = new HashSet<>();
+        boolean received = unread;
+        for (Map.Entry<InventoryItemIdentity, Long> kind : own.entrySet()) {
+            long gained = playerGains.getOrDefault(kind.getKey(), 0L);
+            if (kind.getValue() > gained) fallen.add(kind.getKey());
+            if (gained > 0L) received = true;
+        }
+        if (fallen.isEmpty()) return new OwnItems(taken, false);
+        InventoryItemIdentity machine = fallen.size() == 1 && !received
+                ? fallen.iterator().next() : unread ? null : provenMachine(own, savedKinds);
+        if (machine == null) {
+            fallen.forEach(kind -> taken.put(kind, 0L));
+            return new OwnItems(taken, true);
+        }
+        if (fallen.contains(machine)) taken.merge(machine, -1L, Long::sum);
+        return new OwnItems(taken, false);
+    }
+
+    /**
+     * The one item that was handed over although the block's saved data holds none of its kind: the machine itself. Null
+     * without certain saved data, when a saved kind was not handed over, or when it is not exactly one item.
+     */
+    static InventoryItemIdentity provenMachine(
+            Map<InventoryItemIdentity, Long> own, Set<InventoryItemIdentity> savedKinds) {
+        if (savedKinds == null || !own.keySet().containsAll(savedKinds)) return null;
+        Set<InventoryItemIdentity> notInside = new HashSet<>(own.keySet());
+        notInside.removeAll(savedKinds);
+        if (notInside.size() != 1) return null;
+        InventoryItemIdentity machine = notInside.iterator().next();
+        return own.get(machine) == 1L ? machine : null;
+    }
+
+    /**
+     * The one cable (AE2) or conduit (Ender IO) a gone block consisted of, when it did not reach the player, else null
+     * (the Owner's words of 12-23: "Alex broke", never "took"; with room in the inventory both). A cable beside a
+     * facade, and a part or facade that was a block's last piece, are not meant: they keep their rows.
+     */
+    static InventoryItemIdentity cableNotReceived(
+            List<PartReader.Piece> pieces, Map<InventoryItemIdentity, Long> handedOver,
+            Map<InventoryItemIdentity, Long> playerGains, Set<String> refusedTypes) {
+        if (pieces.size() != 1 || pieces.getFirst().item().isEmpty()) return null;
+        if (!cableOrConduit(pieces.getFirst().slot())) return null;
+        InventoryItemIdentity cable = InventoryItemIdentity.of(pieces.getFirst().item());
+        long handed = countOfType(handedOver, cable.registryId());
+        boolean onTheGround = handed > countOfType(playerGains, cable.registryId());
+        // Ender IO creates no item in creative: nobody got one. A refused gain is no such case: the player may have it.
+        boolean noItemAtAll = handed == 0L && !refusedTypes.contains(cable.registryId());
+        return onTheGround || noItemAtAll ? cable : null;
+    }
+
+    /** The slot keys the readers give a block's cable and a conduit. */
+    static boolean cableOrConduit(String slot) {
+        return slot.equals("cable") || slot.startsWith("conduit:") || slot.startsWith("conduit-h:");
+    }
+
+    private static long countOfType(Map<InventoryItemIdentity, Long> items, String type) {
+        long count = 0L;
+        for (Map.Entry<InventoryItemIdentity, Long> item : items.entrySet()) {
+            if (item.getKey().registryId().equals(type)) count += item.getValue();
+        }
+        return count;
     }
 
     /**
      * The block's only piece is the block itself: exactly the block's own item, with nothing added to it. A plain
      * Integrated Dynamics cable is. An AE2 cable is another item than its cable bus, and an Ender IO conduit carries
-     * the data that says which conduit it is, which the break row does not name: both stay pieces with their own row.
+     * the data that says which conduit it is, which the block's own name does not say: see {@link #cableNotReceived}.
      */
     static boolean blockItself(BlockState before, List<PartReader.Piece> pieces) {
         if (before == null || pieces.size() != 1) return false;
@@ -870,13 +984,24 @@ public final class PartRemovalAuditBridge {
             List<ItemStack> heldNow,
             List<ItemStack> entityStacks,
             Set<String> savedTypes) {
+        return removalOutcome(before, after, heldBefore, heldNow, entityStacks, savedTypes, null);
+    }
+
+    static Outcome removalOutcome(
+            PartSnapshot before,
+            PartSnapshot.After after,
+            List<ItemStack> heldBefore,
+            List<ItemStack> heldNow,
+            List<ItemStack> entityStacks,
+            Set<String> savedTypes,
+            Set<InventoryItemIdentity> savedOwnKinds) {
         Map<InventoryItemIdentity, Long> playerGains =
                 PartRemovalItemCollector.inventoryGains(heldBefore, heldNow, before.usedSlot());
         return decide(new FinishFacts(false, true, before.fluidBlock(), before.pieces(), after,
                 PartRemovalItemCollector.handedOver(playerGains, entityStacks), savedTypes,
                 ownItemType(before.state()),
                 PartRemovalItemCollector.refusedTypes(heldBefore, heldNow, before.usedSlot()),
-                blockItself(before.state(), before.pieces()), playerGains));
+                blockItself(before.state(), before.pieces()), playerGains, savedOwnKinds));
     }
 
     /** The inventory's slots, then the cursor: an item a removal puts on the cursor is in the player's hands too. */
@@ -934,6 +1059,17 @@ public final class PartRemovalAuditBridge {
     static Set<String> savedTypes(BlockEntityEvidence evidence, CompoundTag savedAtOpen) {
         Tag saved = evidence.capturedData().<Tag>map(tag -> tag).orElse(savedAtOpen);
         return PartRemovalItemCollector.savedItemTypes(saved, PartRemovalAuditBridge::registeredItem);
+    }
+
+    /** The kinds of the block's own item in the same saved data {@link #savedTypes} reads; null when not certain. */
+    private static Set<InventoryItemIdentity> savedOwnKinds(PartSnapshot before, CompoundTag savedAtOpen, ServerLevel level) {
+        try {
+            return PartRemovalItemCollector.savedKinds(
+                    before.preimage().blockEntityEvidence().capturedData().orElse(savedAtOpen),
+                    ownItemType(before.state()), level.getServer().registryAccess());
+        } catch (RuntimeException | LinkageError failure) {
+            return null;
+        }
     }
 
     /**
@@ -1111,6 +1247,10 @@ public final class PartRemovalAuditBridge {
     static List<AuditRecord> assemble(Outcome outcome, RowContext context, boolean withdrawalsEnabled) {
         if (outcome.kind() == Outcome.Kind.NOTHING) return List.of();
         List<AuditRecord> rows = new ArrayList<>();
+        // One name for the block in the whole action: the cable's, when no take says which cable it was.
+        String blockName = outcome.cable() == null ? containerLabel(context.preimage())
+                : EventTrailTextBounds.literalDisplayText(
+                        DisplayNameResolver.stackDisplayName(outcome.cable().stackWithCount(1)));
         if (outcome.kind() == Outcome.Kind.BLOCK_GONE) {
             Optional<CommittedBlockEvidence> evidence = CommittedBlockEvidence.verify(
                     AuditAction.BLOCK_BREAK,
@@ -1121,7 +1261,9 @@ public final class PartRemovalAuditBridge {
                     CommittedBlockEvidence.ProofKind.MOD_PIECE_REMOVAL_POST_STATE);
             // A gone block always differs from its before state; anything else is refused whole.
             if (evidence.isEmpty()) return List.of();
-            rows.add(BlockEvidenceNormalizer.toAuditRecord(evidence.get(), context.location()));
+            rows.add(outcome.cable() == null
+                    ? BlockEvidenceNormalizer.toAuditRecord(evidence.get(), context.location())
+                    : BlockEvidenceNormalizer.toAuditRecord(evidence.get(), context.location(), blockName));
         }
         if (withdrawalsEnabled && !outcome.itemRows().isEmpty()) {
             long sessionId = NEXT_SESSION.incrementAndGet();
@@ -1129,7 +1271,7 @@ public final class PartRemovalAuditBridge {
             AuditLocation location = context.location();
             BlockPos position = location.position();
             String dimension = location.dimensionId().toString();
-            ContainerTarget target = ContainerTarget.block(dimension, position, containerLabel(context.preimage()),
+            ContainerTarget target = ContainerTarget.block(dimension, position, blockName,
                     BackingContextKind.WORLD_BLOCK,
                     dimension + "|" + position.getX() + "," + position.getY() + "," + position.getZ());
             for (ItemRow item : outcome.itemRows()) {
@@ -1688,7 +1830,8 @@ public final class PartRemovalAuditBridge {
                     withCursor(before.inventory(), action.cursorAtOpen),
                     withCursor(inventoryCopy(action.player), cursorCopy(action.player)),
                     presentStacks(action),
-                    savedTypes(before.preimage().blockEntityEvidence(), action.savedAtOpen));
+                    savedTypes(before.preimage().blockEntityEvidence(), action.savedAtOpen),
+                    before.pieces().isEmpty() ? savedOwnKinds(before, action.savedAtOpen, action.level) : null);
             if (outcome.kind() == Outcome.Kind.NOTHING) return;
             RowContext context = new RowContext(
                     action.actor,
@@ -1735,6 +1878,12 @@ public final class PartRemovalAuditBridge {
                 warn(row.key(), "item-changed-in-place", count -> name(row.key()) + ": " + count
                         + " action(s) changed both the data and the count of one inventory stack"
                         + " (item-changed-in-place); no row was written for that item type's inventory gain");
+            }
+            if (outcome.machineUnclear()) {
+                EventTrailManager.getInstance().countDroppedCaptures(1);
+                warn(row.key(), "machine-item-unclear", count -> name(row.key()) + ": " + count
+                        + " action(s) took down a block that fell among items of its own type"
+                        + " (machine-item-unclear); no row was written for those whose count is not certain");
             }
             List<AuditRecord> rows = assemble(outcome, context, withdrawalsEnabled);
             if (rows.isEmpty()) {

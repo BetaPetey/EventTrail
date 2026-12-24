@@ -3,10 +3,14 @@ package io.github.betapetey.eventtrail.events.parts;
 import io.github.betapetey.eventtrail.events.block.BlockAuditLimits;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
@@ -47,6 +51,8 @@ public final class PartRemovalItemCollector {
     static final int MAX_SAVED_NODES = BlockAuditLimits.MAX_NBT_NODES;
     /** F6: longest string {@link #savedItemTypes} tries as an item id. */
     static final int MAX_SAVED_ID_CHARS = 256;
+    /** The keys of a saved item {@link #savedKinds} understands: the game's own, a slot number, AE2's amount and kind. */
+    private static final Set<String> SAVED_ITEM_KEYS = Set.of("id", "count", "components", "Slot", "#", "#t");
 
     /** The filter's answer for one joining item entity. */
     enum Verdict {
@@ -256,6 +262,56 @@ public final class PartRemovalItemCollector {
             }
         }
         return types;
+    }
+
+    /**
+     * The kinds (item and all its data) of one item type that lay in a block, from its saved data; null when they
+     * can't be told for certain: no saved data, more than {@value #MAX_SAVED_NODES} tags, the type named anywhere but
+     * as the {@code id} of a plainly saved item (AE2's and the game's own forms, {@link #SAVED_ITEM_KEYS}), or an item
+     * that can't be rebuilt. What lies inside such an item is part of its data; an own item inside another item
+     * (a cell) is reported too, and as it is never handed over by itself the caller then has no proof.
+     */
+    static Set<InventoryItemIdentity> savedKinds(Tag saved, String type, HolderLookup.Provider registries) {
+        if (saved == null || type == null) return null;
+        Set<InventoryItemIdentity> kinds = new HashSet<>();
+        ArrayDeque<Tag> open = new ArrayDeque<>();
+        open.push(saved);
+        int visited = 0;
+        while (!open.isEmpty()) {
+            Tag tag = open.pop();
+            visited++;
+            if (tag instanceof CompoundTag compound) {
+                if (compound.contains(type)) return null;
+                if (compound.get("id") instanceof StringTag id && id.getAsString().equals(type)) {
+                    if (!SAVED_ITEM_KEYS.containsAll(compound.getAllKeys())) return null;
+                    ItemStack stack = savedKind(compound, registries);
+                    if (stack.isEmpty()) return null;
+                    kinds.add(InventoryItemIdentity.of(stack));
+                    continue;
+                }
+                for (String key : compound.getAllKeys()) open.push(compound.get(key));
+            } else if (tag instanceof ListTag list) {
+                for (Tag value : list) open.push(value);
+            } else if (tag instanceof StringTag text && namesType(text.getAsString(), type)) {
+                return null;
+            }
+            if (visited + open.size() > MAX_SAVED_NODES) return null;
+        }
+        return kinds;
+    }
+
+    /** The saved item without its count: a mod may save more than the item codec's 99, or under another key. */
+    private static ItemStack savedKind(CompoundTag saved, HolderLookup.Provider registries) {
+        CompoundTag kind = new CompoundTag();
+        kind.put("id", saved.get("id").copy());
+        if (saved.contains("components")) kind.put("components", saved.get("components").copy());
+        return ItemStack.CODEC.parse(RegistryOps.create(NbtOps.INSTANCE, registries), kind).result()
+                .orElse(ItemStack.EMPTY);
+    }
+
+    /** The type itself, or the type inside a longer text that is not simply another id. */
+    private static boolean namesType(String text, String type) {
+        return text.equals(type) || text.contains(type) && ResourceLocation.tryParse(text) == null;
     }
 
     private static boolean changedInPlace(ItemStack old, ItemStack current) {

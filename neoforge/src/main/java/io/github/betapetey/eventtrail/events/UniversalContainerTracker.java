@@ -78,6 +78,7 @@ import io.github.betapetey.eventtrail.inventory.spi.MenuTransactionAdapterRegist
 import io.github.betapetey.eventtrail.inventory.spi.ObservationStrategy;
 import io.github.betapetey.eventtrail.inventory.view.BoundedMenuInventoryView;
 import static io.github.betapetey.eventtrail.inventory.core.MenuInventoryLimits.MAX_MENU_DESCRIPTORS;
+import io.github.betapetey.eventtrail.mixin.CompoundContainerAccessor;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
@@ -104,13 +105,16 @@ import net.minecraft.world.entity.HasCustomInventoryScreen;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.inventory.RecipeBookMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -576,7 +580,7 @@ public final class UniversalContainerTracker {
             if (session == null || !session.isAe2Machine() || player.containerMenu != session.menu
                     || player.isSpectator()) return null;
             ActionToken token = captureMenuAction(player, session.menu,
-                    AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, ClickType.QUICK_MOVE);
+                    AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, -1, ClickType.QUICK_MOVE);
             if (token != null) {
                 token.fluidsBefore = machineFluids(player, session);
                 session.screenPacket = token;
@@ -2267,9 +2271,19 @@ public final class UniversalContainerTracker {
             AbstractContainerMenu menu,
             int clickedSlotIndex,
             ClickType clickType) {
+        return beforeMenuAction(player, menu, clickedSlotIndex, -1, clickType);
+    }
+
+    /** Captures the same packet boundary with the native button for a quick-craft phase. */
+    public static ActionToken beforeMenuAction(
+            ServerPlayer player,
+            AbstractContainerMenu menu,
+            int clickedSlotIndex,
+            int button,
+            ClickType clickType) {
         // R2-menu: the outermost catch of this entry point; a failure never stops the click itself.
         try {
-            ActionToken token = captureMenuAction(player, menu, clickedSlotIndex, clickType);
+            ActionToken token = captureMenuAction(player, menu, clickedSlotIndex, button, clickType);
             // A click in the player's own inventory has no session, and no container that a throw could take from.
             if (token != null && token.session != null && !token.authoritative()) {
                 token.session.throwClick = ThrowClick.of(player, token);
@@ -2365,7 +2379,7 @@ public final class UniversalContainerTracker {
                     || session.strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL) {
                 return null;
             }
-            return captureMenuAction(player, menu, AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, ClickType.QUICK_MOVE);
+            return captureMenuAction(player, menu, AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, -1, ClickType.QUICK_MOVE);
         } catch (Throwable failure) {
             entryFailed("recipe placement capture", player, failure);
             return null;
@@ -2376,6 +2390,7 @@ public final class UniversalContainerTracker {
             ServerPlayer player,
             AbstractContainerMenu menu,
             int clickedSlotIndex,
+            int button,
             ClickType clickType) {
         if (player == null || menu == null || !preparePlayerTracking(player)) return null;
         // F7 (KL-168): a click in a screen is an input that can open another screen in this tick. Counted after the
@@ -2425,6 +2440,9 @@ public final class UniversalContainerTracker {
         }
         if (session.strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL) return null;
 
+        ChestCommandContext chestCommand = isNativeChest(session)
+                ? new ChestCommandContext(CommandEntryCount.count(), CommandPresence.inCommand())
+                : null;
         long adapterFailures = GuardedMenuAdapter.failuresOnThisThread();
         try {
             Optional<BooleanSupplier> actionGuard = captureActionGuard(session.adapter,
@@ -2498,7 +2516,13 @@ public final class UniversalContainerTracker {
                 session.cursorProvenanceLost = true;
                 return null;
             }
-            return new ActionToken(
+            CreativeChestDrag creativeDrag = chestCommand != null && clickType == ClickType.QUICK_CRAFT && button >= 0
+                    && AbstractContainerMenu.getQuickcraftHeader(button) == AbstractContainerMenu.QUICKCRAFT_HEADER_END
+                    && clickedSlotIndex == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE
+                    && before.custody().cursor().size() == 1
+                    ? new CreativeChestDrag(player, session, button, before.custody().cursor().entrySet().iterator().next())
+                    : null;
+            ActionToken token = new ActionToken(
                     player,
                     session,
                     session.nextActionSequence(),
@@ -2514,7 +2538,11 @@ public final class UniversalContainerTracker {
                     beforeAcceptingDepositRoles,
                     filterCells,
                     guessedOutputs,
-                    resultProbe);
+                    resultProbe,
+                    chestCommand,
+                    creativeDrag);
+            session.creativeChestDrag = creativeDrag;
+            return token;
         } catch (RuntimeException | LinkageError failure) {
             endActionOrSession(player, session, adapterFailures, "pre-action");
             LOGGER.warn("Container action capture failed for {}; no transaction was attributed ({})",
@@ -2522,6 +2550,71 @@ public final class UniversalContainerTracker {
                     EventTrailDiagnostics.safeFailureSummary(failure));
             return null;
         }
+    }
+
+    private static boolean isNativeChest(Session session) {
+        if (session.menu.getClass() != ChestMenu.class || session.adapter != STANDARD_PHYSICAL
+                || session.physicalLocation == null) return false;
+        Container backing = ((ChestMenu) session.menu).getContainer();
+        if (session.physicalContainer != backing) return false;
+        return switch (session.target.backingContextKind()) {
+            case WORLD_BLOCK -> isPlacedChest(backing);
+            case COMPOUND_BLOCK -> backing instanceof CompoundContainer
+                    && backing instanceof CompoundContainerAccessor parts
+                    && isPlacedChest(parts.eventtrail$firstContainer()) && isPlacedChest(parts.eventtrail$secondContainer());
+            default -> false;
+        };
+    }
+
+    private static boolean isPlacedChest(Container backing) {
+        return backing instanceof ChestBlockEntity chest && chest.getBlockState().is(Blocks.CHEST);
+    }
+
+    /** Observes vanilla's own drag state at the native click entry. Packet mode bits do not establish creative mode. */
+    public static void observeNativeChestDrag(
+            Player player, AbstractContainerMenu menu, int slot, int button, ClickType type,
+            int dragType, int dragStatus) {
+        if (type != ClickType.QUICK_CRAFT) return;
+        CreativeChestDrag drag = null;
+        try {
+            drag = openCreativeChestDrag(player, menu);
+            if (drag == null) return;
+            if (drag.nativeCommit || drag.cancelledRelease) {
+                drag.invalid = true; // another quick-craft entered during this release
+            } else if (slot == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE && drag.button == button) {
+                if (dragStatus == AbstractContainerMenu.QUICKCRAFT_HEADER_CONTINUE) {
+                    drag.nativeCommit = dragType == AbstractContainerMenu.QUICKCRAFT_TYPE_CLONE;
+                } else {
+                    drag.cancelledRelease = button == AbstractContainerMenu.getQuickcraftMask(
+                            AbstractContainerMenu.QUICKCRAFT_HEADER_END, AbstractContainerMenu.QUICKCRAFT_TYPE_CLONE);
+                }
+            }
+        } catch (Throwable failure) {
+            if (drag != null) drag.invalid = true;
+        }
+    }
+
+    /** Brackets only vanilla's selected-slot setter in the quick-craft commit loop. Never throws into the click. */
+    public static Runnable beforeNativeChestDragWrite(
+            Player player, AbstractContainerMenu menu, Slot slot, ItemStack proposed) {
+        CreativeChestDrag drag = null;
+        try {
+            drag = openCreativeChestDrag(player, menu);
+            return drag != null && drag.nativeCommit ? drag.beforeWrite(slot, proposed) : null;
+        } catch (Throwable failure) {
+            if (drag != null) drag.invalid = true;
+            return null;
+        }
+    }
+
+    private static CreativeChestDrag openCreativeChestDrag(Player player, AbstractContainerMenu menu) {
+        if (!(player instanceof ServerPlayer serverPlayer) || menu.getClass() != ChestMenu.class) return null;
+        Session session = SESSIONS.get(serverPlayer.getUUID());
+        if (session == null || !session.actionInProgress || session.menu != menu || player.containerMenu != menu) {
+            return null;
+        }
+        CreativeChestDrag drag = session.creativeChestDrag;
+        return drag != null && drag.player == player ? drag : null;
     }
 
     /**
@@ -3044,6 +3137,12 @@ public final class UniversalContainerTracker {
                 finishInventoryStash(player, menu, token, override);
                 return;
             }
+            CreativeChestDrag creativeDrag = token.creativeDrag;
+            if (creativeDrag != null) {
+                if (creativeDrag.finished) return;
+                creativeDrag.finished = true;
+                session.creativeChestDrag = null;
+            }
             if (token.cannonBoatClickEnded) return;
             var boatToss = token.endCannonBoatThrow(true);
             if (token.authoritative()) {
@@ -3142,7 +3241,15 @@ public final class UniversalContainerTracker {
                     actionGuardRefused(session);
                     return;
                 }
-                CapturedActionState after = settleTackleBox(menu, token, capturePhysicalAction(player, session));
+                CapturedActionState captured = capturePhysicalAction(player, session);
+                if (captured != null && TackleBoxScreen.isMenu(menu) && TackleBoxScreen.cellsOutOfDate(token.before.device(),
+                        captured.device(), token.before.custody(), captured.custody())) {
+                    session.clearUnresolvedActionEvidence();
+                    session.cursorProvenanceLost = true;
+                    RecordingGaps.drop(adapterKey(session.adapter), RecordingGaps.Gap.ACTION_CONTEXT_CHANGED, "rod-changed");
+                    return;
+                }
+                CapturedActionState after = settleTackleBox(menu, token, captured);
                 if (after == null) {
                     endActionOrSession(player, session, adapterFailures, "post-action");
                     return;
@@ -3225,6 +3332,7 @@ public final class UniversalContainerTracker {
                                         keyed.before(), keyed.after(), session.cursorEscrow)
                                 : PhysicalInventoryActionCorrelator.correlate(
                                         keyed.before(), keyed.after(), session.cursorEscrow);
+                PhysicalInventoryActionCorrelator.Result ordinary = result;
                 MenuTransactionAdapter.StackTransition acceptedTransition = null;
                 // A scanner drag is credited only from its exact before/after delta: the stack-transition retry
                 // rewrites the before snapshot from an adapter's witness, which a drag never has (scanner sessions
@@ -3313,7 +3421,17 @@ public final class UniversalContainerTracker {
                         }
                     }
                 }
-                if (!result.accepted() && overrideProof.isPresent()) {
+                boolean checkedCreativeRelease = creativeDrag != null
+                        && (creativeDrag.nativeCommit || creativeDrag.cancelledRelease);
+                if (checkedCreativeRelease) {
+                    // The native writes must explain the whole release before the ordinary role and sink path; none
+                    // of the readings above may speak for it.
+                    result = creativeDrag.reconcile(token, after, ordinary, overrideProof.isPresent());
+                    acceptedTransition = null;
+                    filterMove = null;
+                    nestedRoles = null;
+                }
+                if (!checkedCreativeRelease && !result.accepted() && overrideProof.isPresent()) {
                     NestedClickCustody.Outcome nested = NestedClickCustody.resolve(
                             overrideProof.orElseThrow(),
                             classifyClickedRole(player, session, overrideProof.orElseThrow().menuSlotIndex()),
@@ -3350,7 +3468,7 @@ public final class UniversalContainerTracker {
                                 || CommandPresence.inCommand());
                 if (!result.accepted()) {
                     if (overrideProof.isEmpty() && !adapterFailedSince(adapterFailures)
-                            && isCreativeClone(player, session, token, after, result)) {
+                            && !token.chestCommandTainted() && isCreativeClone(player, session, token, after, result)) {
                         // FU-301 (Owner D5, 2:17 PM 11-29: "Where they got the item doesn't matter"): a creative
                         // middle-click clone only put a copy on the empty cursor; nothing left or entered the device
                         // or the player's inventory. It writes no row and is not a recording gap. The cursor now holds
@@ -3426,7 +3544,7 @@ public final class UniversalContainerTracker {
                             EventTrailDiagnostics.sanitizeLogValue(player.getName().getString(), 64),
                             result.failureReason());
                     boolean escrowPublished = false;
-                    if (escrowWithdrawal.isPresent() && !token.isCannonBoatThrow()) {
+                    if (!checkedCreativeRelease && escrowWithdrawal.isPresent() && !token.isCannonBoatThrow()) {
                         if (refusePoweredSawCommand(token)) return;
                         if (!cookingPotCommand && compatibleEscrow && !adapterFailedSince(adapterFailures)) {
                             var held = heldTakeEvidence(player, session, token.actionSequence,
@@ -3502,7 +3620,7 @@ public final class UniversalContainerTracker {
                         !(provenFilterMove != null && provenFilterMove.covers(transfer))
                         && !isTransferCompatibleWithAction(player, token, transfer, provenTransition));
                 boolean commandTaintedTake = (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
-                        && token.commandTaintedStorageTransfer();
+                        && (token.commandTaintedStorageTransfer() || token.chestCommandTainted());
                 boolean commandTaintedGeneratorTake =
                         (result.nextEscrow().isPresent() || roleResult.nextEscrow().isPresent())
                                 && token.generatorCommandTainted();
@@ -3761,7 +3879,7 @@ public final class UniversalContainerTracker {
                 ? InventorySlotRole.PLAYER : InventorySlotRole.UNKNOWN;
         ContainerTarget inventory = stashInventoryTarget(player);
         ActionToken token = new ActionToken(player, null, 1L, menu, before, clickType, role, slot,
-                Optional.empty(), inventory, Optional.empty(), Optional.empty(), Map.of(), Map.of(), List.of(), null);
+                Optional.empty(), inventory, Optional.empty(), Optional.empty(), Map.of(), Map.of(), List.of(), null, null, null);
         ACTIVE_INVENTORY_STASH.set(token);
         return token;
     }
@@ -4151,7 +4269,7 @@ public final class UniversalContainerTracker {
                     || session.strategy != ObservationStrategy.ACTION_SCOPED_PHYSICAL) {
                 return null;
             }
-            return captureMenuAction(serverPlayer, menu, AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, ClickType.QUICK_MOVE);
+            return captureMenuAction(serverPlayer, menu, AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, -1, ClickType.QUICK_MOVE);
         } catch (Throwable failure) {
             entryFailed("menu button capture", player instanceof ServerPlayer sp ? sp : null, failure);
             return null;
@@ -5205,7 +5323,7 @@ public final class UniversalContainerTracker {
             ActionToken token,
             PhysicalInventoryRoleResolver.RoleTransfer transfer,
             MenuTransactionAdapter.StackTransition transition) {
-        if (commandRanDuringOwnedFuelDeposit(token, transfer)) return false;
+        if (token.chestCommandTainted() || commandRanDuringOwnedFuelDeposit(token, transfer)) return false;
         ItemStack probe = transfer.item().stackWithCount(1);
         MenuAdapterContext context = new MenuAdapterContext(
                 token.session.menu, player, token.session.physicalContainer != null);
@@ -7443,6 +7561,154 @@ public final class UniversalContainerTracker {
                 target.accessKind(), target.backingContextKind(), target.stableContextKey());
     }
 
+    private record ChestCommandContext(long entryCount, boolean activeAtCapture) {
+        boolean tainted() {
+            return activeAtCapture || CommandEntryCount.count() != entryCount || CommandPresence.inCommand();
+        }
+    }
+
+    /**
+     * One creative release on the native chest menu. The actual setter calls identify selected, accepted slots.
+     * Matching every chest cell to those calls excludes incidental changes even when the item identities are equal.
+     */
+    private static final class CreativeChestDrag {
+        private final ServerPlayer player;
+        private final Session session;
+        private final int button;
+        private final InventoryItemIdentity item;
+        private final long carriedCount;
+        private final boolean creativeAtCapture;
+        private final Map<Integer, DragWrite> chestWrites = new HashMap<>();
+        private final Map<Integer, DragWrite> playerWrites = new HashMap<>();
+        private boolean nativeCommit;
+        private boolean cancelledRelease;
+        private boolean writing;
+        private boolean invalid;
+        private boolean finished;
+
+        private CreativeChestDrag(ServerPlayer player, Session session, int button,
+                Map.Entry<InventoryItemIdentity, Long> carried) {
+            this.player = player;
+            this.session = session;
+            this.button = button;
+            this.item = carried.getKey();
+            this.carriedCount = carried.getValue();
+            this.creativeAtCapture = player.hasInfiniteMaterials();
+        }
+
+        private Runnable beforeWrite(Slot slot, ItemStack proposed) {
+            if (invalid) return null;
+            Container container = slot.container;
+            boolean chest = container == session.physicalContainer;
+            int index = slot.getSlotIndex();
+            if (writing || (!chest && container != player.getInventory())
+                    || slot.index < 0 || slot.index >= session.menu.slots.size()
+                    || session.menu.getSlot(slot.index) != slot
+                    || index < 0 || index >= container.getContainerSize()) {
+                invalid = true;
+                return null;
+            }
+            DragStack before = DragStack.capture(container.getItem(index));
+            DragStack expected = DragStack.capture(proposed);
+            if ((before.count() != 0 && !item.equals(before.item())) || !item.equals(expected.item())
+                    || expected.count() < before.count()) {
+                invalid = true;
+                return null;
+            }
+            Map<Integer, DragWrite> writes = chest ? chestWrites : playerWrites;
+            if (writes.putIfAbsent(index, new DragWrite(before, expected)) != null) {
+                invalid = true;
+                return null;
+            }
+            writing = true;
+            return () -> {
+                try {
+                    if (!expected.equals(DragStack.capture(container.getItem(index)))) invalid = true;
+                } catch (Throwable failure) {
+                    invalid = true;
+                } finally {
+                    writing = false;
+                }
+            };
+        }
+
+        private PhysicalInventoryActionCorrelator.Result reconcile(
+                ActionToken token, CapturedActionState after, PhysicalInventoryActionCorrelator.Result ordinary,
+                boolean handledOverride) {
+            var rejected = new PhysicalInventoryActionCorrelator.Result(false, List.of(), Optional.empty(),
+                    PhysicalInventoryActionCorrelator.FailureReason.AMBIGUOUS_CUSTODY_FLOW);
+            if (cancelledRelease) {
+                // A release that vanilla discarded can be a no-op. Its bracket cannot prove unrelated movement.
+                return !invalid && !handledOverride && token.before.custody().equals(after.custody())
+                        && token.before.device().slots().equals(after.device().slots()) ? ordinary : rejected;
+            }
+            if (invalid || writing || handledOverride || token.chestCommandTainted()
+                    || !creativeAtCapture || !player.hasInfiniteMaterials()
+                    || player.isSpectator() || EventTrailEventHandler.isFakePlayer(player)
+                    || (!ordinary.accepted() && ordinary.failureReason()
+                            != PhysicalInventoryActionCorrelator.FailureReason.NON_CONSERVING_ACTION)) {
+                return ordinary.accepted() ? rejected : ordinary;
+            }
+            List<BoundedMenuInventoryView.CapturedSlot> beforeSlots = token.before.device().slots();
+            List<BoundedMenuInventoryView.CapturedSlot> afterSlots = after.device().slots();
+            if (beforeSlots.size() != afterSlots.size()
+                    || beforeSlots.size() != session.physicalContainer.getContainerSize()) return rejected;
+
+            long chestIncrease = 0L;
+            int matchedWrites = 0;
+            for (int i = 0; i < beforeSlots.size(); i++) {
+                var before = beforeSlots.get(i);
+                var committed = afterSlots.get(i);
+                DragWrite write = chestWrites.get(before.backingSlotIndex());
+                if (write == null) {
+                    if (!before.equals(committed)) return rejected;
+                    continue;
+                }
+                if (before.backingSlotIndex() != committed.backingSlotIndex() || before.role() != InventorySlotRole.STORAGE
+                        || committed.role() != InventorySlotRole.STORAGE || !write.before().matches(before)
+                        || !write.committed().matches(committed)) return rejected;
+                matchedWrites++;
+                chestIncrease += write.increase();
+            }
+            if (matchedWrites != chestWrites.size()) return rejected;
+
+            long playerIncrease = playerWrites.values().stream().mapToLong(DragWrite::increase).sum();
+            Map<InventoryItemIdentity, Long> expectedPlayer = new HashMap<>(token.before.custody().player());
+            if (playerIncrease > 0L) expectedPlayer.merge(item, playerIncrease, Long::sum);
+            long remaining = carriedCount - chestIncrease - playerIncrease;
+            Map<InventoryItemIdentity, Long> expectedCursor = remaining > 0L ? Map.of(item, remaining) : Map.of();
+            if (!expectedPlayer.equals(after.custody().player()) || !expectedCursor.equals(after.custody().cursor())) {
+                return rejected;
+            }
+
+            // A conserving release may return a live take to the chest or settle it into personal slots.
+            // Keep the correlator's actual transfer and remaining escrow for ordinary role reconciliation.
+            if (ordinary.accepted()) return ordinary;
+            if (session.cursorEscrow.isPresent() || token.priorRoleEscrow.isPresent()) return ordinary;
+
+            List<PhysicalInventoryActionCorrelator.Transfer> transfers = chestIncrease == 0L ? List.of()
+                    : List.of(new PhysicalInventoryActionCorrelator.Transfer(
+                            TransactionDirection.DEPOSIT, item, chestIncrease));
+            return new PhysicalInventoryActionCorrelator.Result(true, transfers, Optional.empty(),
+                    PhysicalInventoryActionCorrelator.FailureReason.NONE);
+        }
+    }
+
+    private record DragStack(InventoryItemIdentity item, int count) {
+        private static DragStack capture(ItemStack stack) {
+            return stack.isEmpty() ? new DragStack(null, 0)
+                    : new DragStack(InventoryItemIdentity.of(stack), stack.getCount());
+        }
+
+        private boolean matches(BoundedMenuInventoryView.CapturedSlot slot) {
+            return count == slot.count() && Objects.equals(item, slot.item().orElse(null));
+        }
+    }
+
+    private record DragWrite(DragStack before, DragStack committed) {
+        private long increase() { return (long) committed.count() - before.count(); }
+    }
+
     /** Opaque pre-action token carried only across the single wrapped menu call. */
     public static final class ActionToken {
         private final UUID playerId;
@@ -7490,6 +7756,8 @@ public final class UniversalContainerTracker {
         private NeoForgeItemDropAuditBridge.CannonBoatThrow cannonBoatThrow;
         private int cannonBoatThrowButton;
         private boolean cannonBoatClickEnded;
+        private final ChestCommandContext chestCommand;
+        private final CreativeChestDrag creativeDrag;
         private boolean authoritativeOverflowReported;
         /**
          * GF-WARNINGS r3 (MINOR-3): the thread that made this token and what it had counted then, read again by
@@ -7524,7 +7792,9 @@ public final class UniversalContainerTracker {
                 Map<InventoryItemIdentity, Set<InventorySlotRole>> beforeAcceptingDepositRoles,
                 Map<InventoryItemIdentity, Long> filterCells,
                 List<GuessedOutput> guessedOutputs,
-                MenuResultProbe resultProbe) {
+                MenuResultProbe resultProbe,
+                ChestCommandContext chestCommand,
+                CreativeChestDrag creativeDrag) {
             this.playerId = player.getUUID();
             this.player = player;
             this.session = session;
@@ -7570,6 +7840,8 @@ public final class UniversalContainerTracker {
             this.commandAtCapture = CommandPresence.inCommand();
             this.commandActiveAtCapture = session != null && WholeMenuPhysicalTargetResolver.isCookingPotMenu(session.menu)
                     && CommandPresence.inCommand();
+            this.chestCommand = chestCommand;
+            this.creativeDrag = creativeDrag;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -7612,6 +7884,8 @@ public final class UniversalContainerTracker {
             this.storageCommandAtCapture = false;
             this.commandAtCapture = false;
             this.commandActiveAtCapture = false;
+            this.chestCommand = null;
+            this.creativeDrag = null;
             this.countedKey = sessionKey(session);
             this.countedMark = AdapterFailSafe.countedOnThisThread(countedKey);
         }
@@ -7626,6 +7900,11 @@ public final class UniversalContainerTracker {
         private boolean isCannonBoatThrow() {
             return clickType == ClickType.THROW && clickedSlotIndex >= 0 && clickedSlotIndex < 2
                     && clickedRole.isRealDeviceCustody() && session.isCannonBoat();
+        }
+
+        /** Only a middle-drag's own release: its stacks come from nowhere, so a command inside it could have made them. */
+        private boolean chestCommandTainted() {
+            return creativeDrag != null && creativeDrag.nativeCommit && chestCommand.tainted();
         }
 
         private boolean commandTaintedStorageTransfer() {
@@ -7704,6 +7983,7 @@ public final class UniversalContainerTracker {
         /** The open action, while it is one of this screen's own packets rather than a click. */
         private ActionToken screenPacket;
         private ScannerDrag scannerDrag;
+        private CreativeChestDrag creativeChestDrag;
         private Optional<PhysicalInventoryActionCorrelator.CursorEscrow> cursorEscrow =
                 Optional.empty();
         private Optional<PhysicalInventoryRoleResolver.RoleEscrow> cursorRoleEscrow =
@@ -7935,6 +8215,7 @@ public final class UniversalContainerTracker {
             actionInProgress = false;
             throwClick = null;
             reconciledRobitDropAction = 0;
+            creativeChestDrag = null;
             clearUnresolvedActionEvidence();
         }
 

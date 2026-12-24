@@ -4,8 +4,12 @@ import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCo
 import io.github.betapetey.eventtrail.inventory.spi.MenuPhysicalBacking;
 import io.github.betapetey.eventtrail.inventory.spi.MenuSlotAccess;
 import io.github.betapetey.eventtrail.inventory.view.BoundedMenuInventoryView;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
@@ -25,15 +29,16 @@ public final class TackleBoxScreen {
     private static final String MENU = AQUACULTURE + "inventory.container.TackleBoxContainer";
     private static final String BOX = AQUACULTURE + "block.blockentity.TackleBoxBlockEntity";
     static final String ROD_SLOT = AQUACULTURE + "inventory.container.slot.SlotFishingRod";
+    private static final ResourceLocation ROD_CONTENTS =
+            ResourceLocation.fromNamespaceAndPath("aquaculture", "rod_inventory");
     private static final int ROD_CELLS = 4;
     private static final int BAIT = 2;
     private static final int BOX_CELLS = 17;
 
     private TackleBoxScreen() {}
 
-    /** The box is not tracked yet: with two players at one box, a take that never happened could be logged. */
     public static boolean isMenu(AbstractContainerMenu menu) {
-        return false;
+        return menu != null && menu.getClass().getName().equals(MENU);
     }
 
     static Optional<WholeMenuPhysicalTargetResolver.OwnedMenu> describe(AbstractContainerMenu menu,
@@ -70,6 +75,36 @@ public final class TackleBoxScreen {
                         new MenuPhysicalBacking.Backing(rod, ROD_CELLS, rodLeaf::read)), declared, true), cells));
     }
 
+    /**
+     * Whether a click changed one of the rod's four cells that showed something else than the rod in the box held. A screen
+     * reads the four cells again only when its own player moves the rod. When another player has changed or swapped the rod,
+     * the old cells stay on this screen, and a click on one of them writes all four over the rod that is in the box now. A
+     * cell that shows what that rod really holds still gives its item. A cell that doesn't proves nothing. What the click
+     * destroys in the rod's other cells reaches nobody and is no take. An item put into a cell needs all four to be right:
+     * else it goes into a rod that this player doesn't see, and into the old rod too while the other player holds that one.
+     */
+    public static boolean cellsOutOfDate(BoundedMenuInventoryView.Capture before, BoundedMenuInventoryView.Capture after,
+            PhysicalInventoryActionCorrelator.Snapshot playerBefore, PhysicalInventoryActionCorrelator.Snapshot playerAfter) {
+        if (!rodStays(before, after, playerBefore, playerAfter)) return false;
+        var type = BuiltInRegistries.DATA_COMPONENT_TYPE.get(ROD_CONTENTS);
+        ItemStack rod = before.slots().getFirst().item().orElseThrow().stackWithCount(1);
+        var held = type != null && rod.get(type) instanceof ItemContainerContents contents
+                ? contents : ItemContainerContents.EMPTY;
+        boolean anyWrong = false;
+        boolean put = false;
+        for (int cell = 0; cell < ROD_CELLS; cell++) {
+            var shown = before.slots().get(1 + cell);
+            var now = after.slots().get(1 + cell);
+            boolean wrong = !ItemStack.matches(cell < held.getSlots() ? held.getStackInSlot(cell) : ItemStack.EMPTY,
+                    shown.item().map(item -> item.stackWithCount(shown.count())).orElse(ItemStack.EMPTY));
+            anyWrong |= wrong;
+            if (shown.equals(now)) continue;
+            if (wrong) return true;
+            put |= now.item().isPresent() && (!now.item().equals(shown.item()) || now.count() > shown.count());
+        }
+        return put && anyWrong;
+    }
+
     /** The box before and after a click, with every item in it counted once. */
     public record Settled(BoundedMenuInventoryView.Capture before, BoundedMenuInventoryView.Capture after) {}
 
@@ -80,13 +115,18 @@ public final class TackleBoxScreen {
      */
     public static Settled settle(BoundedMenuInventoryView.Capture before, BoundedMenuInventoryView.Capture after,
             PhysicalInventoryActionCorrelator.Snapshot playerBefore, PhysicalInventoryActionCorrelator.Snapshot playerAfter) {
-        var rod = before.slots().getFirst().item();
-        var rodNow = after.slots().getFirst().item();
-        boolean stays = rod.isPresent() && rodNow.isPresent()
-                && held(playerBefore, rod.orElseThrow()) == held(playerAfter, rod.orElseThrow())
-                && held(playerBefore, rodNow.orElseThrow()) == held(playerAfter, rodNow.orElseThrow());
+        boolean stays = rodStays(before, after, playerBefore, playerAfter);
         boolean baitReplaced = !before.slots().get(BAIT).equals(after.slots().get(BAIT));
         return new Settled(counted(before, stays, stays && baitReplaced), counted(after, stays, false));
+    }
+
+    private static boolean rodStays(BoundedMenuInventoryView.Capture before, BoundedMenuInventoryView.Capture after,
+            PhysicalInventoryActionCorrelator.Snapshot playerBefore, PhysicalInventoryActionCorrelator.Snapshot playerAfter) {
+        var rod = before.slots().getFirst().item();
+        var rodNow = after.slots().getFirst().item();
+        return rod.isPresent() && rodNow.isPresent()
+                && held(playerBefore, rod.orElseThrow()) == held(playerAfter, rod.orElseThrow())
+                && held(playerBefore, rodNow.orElseThrow()) == held(playerAfter, rodNow.orElseThrow());
     }
 
     private static long held(PhysicalInventoryActionCorrelator.Snapshot player, InventoryItemIdentity item) {

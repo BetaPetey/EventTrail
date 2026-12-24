@@ -8,6 +8,7 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.fluids.capability.IFluidHandler;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemStackHandler;
 import net.neoforged.neoforge.items.SlotItemHandler;
@@ -46,6 +47,7 @@ final class MultiblockMachineStores {
     private static final String IMPROVED_BLAST_FURNACE = LOGIC + "AdvBlastFurnaceLogic$State";
     private static final String BLAST_FURNACE = LOGIC + "BlastFurnaceLogic$State";
     private static final String ARC_FURNACE = LOGIC + "arcfurnace.ArcFurnaceLogic$State";
+    private static final String SHEET_METAL_TANK = LOGIC + "SheetmetalTankLogic$State";
     private static final String GUI = IE + "common.gui.";
     private static final String OUTPUT_SLOT = GUI + "IESlot$NewOutput";
     private static final String GHOST_SLOT = GUI + "IESlot$ItemHandlerGhost";
@@ -134,6 +136,15 @@ final class MultiblockMachineStores {
         return level.hasChunkAt(pos)
                 && WholeMenuPhysicalTargetResolver.isCurrentMember(block, level, pos, level.getBlockEntity(pos))
                 ? block : null;
+    }
+
+    /** The one fluid store of the sheet metal tank this block is part of, kept by its master; null at any other block. */
+    static IFluidHandler sheetMetalTank(BlockEntity clicked, Level level) throws ReflectiveOperationException {
+        Object helper = masterHelper(clicked);
+        if (helper == null || liveMaster(helper, level) == null) return null;
+        Object state = readMachineMenuField(helper.getClass(), "state", helper);
+        return state != null && state.getClass().getName().equals(SHEET_METAL_TANK)
+                && readMachineMenuField(state.getClass(), "tank", state) instanceof IFluidHandler tank ? tank : null;
     }
 
     /** The helper of the master this block belongs to right now, or null when the machine is not whole. */

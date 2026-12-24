@@ -1,6 +1,7 @@
 package io.github.betapetey.eventtrail.events.platform;
 
 import io.github.betapetey.eventtrail.EventTrailConfig;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
@@ -56,8 +57,8 @@ public final class NeoForgeAmmoUseAuditBridge {
             return new Boundary(new PendingTake(
                     System.currentTimeMillis(), player, level,
                     NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null).orElse(null),
-                    player.blockPosition(), kind, carried, carried ? possessed(player, kind) : 0L,
-                    carried ? null : holders(player, level)));
+                    player.blockPosition(), ammo, ammo.getCount(), kind, carried,
+                    carried ? possessed(player, kind) : 0L, holders(player, level, carried ? kind : null)));
         } catch (RuntimeException | LinkageError failure) {
             logFailure("capture ammunition-use input", failure);
             return INACTIVE;
@@ -70,15 +71,12 @@ public final class NeoForgeAmmoUseAuditBridge {
 
         try {
             if (!pending.level.getServer().isSameThread()) return;
-            CarriedContents.Loss loss = pending.carried
-                    // A mod that hands the item back inside the same take leaves the player no worse off: none taken.
-                    ? new CarriedContents.Loss(pending.kind,
-                            Math.max(0L, pending.before - possessed(pending.player, pending.kind)))
-                    : outsideLoss(pending, drawn);
+            CarriedContents.Loss loss = seenLoss(pending, drawn);
             if (loss == null) return;
-            long taken = loss.count();
+            boolean unclear = loss == CarriedContents.Loss.UNCLEAR;
 
-            if (taken > 0L) {
+            // The slots can have changed also when nothing shows what the shot cost.
+            if (unclear || loss.count() > 0L) {
                 try {
                     UniversalContainerTracker.onCommittedPlayerInventoryMutation(pending.player);
                 } catch (RuntimeException | LinkageError failure) {
@@ -92,10 +90,14 @@ public final class NeoForgeAmmoUseAuditBridge {
                     || !EventTrailManager.getInstance().admitCapture()) {
                 return;
             }
+            if (unclear) {
+                RecordingGaps.drop(null, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE, "ammunition-use-unclear");
+                return;
+            }
 
             CommittedItemUseEvidence evidence = new CommittedItemUseEvidence(
                     pending.timestamp, pending.actor, pending.level.dimension().location(), pending.position,
-                    loss.kind(), Math.toIntExact(taken));
+                    loss.kind(), Math.toIntExact(loss.count()));
             EventTrailManager.getInstance().log(ItemUseEvidenceNormalizer.toAuditRecord(
                     evidence, EventTrailManager.getInstance().canAcceptAuditWrite()));
         } catch (RuntimeException | LinkageError failure) {
@@ -121,39 +123,59 @@ public final class NeoForgeAmmoUseAuditBridge {
     }
 
     /**
-     * The loss when the stack is in none of the player's slots: made for a creative player, or handed over by a mod. It
-     * is what a quiver the player carries or wears lost from its own contents. When none shows a loss, the take cost
-     * nothing if the game gave every projectile away: it marks those (creative, Infinity) as intangible. Otherwise
-     * nothing shows what the player lost, and the answer is null.
+     * What the take cost: the loss that was seen, in the player's slots and in the quivers the player carries or wears
+     * together. {@link CarriedContents.Loss#UNCLEAR} when arrows are gone and nothing shows how many the shot cost, or which.
      *
-     * <p>The handed-over stack itself proves nothing, though the game splits one off it. It can be a copy whose
-     * original lost another number, or an arrow made for this shot that nobody lost (Genetics Resequenced's Infinity
-     * gene).</p>
+     * <p>When no loss is seen, the take cost nothing if the game gave every projectile away: it marks those (creative,
+     * Infinity) as intangible. It cost nothing either if the arrow was handed back. Otherwise nothing shows what the
+     * player lost, and the answer is null.</p>
+     *
+     * <p>A stack from outside the slots proves nothing, though the game splits one off it. It can be a copy whose original
+     * lost another number, or an arrow made for this shot that nobody lost (Genetics Resequenced's Infinity gene).</p>
      */
-    private static CarriedContents.Loss outsideLoss(PendingTake pending, List<ItemStack> drawn) {
-        CarriedContents.Loss held = heldLoss(pending);
-        if (held != null) return held;
-        return drawn.stream().allMatch(stack -> stack.isEmpty() || stack.has(DataComponents.INTANGIBLE_PROJECTILE))
-                ? new CarriedContents.Loss(pending.kind, 0L)
-                : null;
+    private static CarriedContents.Loss seenLoss(PendingTake pending, List<ItemStack> drawn) {
+        CarriedContents.Loss loss = countedLoss(pending);
+        if (loss != null) return loss;
+        boolean free = drawn.stream()
+                .allMatch(stack -> stack.isEmpty() || stack.has(DataComponents.INTANGIBLE_PROJECTILE));
+        return free || handedBack(pending) ? new CarriedContents.Loss(pending.kind, 0L) : null;
     }
 
-    private static CarriedContents holders(ServerPlayer player, ServerLevel level) {
-        try {
-            return CarriedContents.of(player, level.registryAccess());
-        } catch (RuntimeException | LinkageError failure) {
-            logFailure("read carried holders", failure);
-            return null;
-        }
-    }
-
-    private static CarriedContents.Loss heldLoss(PendingTake pending) {
+    private static CarriedContents.Loss countedLoss(PendingTake pending) {
         try {
             if (pending.holders != null) return pending.holders.lost(pending.kind);
         } catch (RuntimeException | LinkageError failure) {
             logFailure("measure a carried holder", failure);
         }
-        return null;
+        // Without the holders the player's own slots still show their loss.
+        long own = pending.carried ? pending.before - possessed(pending.player, pending.kind) : 0L;
+        return own > 0L ? new CarriedContents.Loss(pending.kind, own) : null;
+    }
+
+    /**
+     * Whether a mod gave the arrow back inside the same take: the game did take from the player's own stack, the slots hold
+     * as many as before, and no quiver changed that could have made up for it.
+     */
+    private static boolean handedBack(PendingTake pending) {
+        if (!pending.carried || pending.ammo.getCount() >= pending.offered || pending.holders == null
+                || possessed(pending.player, pending.kind) != pending.before) {
+            return false;
+        }
+        try {
+            return pending.holders.unchanged();
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("compare carried holders", failure);
+            return false;
+        }
+    }
+
+    private static CarriedContents holders(ServerPlayer player, ServerLevel level, ItemStack ownShot) {
+        try {
+            return CarriedContents.of(player, level.registryAccess(), ownShot);
+        } catch (RuntimeException | LinkageError failure) {
+            logFailure("read carried holders", failure);
+            return null;
+        }
     }
 
     /** Everything of this kind in the player's slots. */
@@ -190,7 +212,7 @@ public final class NeoForgeAmmoUseAuditBridge {
 
     private record PendingTake(
             long timestamp, ServerPlayer player, ServerLevel level, ActorProvenance actor, BlockPos position,
-            ItemStack kind, boolean carried, long before, CarriedContents holders) {
+            ItemStack ammo, int offered, ItemStack kind, boolean carried, long before, CarriedContents holders) {
         private PendingTake {
             position = position.immutable();
         }

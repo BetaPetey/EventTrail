@@ -429,12 +429,29 @@ public final class DirectStoreActions {
         DirectStoreSources.HandlerStore handlerBefore;
         /** At a storage controller: the blocks behind it, as the click found them. */
         ConnectedStores connected;
+        /** The hand holds a fluid container and the clicked block shows its fluid; else null. */
+        HandPour pour;
+        /**
+         * The block's fields cannot be listed, so none of its item stores is watched and only {@link #pour} may write. A
+         * dedicated server has no client classes, and every Mekanism machine has a field of one.
+         */
+        boolean pourOnly;
+        /** A pour here also asks {@link #pourItems}: no other rule watches the block's item handler. */
+        private boolean pourItemsAsked;
+        /** Then what the block's item handler showed at begin; null only when the block has none. */
+        DirectStoreSources.Reading pourItems;
+        /** Then whether it has one that could not be read, which leaves every pour unproven. */
+        boolean pourItemsUnread;
         /** Items moved behind that handler in the click: a left click there is an item click too. */
         private boolean handlerMoved;
         /** The block has a creative vending upgrade and gave something out: its number never says how many. */
         private boolean gaveWithoutEnd;
         /** How many whole drawers the click pulled out of the block, less those set back. */
         private int drawersOut;
+        /** What a Functional Storage drawer's own calls took in this click, less what they gave ({@link #noteDrawerMove}). */
+        private final Map<InventoryItemIdentity, Long> drawerMoved = new LinkedHashMap<>();
+        /** Nothing in the block shows what moved ({@link #unseenMove}). */
+        private boolean unseen;
         boolean vanishing;
         CreativeSkips.Watch creative;
         /** Whether a command was already running when the click began: its moves are never the player's. */
@@ -1585,8 +1602,10 @@ public final class DirectStoreActions {
                 }
                 DirectStoreSources.Layout layout = null;
                 List<DirectStoreSources.Reading> before = null;
+                HandPour pourOnly = null;
                 ConnectedStores connected = useOn && answer == null && position.equals(clicked)
-                        ? connectedStores(level, blockEntity, inventory) : null;
+                        ? connectedStores(level, blockEntity, inventory,
+                                hand == null ? ItemStack.EMPTY : player.getItemInHand(hand)) : null;
                 if (connected != null) {
                     before = List.of(); // the items are in the blocks behind it
                 } else if (answer == null) {
@@ -1594,10 +1613,16 @@ public final class DirectStoreActions {
                     if (!bareCloth && rotor == null && !stoveHolder && moduleInstall == null) {
                         layout = DirectStoreSources.cachedLayout(blockEntity.getClass(), BlockEntity.class);
                         if (layout.refused()) {
-                            DirectStoreClaims.endWatch(claims);
-                            return null;
+                            if (useOn && hand != null && pedestal == null && position.equals(clicked)) {
+                                pourOnly = HandPour.begin(level, position, blockEntity, player.getItemInHand(hand).copy());
+                            }
+                            if (pourOnly == null) {
+                                DirectStoreClaims.endWatch(claims);
+                                return null;
+                            }
+                        } else if (pedestal == null) {
+                            before = DirectStoreSources.read(blockEntity, layout);
                         }
-                        if (pedestal == null) before = DirectStoreSources.read(blockEntity, layout);
                     }
                 }
                 Map<InventoryItemIdentity, Long> playerBefore =
@@ -1644,6 +1669,15 @@ public final class DirectStoreActions {
                     watch.frameStore = new FrameStore(hand, commandAtBegin, frameCommandActive());
                 }
                 watch.connected = connected;
+                // Only where the general rule or Create's hand rule reads the block's item stores.
+                if (useOn && (layout != null && before != null || createHand) && position.equals(clicked)) {
+                    watch.pour = HandPour.begin(level, position, blockEntity, watch.held);
+                }
+                if (pourOnly != null) {
+                    watch.pour = pourOnly;
+                    watch.pourOnly = true;
+                    askPourItems(watch);
+                }
                 if (answer == null && before != null && (connected == null || connected.incomplete())
                         && before.stream().noneMatch(DirectStoreSources.Reading::proven)) {
                     try {
@@ -1654,6 +1688,8 @@ public final class DirectStoreActions {
                         // A mod's own code failed: the click is watched as it was without this reading.
                         watch.handlerBefore = null;
                     }
+                    // Null says "no handler" and "one that cannot be read" alike. A pour needs to know which.
+                    if (watch.pour != null && watch.handlerBefore == null) askPourItems(watch);
                 }
                 if (useOn) USE_ON_WATCH.set(watch);
                 // Last, so no later failure can leave the skip watch open.
@@ -1674,12 +1710,25 @@ public final class DirectStoreActions {
     }
 
     /** Null at any other block, and where the controller cannot be read: the click is then watched like any other. */
-    private static ConnectedStores connectedStores(ServerLevel level, BlockEntity blockEntity, Inventory inventory) {
+    private static ConnectedStores connectedStores(ServerLevel level, BlockEntity blockEntity, Inventory inventory,
+                                                   ItemStack hand) {
         if (!ConnectedStores.isController(blockEntity)) return null;
         try {
-            return ConnectedStores.read(level, blockEntity, inventory);
+            return ConnectedStores.read(level, blockEntity, inventory, hand);
         } catch (DirectStoreSources.Unreadable | RuntimeException | LinkageError unreadable) {
             return null;
+        }
+    }
+
+    /**
+     * An upgrade that ticks, put in through a controller, switches its barrel's own state. That is no other block's
+     * change as long as the same block stands there. A tier upgrade puts another block there, and still is one.
+     */
+    static void allowUpgradedStores(Watch watch, PlayerActionScopeFrame frame) {
+        if (watch.connected == null) return;
+        for (BlockPos position : watch.connected.upgradable()) {
+            frame.allowNewState(new PlayerActionScopeFrame.Key(watch.level, position),
+                    watch.level.getBlockState(position).getBlock());
         }
     }
 
@@ -2379,6 +2428,8 @@ public final class DirectStoreActions {
                 UniversalContainerTracker.reportUnattributableAction(null, watch.copiedPut
                         ? "Creative put that leaves the item in the hand" : watch.lostUnseen
                         ? "Creative take that gives nothing" : "Take with an unproven drop");
+            } else if (!claimed && pourUnproven(watch, refusal)) {
+                UniversalContainerTracker.reportUnattributableAction(null, "Fluid moved without a matching container");
             }
             // What a command or another player's action lets fall is masked, so the count above never sees it.
             if (refusal == Refusal.ITEM_DROPPED && watch.spills.overflowed && watch.handlerBefore == null && plainStore(watch)
@@ -2613,7 +2664,50 @@ public final class DirectStoreActions {
             return false;
         }
         watch.gaveWithoutEnd = way == TransactionDirection.WITHDRAWAL;
+        watch.unseen = true;
         return true;
+    }
+
+    /** The clicked drawer's own insert took, or its own extract gave, {@code count} of {@code item}. */
+    static void noteDrawerMove(Watch watch, Object drawer, TransactionDirection direction, ItemStack item, long count) {
+        if (watch == null || watch.ended || drawer != watch.blockEntity || item.isEmpty() || count <= 0) return;
+        watch.drawerMoved.merge(InventoryItemIdentity.of(item),
+                direction == TransactionDirection.DEPOSIT ? count : -count, Long::sum);
+    }
+
+    /** Whether {@code moved} is exactly what the drawer's own calls took and gave: not a fee or a gift of a script. */
+    private static boolean toldByDrawer(Watch watch, List<PhysicalInventoryActionCorrelator.Transfer> moved) {
+        Map<InventoryItemIdentity, Long> left = new LinkedHashMap<>(watch.drawerMoved);
+        for (var transfer : moved) {
+            left.merge(transfer.item(), transfer.direction() == TransactionDirection.DEPOSIT
+                    ? -transfer.quantity() : transfer.quantity(), Long::sum);
+        }
+        return left.values().stream().allMatch(count -> count == 0);
+    }
+
+    /** The block's item handler after a click that moved something behind it, and how many upgrades came out of the hand. */
+    private record HandlerMove(DirectStoreSources.HandlerStore after, long upgrades) { }
+
+    /** Null when nothing moved behind the handler seen at begin. One that is missing now, or fails, is unreadable. */
+    private static HandlerMove handlerMove(Watch watch, Map<InventoryItemIdentity, Long> playerAfter)
+            throws DirectStoreSources.Unreadable {
+        DirectStoreSources.HandlerStore after;
+        try {
+            after = DirectStoreSources.handlerStore(watch.level, watch.position, watch.blockEntity);
+        } catch (RuntimeException | LinkageError failed) {
+            throw new DirectStoreSources.Unreadable("handler");
+        }
+        if (after == null) throw new DirectStoreSources.Unreadable("handler");
+        watch.drawersOut = after.missing() - watch.handlerBefore.missing();
+        boolean shownChanged = DirectStoreSources.changed(watch.handlerBefore.contents(), after.contents());
+        long upgrades = 0;
+        // The creative vending upgrade itself changes the number of what the drawer already holds.
+        if (!watch.held.isEmpty() && (!shownChanged || DirectStoreSources.vendingUpgrade(watch.held))) {
+            upgrades = watch.handlerBefore.upgradesGained(watch.held, after);
+        }
+        // An empty drawer pulled out or set back: only the block's own note that it is missing shows it.
+        return shownChanged || upgrades != 0 || watch.drawersOut != 0 || unseenMove(watch, after, playerAfter)
+                ? new HandlerMove(after, upgrades) : null;
     }
 
     private static Refusal record(Watch watch) {
@@ -2648,6 +2742,7 @@ public final class DirectStoreActions {
                 || DirectStoreSources.chickenNestHolder(watch.blockEntity));
         boolean feedingTrough = watch.answer == null && (DirectStoreSources.feedingTroughBlock(watch.block)
                 || DirectStoreSources.feedingTroughHolder(watch.blockEntity));
+        List<PhysicalInventoryActionCorrelator.Transfer> poured = provenPour(watch);
         List<PhysicalInventoryActionCorrelator.Transfer> transfers;
         List<DestroyedPart> destroyed;
         if (watch.rollingMill != null) {
@@ -2674,6 +2769,11 @@ public final class DirectStoreActions {
             if (watch.spillAccepted) return Refusal.ITEM_DROPPED;
             transfers = List.of(watch.rotor.transfer());
             destroyed = List.of();
+        } else if (poured != null) {
+            transfers = poured;
+            destroyed = List.of();
+        } else if (watch.pourOnly) {
+            return watch.pour.moved() ? Refusal.UNBALANCED : Refusal.NO_CHANGE;
         } else if (watch.createHand != null) {
             transfers = watch.createUse == null ? List.of() : watch.createUse.confirmed();
             if (transfers.isEmpty() && readerStoreChanged(watch)) {
@@ -2740,22 +2840,13 @@ public final class DirectStoreActions {
             if (watch.handlerBefore != null && (outcome == DirectStoreSources.Outcome.NONE
                     || outcome == DirectStoreSources.Outcome.UNPROVEN)) {
                 try {
-                    handlerAfter = DirectStoreSources.handlerStore(watch.level, watch.position, watch.blockEntity);
-                } catch (DirectStoreSources.Unreadable | RuntimeException | LinkageError unreadable) {
-                    return Refusal.UNREADABLE;
-                }
-                if (handlerAfter == null) return Refusal.UNREADABLE;
-                watch.drawersOut = handlerAfter.missing() - watch.handlerBefore.missing();
-                boolean shownChanged = DirectStoreSources.changed(watch.handlerBefore.contents(), handlerAfter.contents());
-                // The creative vending upgrade itself changes the number of what the drawer already holds.
-                if (!watch.held.isEmpty() && (!shownChanged || DirectStoreSources.vendingUpgrade(watch.held))) {
-                    upgrades = watch.handlerBefore.upgradesGained(watch.held, handlerAfter);
-                }
-                if (!shownChanged) {
-                    // An empty drawer pulled out or set back: only the block's own note that it is missing shows it.
-                    if (upgrades == 0 && watch.drawersOut == 0 && !unseenMove(watch, handlerAfter, playerAfter)) {
-                        handlerAfter = null;
+                    HandlerMove move = handlerMove(watch, playerAfter);
+                    if (move != null) {
+                        handlerAfter = move.after();
+                        upgrades = move.upgrades();
                     }
+                } catch (DirectStoreSources.Unreadable unreadable) {
+                    return Refusal.UNREADABLE;
                 }
             }
             List<ConnectedStores.Put> puts = null;
@@ -3027,6 +3118,65 @@ public final class DirectStoreActions {
         return handed ? Refusal.RECORDED : Refusal.FAILED;
     }
 
+    /**
+     * A bucket emptied into the block or filled from it, when the block's own fluid proves it and none of its item
+     * stores changed. Null otherwise: the other rules then decide the click.
+     */
+    private static List<PhysicalInventoryActionCorrelator.Transfer> provenPour(Watch watch) {
+        if (watch.pour == null || watch.foreignSeen || commandInClick(watch)) return null;
+        // An item that fell may be picked up by anyone: no row says who has it.
+        if (watch.handed || watch.spillAccepted || watch.unprovenDrop) return null;
+        try {
+            var playerAfter = playerTotals(watch.inventory);
+            var transfers = watch.pour.transfers(watch.playerBefore, playerAfter,
+                    watch.expected.mode() == GameType.CREATIVE);
+            if (transfers == null) return null;
+            boolean itemsMoved = watch.pourOnly ? pourItemsMoved(watch) : watch.createHand != null
+                    ? watch.createUse != null && !watch.createUse.transfers.isEmpty() || readerStoreChanged(watch)
+                            || DirectStoreReaders.again(watch.answer, watch.level) == null
+                    : DirectStoreSources.select(watch.before, DirectStoreSources.read(watch.blockEntity, watch.layout))
+                            .outcome() != DirectStoreSources.Outcome.NONE
+                            || (watch.handlerBefore != null ? handlerMove(watch, playerAfter) != null : pourItemsMoved(watch));
+            return itemsMoved ? null : transfers;
+        } catch (DirectStoreSources.Unreadable unreadable) {
+            return null;
+        }
+    }
+
+    private static void askPourItems(Watch watch) {
+        watch.pourItemsAsked = true;
+        try {
+            watch.pourItems = DirectStoreSources.handlerItems(watch.level, watch.position, watch.blockEntity);
+        } catch (DirectStoreSources.Unreadable | RuntimeException | LinkageError unreadable) {
+            watch.pourItemsUnread = true;
+        }
+    }
+
+    /** Whether the item handler that no other rule watches shows other items now, or cannot say. */
+    private static boolean pourItemsMoved(Watch watch) {
+        if (!watch.pourItemsAsked) return false;
+        if (watch.pourItemsUnread) return true;
+        try {
+            var now = DirectStoreSources.handlerItems(watch.level, watch.position, watch.blockEntity);
+            return watch.pourItems == null || now == null ? watch.pourItems != now
+                    : DirectStoreSources.changed(watch.pourItems, now);
+        } catch (DirectStoreSources.Unreadable | RuntimeException | LinkageError unreadable) {
+            return true;
+        }
+    }
+
+    /** Whether fluid and an item both moved, the click wrote no row for it, and no gap has been counted yet. */
+    private static boolean pourUnproven(Watch watch, Refusal refusal) {
+        if (watch.pour == null || watch.commandGap || refusal == Refusal.RECORDED || refusal == Refusal.RECORDED_UNVERIFIED
+                || refusal == Refusal.POLICY || refusal == Refusal.NOT_ADMITTED || refusal == Refusal.FAILED) return false;
+        try {
+            return watch.pour.moved() && (!watch.spills.entries.isEmpty() || watch.spills.overflowed
+                    || !playerTotals(watch.inventory).equals(watch.playerBefore));
+        } catch (DirectStoreSources.Unreadable unreadable) {
+            return false;
+        }
+    }
+
     /** Whether a command was running when the click began, is running now, or ran in between: what moved may be its. */
     private static boolean commandInClick(Watch watch) {
         return watch.commandActiveAtBegin || CommandPresence.inCommand()
@@ -3104,6 +3254,11 @@ public final class DirectStoreActions {
         // A kind of item that also fell and is not proven his: the inventory alone cannot say how many of it he moved.
         var transfers = counted ? all
                 : all.stream().filter(transfer -> !watch.spills.holds(transfer.item())).toList();
+        if (watch.unseen && watch.handlerBefore.tellsWhatMoved() && !toldByDrawer(watch, transfers)) {
+            watch.commandGap = true;
+            UniversalContainerTracker.reportUnattributableAction(null, "Items moved in a click that the drawer did not move");
+            return trigger;
+        }
         watch.keptBack = transfers.size() != all.size();
         watch.fallenLost = !counted && storeLostWhatFell(watch);
         for (int i = 0; i < watch.storesAfter.size() && !watch.copiedPut; i++) {

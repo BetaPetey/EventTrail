@@ -128,6 +128,20 @@ public final class ContainerAccessSessionTracker {
     }
 
     /**
+     * Where the OPEN row of this exact menu stands, while its session is open and its authority holds. Ends and counts
+     * nothing.
+     */
+    public synchronized Optional<ContainerAccessTargetSnapshot> openTarget(UUID playerId, Object exactMenuIdentity) {
+        Session current = playerId == null ? null : sessions.get(playerId);
+        if (current == null || exactMenuIdentity == null || current.menuIdentity != exactMenuIdentity) return Optional.empty();
+        try {
+            return current.currentAuthority.getAsBoolean() ? Optional.of(current.target) : Optional.empty();
+        } catch (RuntimeException | LinkageError invalidAuthority) {
+            return Optional.empty();
+        }
+    }
+
+    /**
      * Ends the exact session and returns its CLOSE evidence while its authority still holds. When the authority is
      * false or throws, the session is counted abandoned, no CLOSE evidence is returned, and the session's
      * authority-lost callback runs once after the lock is released; anything it throws is contained.

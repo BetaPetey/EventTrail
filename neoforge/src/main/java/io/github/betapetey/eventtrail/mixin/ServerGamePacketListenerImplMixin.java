@@ -151,7 +151,7 @@ abstract class ServerGamePacketListenerImplMixin {
 
         UniversalContainerTracker.ActionToken token =
                 UniversalContainerTracker.beforeMenuAction(
-                        serverPlayer, menu, slot, clickType);
+                        serverPlayer, menu, slot, button, clickType);
         // P-1: the drop boundary begins inside the try, so a failure while it begins still ends the token
         // (abort accepts the null boundary that such a failure leaves). Both handlers catch every throwable, an
         // undeclared checked one from mod code included, and rethrow it unchanged. The token ends first, because

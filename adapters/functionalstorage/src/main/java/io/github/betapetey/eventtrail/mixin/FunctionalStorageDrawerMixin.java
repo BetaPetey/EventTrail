@@ -64,7 +64,7 @@ abstract class FunctionalStorageDrawerMixin {
     private ItemStack eventtrail$exactInsert(IItemHandler handler, int slot, ItemStack stack, boolean simulate,
                                            Operation<ItemStack> original) {
         return HookGuard.wrap(AdapterKey.FUNCTIONAL_STORAGE, "hook:FunctionalStorageDrawerMixin.exactInsert", original,
-                once -> FunctionalStorageDirectActions.insert(handler, slot, stack, simulate, once::call),
+                once -> FunctionalStorageDirectActions.insert(this, handler, slot, stack, simulate, once::call),
                 handler, slot, stack, simulate);
     }
 
@@ -75,7 +75,7 @@ abstract class FunctionalStorageDrawerMixin {
     private ItemStack eventtrail$exactExtract(IItemHandler handler, int slot, int amount, boolean simulate,
                                             Operation<ItemStack> original) {
         return HookGuard.wrap(AdapterKey.FUNCTIONAL_STORAGE, "hook:FunctionalStorageDrawerMixin.exactExtract", original,
-                once -> FunctionalStorageDirectActions.extract(handler, slot, amount, simulate, once::call),
+                once -> FunctionalStorageDirectActions.extract(this, handler, slot, amount, simulate, once::call),
                 handler, slot, amount, simulate);
     }
 }

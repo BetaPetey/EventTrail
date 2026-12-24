@@ -16,6 +16,7 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -124,6 +125,11 @@ public final class NeoForgeContainerAccessAuditBridge {
             // A failed OPEN row cannot establish a later CLOSE fact.
             SESSIONS.abandon(player.getUUID());
         }
+    }
+
+    /** Where this player's OPEN row for this very screen stands, while that visit is still open and provable. */
+    public static Optional<ContainerAccessTargetSnapshot> openTarget(ServerPlayer player, AbstractContainerMenu menu) {
+        return SESSIONS.openTarget(player.getUUID(), menu);
     }
 
     public static void observeClose(

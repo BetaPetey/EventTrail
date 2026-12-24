@@ -1,6 +1,7 @@
 package io.github.betapetey.eventtrail.events.platform;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayList;
@@ -130,6 +131,7 @@ final class PlayerActionScopeFrame {
     final boolean pulled;
     private final Map<Key, Touch> touches = new LinkedHashMap<>();
     private final Set<Key> owned = new HashSet<>();
+    private final Set<Key> newStateAllowed = new HashSet<>();
     private final Set<Key> dropCells = new HashSet<>();
     /** R2-3: the positions a real player's destroyBlock is breaking now, with their nesting depth. */
     private final Map<Key, Integer> destroying = new HashMap<>();
@@ -471,13 +473,20 @@ final class PlayerActionScopeFrame {
 
     /**
      * GF-DIRECTSTORE: whether every kept block change is at {@code key}, none went unchecked (over the bound) and no
-     * first touch was masked (suspended, another player's nested action, after bone meal), wherever it was.
+     * first touch was masked (suspended, another player's nested action, after bone meal), wherever it was. A change
+     * {@link #allowNewState} let pass does not count.
      */
     boolean touchedOnlyAt(Key key) {
         if (touchesNotChecked > 0) return false;
         if (touchesMasked > 0) return false;
-        for (Key touched : touches.keySet()) if (!touched.equals(key)) return false;
+        for (Key touched : touches.keySet()) if (!touched.equals(key) && !newStateAllowed.contains(touched)) return false;
         return true;
+    }
+
+    /** Lets the player's own change at {@code key} pass when {@code now}, the block there, is the block it was. */
+    void allowNewState(Key key, Block now) {
+        Touch touch = touches.get(key);
+        if (touch != null && !touch.tainted() && touch.before.getBlock() == now) newStateAllowed.add(key);
     }
 
     boolean isClicked(Key key) {

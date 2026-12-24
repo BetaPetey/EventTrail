@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
+import io.github.betapetey.eventtrail.events.platform.PlayerActionScopes;
 import io.github.betapetey.eventtrail.inventory.action.AuthoritativeTransactionCollector;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator.Snapshot;
@@ -215,8 +216,33 @@ public final class FunctionalStorageDirectActions {
         }
     }
 
+    /**
+     * The insert of any drawer's own click. A Compacting or Ender Drawer has no action here: the general rule reads it, and
+     * learns from this what a drawer took that shows nothing of it.
+     */
+    public static ItemStack insert(Object drawer, IItemHandler handler, int slot, ItemStack input, boolean simulate,
+                                   Supplier<ItemStack> operation) {
+        ItemStack offered = simulate || ordinary(drawer) ? ItemStack.EMPTY : input.copy();
+        ItemStack remainder = insert(handler, slot, input, simulate, operation);
+        if (!offered.isEmpty() && remainder != null) {
+            PlayerActionScopes.noteDrawerMove(drawer, TransactionDirection.DEPOSIT, offered,
+                    (long) offered.getCount() - remainder.getCount());
+        }
+        return remainder;
+    }
+
+    /** The same for the extract. */
+    public static ItemStack extract(Object drawer, IItemHandler handler, int slot, int requested, boolean simulate,
+                                    Supplier<ItemStack> operation) {
+        ItemStack result = extract(handler, slot, requested, simulate, operation);
+        if (!simulate && result != null && !ordinary(drawer)) {
+            PlayerActionScopes.noteDrawerMove(drawer, TransactionDirection.WITHDRAWAL, result, result.getCount());
+        }
+        return result;
+    }
+
     /** Wraps only the four insert call sites inside the exact direct interaction. */
-    public static ItemStack insert(IItemHandler handler, int slot, ItemStack input, boolean simulate,
+    static ItemStack insert(IItemHandler handler, int slot, ItemStack input, boolean simulate,
                                    Supplier<ItemStack> operation) {
         Action action = currentOperation(handler, slot, TransactionDirection.DEPOSIT);
         ItemStack copy = ItemStack.EMPTY;
@@ -242,7 +268,7 @@ public final class FunctionalStorageDirectActions {
     }
 
     /** Wraps only the extract call immediately consumed by giveItemToPlayer. */
-    public static ItemStack extract(IItemHandler handler, int slot, int requested, boolean simulate,
+    static ItemStack extract(IItemHandler handler, int slot, int requested, boolean simulate,
                                     Supplier<ItemStack> operation) {
         Action action = currentOperation(handler, slot, TransactionDirection.WITHDRAWAL);
         ItemStack result = operation.get();

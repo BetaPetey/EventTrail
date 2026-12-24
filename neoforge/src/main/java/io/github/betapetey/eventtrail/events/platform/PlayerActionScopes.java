@@ -632,6 +632,16 @@ public final class PlayerActionScopes {
         original.attack(state, level, position, actor);
     }
 
+    /** What a mod's own insert or extract at {@code drawer} moved, for the click that is open on this thread, if any. */
+    public static void noteDrawerMove(Object drawer, TransactionDirection direction, ItemStack item, long count) {
+        try {
+            Open open = active();
+            if (open != null) DirectStoreActions.noteDrawerMove(open.directStore, drawer, direction, item, count);
+        } catch (Throwable failure) {
+            report("drawer move", failure);
+        }
+    }
+
     /** Observes native custody around the server game mode's exact call in the packet's own use scope. */
     public static ItemInteractionResult observeRotorBlockUse(BlockState state, ItemStack stack, Level level,
             Player actor, InteractionHand hand, BlockHitResult hit, BlockItemUse original) {
@@ -3169,6 +3179,7 @@ public final class PlayerActionScopes {
         open.frameBreakStore = null;
         try {
             PlayerActionScopeFrame.Key clicked = new PlayerActionScopeFrame.Key(watch.level, watch.position);
+            DirectStoreActions.allowUpgradedStores(watch, open.frame);
             DirectStoreActions.finish(watch, DirectStoreActions.scopeEvidence(open.frame, clicked, open.itemRows,
                     !open.blockRowsWritten.isEmpty(), clickedRow));
         } catch (Throwable failure) {

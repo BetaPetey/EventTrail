@@ -205,6 +205,10 @@ public final class HookCatalog {
                     List.of(SOPHISTICATED_BACKPACKS, STORAGE_IN_MOTION, SOPHISTICATED_STORAGE_CREATE), Group.NONE,
                     PAYLOAD_NOTE));
         }
+        one(rows, AdapterKey.SOPHISTICATED_BACKPACKS,
+                "SophisticatedBackpackInteractionMixin",
+                "SophisticatedBackpackDepositMixin",
+                "SophisticatedBackpackRestockMixin");
         // F2: Ars Nouveau spell casting (positive group, denial hook, nine damage watchers checked one by one).
         grouped(rows, ARS_CAST, Group.ARS_POSITIVE,
                 "ArsNetworkMixin",
@@ -504,6 +508,7 @@ public final class HookCatalog {
                 "draconicevolution.DraconicMeltdownHelperMixin",
                 "draconicevolution.DraconicMeltdownLavaMixin",
                 "draconicevolution.DraconicMeltdownRemovalMixin");
+        one(rows, AdapterKey.DRACONIC_REACTOR_FUEL, "draconicevolution.DraconicReactorFuelMixin");
         one(rows, AdapterKey.MCJTYLIB_MODULE_INSTALL, "mcjtylib.McjtylibModuleInstallMixin");
         one(rows, AdapterKey.MYSTICAL_AGRICULTURE_PEDESTALS, "mysticalagriculture.AwakeningPedestalEjectMixin",
                 "mysticalagriculture.InfusionPedestalEjectMixin");

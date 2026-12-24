@@ -4,6 +4,7 @@ import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.github.betapetey.eventtrail.events.ItemClickOverrideProof;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.platform.NeoForgeItemDropAuditBridge;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
@@ -13,8 +14,11 @@ import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Slice;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * GF-NESTED: records that vanilla's item-click override step (ItemStackedOnOtherEvent, then
@@ -65,5 +69,42 @@ abstract class AbstractContainerMenuItemOverrideMixin {
         if (type != ClickType.THROW || actor != player) return original.call(player, extracted, includeThrowerName);
         return NeoForgeItemDropAuditBridge.cannonBoatThrow((AbstractContainerMenu) (Object) this,
                 slot, button, player, extracted, () -> original.call(player, extracted, includeThrowerName));
+    }
+
+    @Shadow private int quickcraftType;
+    @Shadow private int quickcraftStatus;
+
+    @Inject(
+            method = "doClick(IILnet/minecraft/world/inventory/ClickType;Lnet/minecraft/world/entity/player/Player;)V",
+            at = @At("HEAD"),
+            require = 0,
+            expect = 1,
+            allow = 1)
+    private void eventtrail$observeChestDragEntry(int slot, int button, ClickType type, Player player, CallbackInfo ci) {
+        UniversalContainerTracker.observeNativeChestDrag(player, (AbstractContainerMenu) (Object) this,
+                slot, button, type, quickcraftType, quickcraftStatus);
+    }
+
+    @WrapOperation(
+            method = "doClick(IILnet/minecraft/world/inventory/ClickType;Lnet/minecraft/world/entity/player/Player;)V",
+            slice = @Slice(
+                    from = @At(value = "INVOKE",
+                            target = "Lnet/minecraft/world/inventory/AbstractContainerMenu;getQuickCraftPlaceCount"
+                                    + "(Ljava/util/Set;ILnet/minecraft/world/item/ItemStack;)I"),
+                    to = @At(value = "INVOKE",
+                            target = "Lnet/minecraft/world/inventory/AbstractContainerMenu;setCarried"
+                                    + "(Lnet/minecraft/world/item/ItemStack;)V", ordinal = 0)),
+            at = @At(value = "INVOKE",
+                    target = "Lnet/minecraft/world/inventory/Slot;setByPlayer(Lnet/minecraft/world/item/ItemStack;)V"),
+            require = 0,
+            expect = 1,
+            allow = 1)
+    private void eventtrail$observeChestDragWrite(
+            Slot slot, ItemStack stack, Operation<Void> nativeWrite,
+            int clickedSlot, int button, ClickType type, Player player) {
+        Runnable observed = UniversalContainerTracker.beforeNativeChestDragWrite(
+                player, (AbstractContainerMenu) (Object) this, slot, stack);
+        nativeWrite.call(slot, stack);
+        if (observed != null) observed.run();
     }
 }

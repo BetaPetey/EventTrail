@@ -25,20 +25,26 @@ import java.util.Set;
  * The drawers, barrels and chests behind a Storage Drawers or Sophisticated Storage controller. A right click on the
  * controller puts items into them, and the row belongs at each block that received some. No hook in either mod: the
  * controller names its blocks, and each is read before and after the click, only for the kinds of item the player carries.
+ * With an upgrade in the hand Sophisticated Storage's puts it into the blocks' upgrade places, which are then read too.
  */
 final class ConnectedStores {
     /** With more places than this behind a controller nothing is read, and a put there is a counted gap. */
     static final int MAX_PLACES = 16_384;
-    /** With more blocks than this, the one that swallowed items is not named: that takes the saved data of every block. */
+    /**
+     * With more blocks than this, neither the one that swallowed items nor those that took an upgrade are named: that takes
+     * the saved data of every block.
+     */
     static final int MAX_ASKED = 256;
     private static final String DRAWERS = "com.jaquadro.minecraft.storagedrawers.block.tile.BlockEntityController";
     private static final String SOPHISTICATED = "net.p3pp3rf1y.sophisticatedcore.controller.ControllerBlockEntityBase";
+    private static final String UPGRADE = "net.p3pp3rf1y.sophisticatedcore.upgrades.UpgradeItemBase";
 
     /** What one block received: {@code own} is in its own saved data too, {@code marked} is not. */
     record Put(BlockPos position, BlockEntity holder, List<Transfer> own, List<Transfer> marked) {
     }
 
-    private record Store(BlockPos position, BlockEntity holder, long[] held) {
+    /** {@code upgrades}: how many of the upgrade in the hand sit in the block's upgrade places. */
+    private record Store(BlockPos position, BlockEntity holder, long[] held, long upgrades) {
     }
 
     /** One of each kind the player carried at the click's start. */
@@ -46,6 +52,8 @@ final class ConnectedStores {
     /** Where in {@link #kinds} an item's kinds are. */
     private final Map<Item, List<Integer>> indexes = new HashMap<>();
     private final List<Store> stores = new ArrayList<>();
+    /** Which of {@link #kinds} is the upgrade in the hand; -1 without one. */
+    private int upgrade = -1;
     private boolean tooMany;
     private boolean incomplete;
 
@@ -65,12 +73,17 @@ final class ConnectedStores {
     }
 
     /** What the blocks behind {@code controller} hold of what the player carries. */
-    static ConnectedStores read(Level level, BlockEntity controller, Inventory inventory)
+    static ConnectedStores read(Level level, BlockEntity controller, Inventory inventory, ItemStack hand)
             throws DirectStoreSources.Unreadable {
         var connected = new ConnectedStores(inventory);
         if (connected.kinds.isEmpty()) return connected;
+        Set<BlockPos> positions = positions(controller);
+        if (extendsNamed(controller.getClass(), SOPHISTICATED) && extendsNamed(hand.getItem().getClass(), UPGRADE)) {
+            int kind = connected.kind(InventoryItemIdentity.of(hand));
+            if (positions.size() <= MAX_ASKED) connected.upgrade = kind;
+        }
         long places = 0;
-        for (BlockPos position : positions(controller)) {
+        for (BlockPos position : positions) {
             // Asking the level for a block in a chunk that is not loaded would load it.
             BlockEntity holder = level.hasChunkAt(position) ? level.getBlockEntity(position) : null;
             IItemHandler handler = holder == null || holder == controller ? null : handler(level, position, holder);
@@ -84,7 +97,8 @@ final class ConnectedStores {
                 connected.tooMany = true;
                 return connected;
             }
-            connected.stores.add(new Store(position, holder, connected.held(handler, new long[connected.kinds.size()])));
+            connected.stores.add(new Store(position, holder, connected.held(handler, new long[connected.kinds.size()]),
+                    connected.upgrades(level, holder).count()));
         }
         return connected;
     }
@@ -111,6 +125,7 @@ final class ConnectedStores {
         List<long[]> now = new ArrayList<>(stores.size());
         List<long[]> shown = new ArrayList<>(stores.size());
         var saved = new DirectStoreSources.Saved[stores.size()];
+        List<DirectStoreSources.Upgrades> upgradesNow = new ArrayList<>(stores.size());
         boolean changed = false;
         for (Store store : stores) {
             IItemHandler handler = level.hasChunkAt(store.position()) && !store.holder().isRemoved()
@@ -119,8 +134,10 @@ final class ConnectedStores {
             if (handler == null) return allPut ? List.of() : null;
             shown.add(new long[kinds.size()]);
             long[] held = held(handler, shown.getLast());
-            changed |= !Arrays.equals(store.held(), held);
+            var upgrades = upgrades(level, store.holder());
+            changed |= !Arrays.equals(store.held(), held) || store.upgrades() != upgrades.count();
             now.add(held);
+            upgradesNow.add(upgrades);
         }
         boolean[] putIn = new boolean[kinds.size()];
         for (Transfer transfer : moved) {
@@ -138,8 +155,9 @@ final class ConnectedStores {
             long rest = transfer.quantity();
             for (int i = 0; i < puts.length; i++) {
                 long gained = now.get(i)[kind] - stores.get(i).held()[kind];
-                if (gained < 0) fits = false;
-                rest -= gained;
+                long upgraded = kind == upgrade ? upgradesNow.get(i).count() - stores.get(i).upgrades() : 0;
+                if (gained < 0 || upgraded < 0) fits = false;
+                rest -= gained + upgraded;
             }
             int swallowed = -1;
             if (rest > 0 && !otherJoined) {
@@ -151,17 +169,22 @@ final class ConnectedStores {
                     swallowed = i;
                     changed = true;
                 }
-                if (swallowed >= 0 && fits && anotherTookPart(level, saved, now, putIn, swallowed)) fits = false;
+                if (swallowed >= 0 && fits && anotherTookPart(level, saved, now, upgradesNow, putIn, swallowed)) {
+                    fits = false;
+                }
             }
             if (rest < 0 || rest > 0 && swallowed < 0) fits = false;
             for (int i = 0; i < puts.length && fits; i++) {
                 Store store = stores.get(i);
-                long count = now.get(i)[kind] - store.held()[kind] + (i == swallowed ? rest : 0);
+                long gained = now.get(i)[kind] - store.held()[kind];
+                long upgraded = kind == upgrade ? upgradesNow.get(i).count() - store.upgrades() : 0;
+                long count = gained + upgraded + (i == swallowed ? rest : 0);
                 if (count == 0) continue;
                 if (puts[i] == null) puts[i] = new Put(store.position(), store.holder(), new ArrayList<>(), new ArrayList<>());
                 // Not so for a block that shares its items with others, or shows one number of items in several forms.
-                boolean own = i != swallowed
-                        && saved(level, saved, i).holds(kinds.get(kind).getItem(), shown.get(i)[kind]);
+                boolean own = i != swallowed && (upgraded == 0 || !upgradesNow.get(i).shared())
+                        && (gained == 0
+                        || saved(level, saved, i).holds(kinds.get(kind).getItem(), shown.get(i)[kind]));
                 (own ? puts[i].own() : puts[i].marked()).add(
                         new Transfer(TransactionDirection.DEPOSIT, transfer.item(), count));
             }
@@ -174,11 +197,12 @@ final class ConnectedStores {
      * Whether another block may have taken the missing items: it changed in a way that what the player put in does not
      * explain, or it could have made something else of them without a trace. {@code putIn}: the kinds that left the player.
      */
-    private boolean anotherTookPart(Level level, DirectStoreSources.Saved[] saved, List<long[]> now, boolean[] putIn,
-                                    int swallowed) {
+    private boolean anotherTookPart(Level level, DirectStoreSources.Saved[] saved, List<long[]> now,
+                                    List<DirectStoreSources.Upgrades> upgradesNow, boolean[] putIn, int swallowed) {
         if (stores.size() > MAX_ASKED) return true;
         for (int i = 0; i < stores.size(); i++) {
             if (i == swallowed) continue;
+            if (stores.get(i).upgrades() != upgradesNow.get(i).count()) return true;
             if (!explained(stores.get(i).held(), now.get(i), putIn) || saved(level, saved, i).converts()) return true;
         }
         return false;
@@ -193,6 +217,16 @@ final class ConnectedStores {
             if (after[kind] != before[kind] && !putIn[kind]) return false;
         }
         return after[kinds.size() + 1] == before[kinds.size() + 1];
+    }
+
+    /** With an upgrade in the hand: where the blocks behind the controller are. One that ticks changes their state. */
+    List<BlockPos> upgradable() {
+        return upgrade < 0 ? List.of() : stores.stream().map(Store::position).toList();
+    }
+
+    private DirectStoreSources.Upgrades upgrades(Level level, BlockEntity holder) {
+        return upgrade < 0 ? DirectStoreSources.Upgrades.NONE
+                : DirectStoreSources.upgrades(level, holder, kinds.get(upgrade).getItem());
     }
 
     /** Each block's saved data is read at most once a click, however many kinds it received. */
@@ -240,6 +274,11 @@ final class ConnectedStores {
         IItemHandler handler = level.getCapability(Capabilities.ItemHandler.BLOCK, position, holder.getBlockState(),
                 holder, null);
         return handler == null || DirectStoreSources.lootBehind(handler) ? null : handler;
+    }
+
+    private static boolean extendsNamed(Class<?> type, String name) {
+        for (Class<?> at = type; at != null; at = at.getSuperclass()) if (at.getName().equals(name)) return true;
+        return false;
     }
 
     private static Class<?> controllerClass(BlockEntity holder) {
