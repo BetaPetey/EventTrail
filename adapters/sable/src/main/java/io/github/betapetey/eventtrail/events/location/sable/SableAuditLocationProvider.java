@@ -19,11 +19,15 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Exact native plot membership; no world scan and no raw-address fallback.
  *
- * <p>No Sable version and no Sable class bytes are checked (build B). Every
+ * <p>No Sable version is checked. The bytes of the classes that decide a
+ * place on a ship are ({@link SableRead}): with others than the ones that were
+ * read, SABLE_FRAME goes OFF at the first in-plot address and none is captured;
+ * addresses outside every plot stay stationary. Every
  * address is decided when it is captured, and every moving frame is checked
  * again whenever it is read:</p>
  * <ul>
@@ -51,15 +55,23 @@ import java.util.function.Function;
 public final class SableAuditLocationProvider implements AuditBlockLocations.Provider {
     static final String RECOGNIZER_SITE = "bridge:SableAuditLocationProvider.capture";
     static final String FRAME_SITE = "bridge:SableAuditLocationProvider.capture";
+    private static final int FAR_OUT = 10_000_000;
     /** Test seam for the recognizer half; null in production, where Sable's own lookup is called. */
     private final Function<ServerLevel, ServerSubLevelContainer> containers;
+    /** Null when the installed Sable has been read, else why not ({@link SableRead}). */
+    private final Supplier<String> sable;
 
     public SableAuditLocationProvider() {
         this(null);
     }
 
     SableAuditLocationProvider(Function<ServerLevel, ServerSubLevelContainer> containers) {
+        this(containers, SableRead::unread);
+    }
+
+    SableAuditLocationProvider(Function<ServerLevel, ServerSubLevelContainer> containers, Supplier<String> sable) {
         this.containers = containers;
+        this.sable = sable;
     }
 
     @Override public Optional<AuditBlockLocations.Frame> capture(ServerLevel level, BlockPos nativePosition) {
@@ -83,9 +95,19 @@ public final class SableAuditLocationProvider implements AuditBlockLocations.Pro
             AdapterFailSafe.report(AdapterKey.SABLE_RECOGNIZER, RECOGNIZER_SITE, failure);
             return Optional.empty();
         }
-        if (!inPlot) return AuditBlockLocations.stationary(level, nativePosition);
+        if (!inPlot) {
+            // A Sable nobody has read may say so wrongly. Ships lie some 20 million blocks out, where nobody walks.
+            if (sable.get() != null && (Math.abs((long) nativePosition.getX()) >= FAR_OUT
+                    || Math.abs((long) nativePosition.getZ()) >= FAR_OUT)) return Optional.empty();
+            return AuditBlockLocations.stationary(level, nativePosition);
+        }
         // Frame half: a failure from here on escapes to AuditBlockLocations, which reports it under SABLE_FRAME.
         if (!keyActive(AdapterKey.SABLE_FRAME)) return Optional.empty();
+        String unread = sable.get();
+        if (unread != null) {
+            AdapterFailSafe.conceptNotFound(AdapterKey.SABLE_FRAME, FRAME_SITE, "a Sable that EventTrail has been checked against: " + unread);
+            return Optional.empty();
+        }
         LevelPlot plot = container.getPlot(nativePosition.getX() >> 4, nativePosition.getZ() >> 4);
         if (plot == null || plot.getClass() != ServerLevelPlot.class) return Optional.empty();
         SubLevel subLevel = plot.getSubLevel();

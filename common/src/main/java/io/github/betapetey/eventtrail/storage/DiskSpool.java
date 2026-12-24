@@ -1423,11 +1423,20 @@ final class DiskSpool {
             newHigh = withConnectionChecked(() -> file.insertBatch(encoded, appendedAt));
         } catch (SpoolFile.InsertFailure failure) {
             boolean full = SpoolFile.primaryCode(failure.failure) == SpoolFile.SQLITE_FULL;
+            if (failure.nothingSent && !full && ++unsentTries < UNSENT_TRIES) {
+                // Nothing of the batch left memory: it stays staged, the oldest first, and the next round sends it.
+                pauseBeforeUnsentRetry();
+                return;
+            }
+            // At a stop, each batch right after it that sends nothing either gets one try, without another second of
+            // pauses. A stored batch brings the five back (below).
+            if (!closeRequested) unsentTries = 0;
             String reason = full ? "disk-full" : failure.readBackHighWater < 0 ? "read-back-failed" : "commit-failed";
+            // Nothing was written, so the file is as good as before: it takes a break, like a full disk.
+            boolean fileAsBefore = (full || failure.nothingSent) && failure.readBackHighWater >= 0;
             removeStaged(batch);
-            countCouldNotStore(batch.size(), rowsOf(batch), reason,
-                    full && failure.readBackHighWater >= 0 ? AFTER_PAUSE : AFTER_RUN);
-            if (full && failure.readBackHighWater >= 0) {
+            countCouldNotStore(batch.size(), rowsOf(batch), reason, fileAsBefore ? AFTER_PAUSE : AFTER_RUN);
+            if (fileAsBefore) {
                 storePauseUntilMillis = settings.clock().getAsLong() + STORE_FAILURE_PAUSE_MILLIS;
                 storeFailureReason = reason;
             } else {
@@ -1441,6 +1450,8 @@ final class DiskSpool {
             damage("commit-failed", null);
             return;
         }
+        // Stored: the next batch has five tries again, at a stop too.
+        unsentTries = 0;
         boolean wasEmpty = waitingFrames.get() == 0;
         committedThisRunRows.addAndGet(rowsOf(stored));
         if (wasEmpty && !stored.isEmpty()) oldestAppendedMillis = appendedAt;
@@ -1459,6 +1470,23 @@ final class DiskSpool {
             removeStagedLocked(batch, false);
         }
         if (codecFailed > 0) countCouldNotStore(codecFailed, codecFailedRows, "encode-failed", AFTER_CONTINUES);
+    }
+
+    /**
+     * How often a batch that failed before its first row was sent (BEGIN or a prepare) is tried, about a second in all;
+     * then it is counted as not stored and the file takes a break, like a full disk.
+     */
+    static final int UNSENT_TRIES = 5;
+    private static final long UNSENT_RETRY_MILLIS = 250L;
+    /** Spool thread only: the tries in a row that sent nothing. */
+    private int unsentTries;
+
+    private static void pauseBeforeUnsentRetry() {
+        try {
+            Thread.sleep(UNSENT_RETRY_MILLIS);
+        } catch (InterruptedException interrupted) {
+            // The next try comes at once; the spool thread ends only by its close request.
+        }
     }
 
     /**

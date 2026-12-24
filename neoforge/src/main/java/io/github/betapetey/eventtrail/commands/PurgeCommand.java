@@ -20,7 +20,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * {@code /eventtrail purge [days]}, {@code /eventtrail purge confirm}, {@code /eventtrail purge shrink},
+ * {@code /eventtrail purge [days]}, {@code /eventtrail purge confirm <days>}, {@code /eventtrail purge shrink},
  * {@code /eventtrail purge shrink confirm} and {@code /eventtrail purge shrink confirm-space}.
  *
  * <p>Only the dedicated server's console and RCON can run them ({@link PurgeSource}); there is no permission node for
@@ -49,7 +49,11 @@ final class PurgeCommand {
         root.then(Commands.literal("purge")
                 .requires(PurgeSource::allowed)
                 .executes(context -> askPurge(context.getSource(), EventTrailConfig.LOG_RETENTION_DAYS.get()))
-                .then(Commands.literal("confirm").executes(context -> confirmPurge(context.getSource())))
+                .then(Commands.literal("confirm")
+                        .executes(context -> confirmPurge(context.getSource(), 0))
+                        .then(Commands.argument("days", IntegerArgumentType.integer(1, 36500))
+                                .executes(context -> confirmPurge(context.getSource(),
+                                        IntegerArgumentType.getInteger(context, "days")))))
                 .then(Commands.argument("days", IntegerArgumentType.integer(1, 36500))
                         .executes(context -> askPurge(context.getSource(),
                                 IntegerArgumentType.getInteger(context, "days"))))
@@ -79,7 +83,11 @@ final class PurgeCommand {
         return 1;
     }
 
-    private static int confirmPurge(CommandSourceStack source) {
+    /**
+     * {@code confirmedDays} is the day count the confirm names, 0 when it names none. Two admins over RCON look the
+     * same here and a later ask replaces an earlier one, so only a confirm that names the waiting ask's days starts it.
+     */
+    private static int confirmPurge(CommandSourceStack source, int confirmedDays) {
         if (!allowed(source)) return 0;
         long generation = EventTrailMaintenance.lifecycleGenerationOrNone();
         PurgeConfirmations.Pending step = CONFIRMATIONS.take(key(source), PurgeConfirmations.Step.PURGE, generation);
@@ -87,9 +95,13 @@ final class PurgeCommand {
             fail(source, "Nothing to confirm. Type /eventtrail purge first; a confirm is valid for 60 seconds.");
             return 0;
         }
+        int days = step.days();
+        if (confirmedDays != days) {
+            fail(source, purgeOtherDaysText(confirmedDays, days));
+            return 0;
+        }
         MinecraftServer server = source.getServer();
         String who = source.getTextName();
-        int days = step.days();
         EventTrailMaintenance.Admission admission = EventTrailMaintenance.requestPurge(storage(), days,
                 result -> {
                     LOGGER.info("EventTrail purge requested by {} ended: {} records older than {} days deleted ({})",
@@ -192,7 +204,17 @@ final class PurgeCommand {
         return List.of(
                 YELLOW + "This deletes every EventTrail record older than " + days + " days on this server. "
                         + "Deleted records cannot be restored.",
-                YELLOW + "Type " + WHITE + "/eventtrail purge confirm" + YELLOW + " within 60 seconds to start.");
+                YELLOW + "Type " + WHITE + "/eventtrail purge confirm " + days + YELLOW
+                        + " within 60 seconds to start.");
+    }
+
+    /** Why a confirm that names no days (0), or other days than the waiting ask, deletes nothing. The ask is gone. */
+    static String purgeOtherDaysText(int confirmedDays, int askedDays) {
+        return "Nothing was deleted: " + (confirmedDays == 0
+                ? "the confirm must name the days, as the question shows them."
+                : "you confirmed " + confirmedDays + " days, but the last question here was about " + askedDays
+                        + " days.")
+                + " That question is used up. Type /eventtrail purge <days> again.";
     }
 
     static List<String> purgeDoneLines(RetentionResult result) {

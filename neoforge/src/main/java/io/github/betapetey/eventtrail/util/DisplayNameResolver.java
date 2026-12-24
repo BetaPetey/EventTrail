@@ -92,6 +92,30 @@ public final class DisplayNameResolver {
         return capturedBlockStateDisplayName(serializedState, evidence);
     }
 
+    /**
+     * The name a row stores for a block, a carried store or an entity that calls itself {@code title}. In an anvil a player
+     * can type the very forms in which a renamed one is stored, {@code Diamond Block (renamed "x")} and
+     * {@code Diamond Block (renamed, name unreadable)}, and a lookup would show the chest as a diamond block. Such a title is
+     * stored as the custom name of the thing it is on; every other title stays as it is.
+     */
+    public static String storedTitle(String title, Supplier<String> realName) {
+        if (title == null) return null;
+        String squeezed = title.replaceAll("[\\s\\p{C}\\p{Z}]+", "");
+        if (!squeezed.contains("(renamed\"") && !squeezed.contains("(renamed,")) return title;
+        return formatName(realName.get(), null, RenameState.text(title));
+    }
+
+    /** The same for an entity, which a name tag or its own item can give such a name. */
+    public static String storedTitle(String title, Entity entity) {
+        return storedTitle(title, () -> entity.getType().getDescription().getString());
+    }
+
+    /** {@link #capturedBlockStateDisplayName} as the name of a store that items came from. */
+    public static String capturedStoreName(String serializedState, BlockEntityEvidence evidence) {
+        return storedTitle(capturedBlockStateDisplayName(serializedState, evidence),
+                () -> capturedBlockStateDisplayName(serializedState, BlockEntityEvidence.absent()));
+    }
+
     /** Resolves capture-time presentation without serializing an intermediate payload. */
     public static String capturedBlockStateDisplayName(
             String serializedState,
@@ -696,7 +720,8 @@ public final class DisplayNameResolver {
     /**
      * Container label taken from an item stack (Storage in Motion carts and
      * boats, Sophisticated backpacks). Q7 = B: a renamed item keeps its
-     * non-blank custom name exactly as before; any other stack shows the game's
+     * non-blank custom name exactly as before, unless it has the form of a
+     * stored rename ({@link #storedTitle}); any other stack shows the game's
      * own name. The block-name fix later makes this {@code stackDisplayName(stack)}.
      */
     public static String itemContainerLabel(ItemStack stack) {
@@ -707,7 +732,8 @@ public final class DisplayNameResolver {
         } catch (Throwable failure) {
             custom = null;
         }
-        return custom != null ? custom : gameName(stack);  // a blank custom name gives the real name, as before
+        // A blank custom name gives the real name, as before.
+        return custom != null ? storedTitle(custom, () -> gameName(stack)) : gameName(stack);
     }
 
     /**

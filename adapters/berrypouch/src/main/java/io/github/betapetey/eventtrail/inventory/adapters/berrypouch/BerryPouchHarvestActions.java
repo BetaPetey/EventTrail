@@ -3,13 +3,16 @@ package io.github.betapetey.eventtrail.inventory.adapters.berrypouch;
 import io.github.betapetey.eventtrail.EventTrailConfig;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
+import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.evidence.ActorProvenance;
 import io.github.betapetey.eventtrail.events.evidence.CommittedItemPickupEvidence;
 import io.github.betapetey.eventtrail.events.evidence.ItemPickupEvidenceNormalizer;
+import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CreativeStoreMoves;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
@@ -264,12 +267,23 @@ public final class BerryPouchHarvestActions {
                     || click.player.isRemoved() || !NeoForgePlayerProvenance.isAdmittedPlayer(click.player)
                     || !enabled(click.player) || click.mode != click.player.gameMode.getGameModeForPlayer()) return;
 
+            List<AuditLocation> places = new ArrayList<>();
+            for (Entry entry : click.entries) {
+                AuditBlockLocations.capture(click.level, entry.pos()).flatMap(AuditBlockLocations.Frame::currentLocation)
+                        .ifPresent(places::add);
+            }
+            if (places.size() != click.entries.size()) {
+                RecordingGaps.drop(AdapterKey.BERRY_POUCH, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE, "harvest at an unknown place");
+                return;
+            }
+
             ActionRecordBatch.collect(EventTrailManager.getInstance()::tryLogAll, batch -> {
-                for (Entry entry : click.entries) {
+                for (int i = 0; i < places.size(); i++) {
+                    Entry entry = click.entries.get(i);
                     ActorProvenance actor = NeoForgePlayerProvenance.capture(
                             click.player, ActorProvenance.Causality.DIRECT, null).orElseThrow();
                     var evidence = new CommittedItemPickupEvidence(click.when, UUID.randomUUID(), actor,
-                            click.level.dimension().location(), entry.pos(), entry.stack(),
+                            places.get(i).dimensionId(), places.get(i).position(), entry.stack(),
                             CommittedItemPickupEvidence.ProofKind.PLAYER_INVENTORY_NET_GAIN);
                     batch.add(ItemPickupEvidenceNormalizer.toAuditRecord(
                             evidence, EventTrailManager.getInstance().canAcceptAuditWrite()));

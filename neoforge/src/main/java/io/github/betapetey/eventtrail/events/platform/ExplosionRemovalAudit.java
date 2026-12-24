@@ -384,6 +384,8 @@ public final class ExplosionRemovalAudit {
         /** The hit part and its state before the call when {@link #position} is its machine's main block, or null. */
         BlockPos part;
         BlockState partBefore;
+        /** The listing {@link #position} had before the call, or null: a later one came from inside the call. */
+        ExplosionBrackets.Listing listedBefore;
         boolean done;
 
         Ticket(ExplosionBrackets.Frame frame,

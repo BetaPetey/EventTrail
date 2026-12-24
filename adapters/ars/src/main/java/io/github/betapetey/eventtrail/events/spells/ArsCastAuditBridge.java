@@ -308,7 +308,8 @@ public final class ArsCastAuditBridge {
         if (harm != null) harm.damaged = true;
         DAMAGE.remove();
         try (var boundary = ArsSpellAuditRuntime.beginDamage(target, source, actor,
-                () -> harm != null && harm.current(), () -> harm != null && harm.completionCurrent())) {
+                () -> harm != null && harm.current(), () -> harm != null && harm.completionCurrent(),
+                harm == null ? null : harm.resolution.cast.castFrom)) {
             boolean accepted = original.getAsBoolean();
             if (accepted && actor == null && target instanceof LivingEntity living) ArsEngineCreditGuard.excludeHistoricalCredit(living);
             return accepted;
@@ -397,8 +398,11 @@ public final class ArsCastAuditBridge {
         final ServerPlayer player; final ServerLevel level; final InteractionHand hand; final ItemStack stack;
         final AbstractCaster<?> caster; final Spell spell; final AbstractCastMethod method; final boolean projectile;
         final long started = System.nanoTime(), generation; SpellResolver resolver; SpellContext context; Object wrappedCaster; ItemStack contextTool;
+        /** The book as it was at the cast: a projectile may strike when it has long moved. */
+        final ItemStack castFrom;
         boolean invalid, accepted, resolved; Entity descendant;
         Cast(Network network, ServerPlayer player, InteractionHand hand, ItemStack stack, AbstractCaster<?> caster, Spell spell) {
+            this.castFrom = stack.copy();
             this.network = network; this.player = player; this.level = player.serverLevel(); this.hand = hand; this.stack = stack; this.caster = caster;
             this.spell = spell; this.method = spell.getCastMethod(); this.projectile = method == MethodProjectile.INSTANCE;
             this.generation = EventTrailManager.getInstance().recordingSnapshot().generation();

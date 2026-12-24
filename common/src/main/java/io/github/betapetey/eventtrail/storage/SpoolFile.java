@@ -4,6 +4,7 @@ import io.github.betapetey.eventtrail.util.EventTrailFailure;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -126,11 +127,14 @@ final class SpoolFile {
         final SQLException failure;
         /** The high-water read back after the rollback; -1 when the read-back failed too. */
         final long readBackHighWater;
+        /** It failed before its first row was sent and the file is as before, so the batch may be sent again. */
+        final boolean nothingSent;
 
-        InsertFailure(SQLException failure, long readBackHighWater) {
+        InsertFailure(SQLException failure, long readBackHighWater, boolean nothingSent) {
             super(failure);
             this.failure = failure;
             this.readBackHighWater = readBackHighWater;
+            this.nothingSent = nothingSent;
         }
     }
 
@@ -572,13 +576,17 @@ final class SpoolFile {
     /**
      * design-02 4.4 step 4: sequence numbers H + 1.. inside the insert transaction, one meta UPDATE, one COMMIT (one
      * WAL sync per batch at FULL). On failure: ROLLBACK, then the high-water read back on the same connection
-     * (step 6). Returns the new high-water.
+     * (step 6): the whole batch's last number, once its COMMIT was tried, means stored. Returns the new high-water.
      */
     long insertBatch(List<EncodedFrame> frames, long appendedAt) throws InsertFailure {
         if (frames.isEmpty()) return meta.highWater();
-        long h = meta.highWater();
+        long before = meta.highWater();
+        long stored = before + frames.size();
+        long h = before;
         long rows = 0L;
         long bytes = 0L;
+        boolean sent = false;
+        boolean commitTried = false;
         try {
             begin();
             try (PreparedStatement insert = connection.prepareStatement("INSERT INTO spool_frame "
@@ -594,6 +602,7 @@ final class SpoolFile {
                     insert.setLong(4, frame.minRowTs());
                     insert.setBytes(5, frame.payload());
                     insert.setLong(6, SpoolFrameCodec.crc(seq, frame.rowCount(), frame.payload()));
+                    sent = true;
                     insert.executeUpdate();
                     rows += frame.rowCount();
                     bytes += frame.payload().length;
@@ -605,6 +614,7 @@ final class SpoolFile {
                 if (update.executeUpdate() != 1) throw new SQLException("spool meta row missing", "ETSP2");
             }
             SpoolKillPoint.reach(SpoolKillPoint.INSERT_BATCH);
+            commitTried = true;
             commit();
         } catch (SQLException failure) {
             // R-2 (r9): only a transaction known to be gone makes the read-back mean "committed"; after any other
@@ -616,12 +626,12 @@ final class SpoolFile {
             } catch (SQLException readFailure) {
                 failure.addSuppressed(readFailure);
             }
-            if (readBack == h) {
+            if (commitTried && readBack == stored) {
                 // The commit reached the file although the call failed: the batch is stored (step 6).
-                meta = addWaiting(meta, h, frames.size(), rows, bytes);
-                return h;
+                meta = addWaiting(meta, stored, frames.size(), rows, bytes);
+                return stored;
             }
-            throw new InsertFailure(failure, readBack);
+            throw new InsertFailure(failure, readBack, !sent && readBack == before);
         }
         meta = addWaiting(meta, h, frames.size(), rows, bytes);
         SpoolKillPoint.reach(SpoolKillPoint.BETWEEN_BATCHES);
@@ -1114,7 +1124,10 @@ final class SpoolFile {
         return props;
     }
 
-    /** One set folder of aside/ or held/, as listed at start (design-02 7.2, 7.4). */
+    /**
+     * One set folder of aside/ or held/, as listed at start (design-02 7.2, 7.4). {@code newestWriteMillis} is
+     * Long.MAX_VALUE when one of its files' times could not be read.
+     */
     record KeptSet(String kind, Path folder, Properties props, long bytes, long newestWriteMillis) {
         boolean metaReadable() { return "readable".equals(props.getProperty("meta")); }
         long longValue(String key) {
@@ -1156,8 +1169,10 @@ final class SpoolFile {
                         FileTime written = attributes.lastModifiedTime();
                         newest = Math.max(newest, written.toMillis());
                     }
-                } catch (IOException unreadable) {
-                    // Counted with what could be read.
+                } catch (IOException | DirectoryIteratorException unreadable) {
+                    // Counted with what could be read. Its age is not known, so no cleanup takes it: written now. Each
+                    // start looks again; while the fault lasts, the set stays, for good if the fault never ends.
+                    newest = Long.MAX_VALUE;
                 }
                 sets.add(new KeptSet(kind, folder, props, bytes, newest));
             }

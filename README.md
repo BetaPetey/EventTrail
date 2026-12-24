@@ -105,7 +105,7 @@ player's drops. Picking up a summoned item, or loot spilled on the ground, is re
 /eventtrail status
 /eventtrail maintenance status
 /eventtrail purge [days]                 (server console or RCON only)
-/eventtrail purge confirm                (server console or RCON only)
+/eventtrail purge confirm <days>         (server console or RCON only)
 /eventtrail purge shrink                 (server console or RCON only)
 /eventtrail purge shrink confirm         (server console or RCON only)
 /eventtrail purge shrink confirm-space   (server console or RCON only)
@@ -140,7 +140,7 @@ For example, at the console (no leading `/` is needed there):
 
 ```text
 eventtrail purge 30
-eventtrail purge confirm
+eventtrail purge confirm 30
 ```
 
 Over RCON only the immediate reply to each command comes back. The shrink's measurement and the message when a purge
@@ -149,9 +149,10 @@ so run a shrink from the server console to see its measurement before you confir
 
 - `/eventtrail purge` deletes every record on this server older than `retention.days`; `/eventtrail purge <days>`
   uses that number of days instead (1 to 36500). It shows what it will delete and waits for
-  `/eventtrail purge confirm`. Deleted records cannot be restored. The purge runs in small steps in the background,
-  gently while players are online, and tells you when it ends. If the server stops first, run it again later. When
-  `retention.days` is 0 (keep forever), give a day count.
+  `/eventtrail purge confirm <days>`, with the same number of days. A confirm that names other days, or none, deletes
+  nothing. Deleted records cannot be restored. The purge runs in small steps in the background, gently while players
+  are online, and tells you when it ends. If the server stops first, run it again later. When `retention.days` is 0
+  (keep forever), give a day count.
 - A purge deletes records only. The names EventTrail keeps once (players and their names, worlds, block states, and
   the item, block and entity names that lookups search) stay in the database after a purge. This version does not
   remove them.
@@ -297,7 +298,7 @@ and the server log say why. Changing `database.backend` does not copy old record
 
 Restart the server after restoring or replacing its database (for example from a backup). While it runs, EventTrail
 remembers some of the numbers its tables use, and it reads them again from the database only when it starts or
-reconnects.
+reconnects. If several servers share the database, read [Moving a shared database](#moving-a-shared-database) first.
 
 A database made by an earlier EventTrail build must be recreated: this build stores records in a new format and does
 not convert old ones. At start EventTrail refuses such a database, says why in the server log and stays off. Stop the
@@ -394,6 +395,31 @@ cut or operating system crash. No other value is accepted.
   `database.connectionTimeoutMs` (10000) is how long it waits for a connection; `database.queryTimeoutSeconds` (30)
   is how long a query may run.
 
+### Moving a shared database
+
+**Stop every server before you move a shared database.** If several servers share one MySQL or PostgreSQL database, stop
+all of them before you move or replace it. If one keeps running while the old database can still be reached, it can save
+new entries in the new database under the wrong player, block, world or server. For example, Alex breaks a stone, and the
+log says "Bea broke Stone".
+
+It ends when you restart that server and it can only reach the new database.
+
+If it has already happened:
+
+1. Switch off the old database, or make sure that no server can reach it.
+2. Restart every server that uses the shared database.
+3. Write down when the move began and when each server was back.
+
+Entries saved in the new database during that time stay wrong; EventTrail can't repair them. Nothing in an entry shows
+whether it's one of them, so don't rely on any entry from that time. Entries from before the move and after the restart
+aren't affected.
+
+If a server still had entries waiting on its own disk when you moved the database, it puts them aside at the next start.
+They're saved only if the server reaches the old database again, and they're deleted once they're older than
+`retention.days`.
+
+SQLite isn't affected.
+
 ### Disk spool
 
 Accepted entries wait briefly in a bounded in-memory queue before they are written. When the database cannot
@@ -451,7 +477,10 @@ Main settings:
   background, quickly when no players are online and gently when they are; deleting them does not shrink the
   database file (see [Purge and shrink](#purge-and-shrink)). If the server clock looks wrong, automatic clean-up
   pauses until a `/eventtrail purge` run from the server console or RCON finishes, even one that deletes nothing, or
-  the server restarts, so fix the server clock before any purge or restart;
+  the server restarts, so fix the server clock before any purge or restart; waiting entries put aside in
+  `eventtrail/spool/` (for another database or `database.serverId`, or because their file was damaged) are deleted at
+  a start once they are older than `retention.days`. If EventTrail cannot read how old such a set is, it keeps the
+  whole set and looks again at every start, so with a lasting read fault the set stays for good;
 - `lookup.maxRadiusBlocks` (500);
 - `lookup.maxDaysWithoutExtendedPermission` (0: no limit);
 - `inspect.pageSize` (5);

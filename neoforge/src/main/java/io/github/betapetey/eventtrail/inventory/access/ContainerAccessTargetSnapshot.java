@@ -91,7 +91,12 @@ public record ContainerAccessTargetSnapshot(
 
     /** The same store at another block of the same dimension. */
     public ContainerAccessTargetSnapshot at(BlockPos position) {
-        return new ContainerAccessTargetSnapshot(dimensionId, position.getX(), position.getY(), position.getZ(),
+        return at(dimensionId, position);
+    }
+
+    /** The same store somewhere else, as one the player carries is. */
+    public ContainerAccessTargetSnapshot at(String dimension, BlockPos position) {
+        return new ContainerAccessTargetSnapshot(dimension, position.getX(), position.getY(), position.getZ(),
                 displayLabel, technicalTargetId, providerId, accessKind, backingContextKind, backingReference);
     }
 

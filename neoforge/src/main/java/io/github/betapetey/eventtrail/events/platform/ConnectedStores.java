@@ -199,10 +199,12 @@ final class ConnectedStores {
      * The same for a click that a listener cancelled, or in which one moved items before the controller's own use: a script
      * that charges a fee does. Here a put is only what the blocks show, kind by kind: what arrived where, and never more
      * than left the player after that use began ({@code atUse}). A barrel may turn nuggets into the very ingot that was the
-     * fee. When the use never began ({@code atUse} is null), what arrived counts only if nothing of another kind moved,
-     * or as an upgrade in its own place. A kind of which a part is missing counts nowhere, and none does when a block that
-     * may turn items into others changed. For anything beyond that, see {@link #leftOver}. Null when no block shows a thing
-     * and none can have taken items without a trace.
+     * fee. When the use never began ({@code atUse} is null), what arrived counts only if nothing of another kind moved, or as
+     * an upgrade in its own place. A script may have taken one item as a fee then and put another in, so that is a put "store
+     * not verified". So is the upgrade of Sophisticated Storage's own sneak-click, which the mod cancels: nothing here sees
+     * that it was the mod. A kind of which a part is missing counts nowhere, and none
+     * does when a block that may turn items into others changed. For anything beyond that, see {@link #leftOver}. Null when no
+     * block shows a thing and none can have taken items without a trace.
      */
     List<Put> arrived(Level level, List<Transfer> moved, Map<InventoryItemIdentity, Long> before,
                       Map<InventoryItemIdentity, Long> atUse, boolean otherJoined) {
@@ -261,7 +263,7 @@ final class ConnectedStores {
                 long upgraded = kind == upgrade ? upgradesNow.get(i).count() - store.upgrades() : 0;
                 if (unsure || rest > 0 || converted || gained + upgraded == 0) continue;
                 if (puts[i] == null) puts[i] = new Put(store.position(), store.holder(), new ArrayList<>(), new ArrayList<>());
-                boolean own = (upgraded == 0 || !upgradesNow.get(i).shared()) && (gained == 0
+                boolean own = atUse != null && (upgraded == 0 || !upgradesNow.get(i).shared()) && (gained == 0
                         || saved(level, saved, i).holds(kinds.get(kind).getItem(), shown.get(i)[kind]));
                 (own ? puts[i].own() : puts[i].marked()).add(
                         new Transfer(TransactionDirection.DEPOSIT, transfer.item(), gained + upgraded));

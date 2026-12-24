@@ -48,6 +48,10 @@ final class PlayerActionScopePickups {
     record Taken(UUID entityId, AuditLocation location, ItemStack stack) {
     }
 
+    /**
+     * A block that changed in the click. {@code kinds}: what it gave for certain, seen in the draws of its loot. No draw
+     * shows what it can't have given, so every target can have given any item. No location: it has no line of its own.
+     */
     record Target(AuditLocation location, Set<Item> kinds) {
     }
 
@@ -97,11 +101,16 @@ final class PlayerActionScopePickups {
 
     static List<Credit> allocate(List<Taken> taken, List<Target> targets,
                                  Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> left) {
-        return allocate(taken, left, () -> targets);
+        return allocate(taken, left, () -> targets, () -> { });
     }
 
+    /**
+     * What came from the ground first, then what came straight out of a block. The inventory says how much of an item came,
+     * never from where, so a block gets what it gave for certain only when it is the click's one target; with another one
+     * nobody does and {@code severalGivers} runs once. A target with no location never gets a credit.
+     */
     static List<Credit> allocate(List<Taken> taken, Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> left,
-                                 Supplier<List<Target>> targets) {
+                                 Supplier<List<Target>> targets, Runnable severalGivers) {
         Map<InventoryItemIdentity, PlayerActionScopeGains.Gain> remaining = new LinkedHashMap<>(left);
         List<Credit> credits = new ArrayList<>();
         for (Taken take : taken) {
@@ -114,16 +123,23 @@ final class PlayerActionScopePickups {
             spend(remaining, identity, count);
         }
         if (remaining.isEmpty()) return List.copyOf(credits);
-        for (Target target : targets.get()) {
+        List<Target> givers = targets.get();
+        boolean several = false;
+        for (Target target : givers) {
             var iterator = remaining.values().iterator();
             while (iterator.hasNext()) {
                 PlayerActionScopeGains.Gain gain = iterator.next();
                 if (!target.kinds().contains(gain.sample().getItem())) continue;
-                credits.add(new Credit(NO_ENTITY, target.location(), gain.sample(), gain.count()));
+                if (givers.size() > 1) {
+                    several = true;
+                } else if (target.location() != null) {
+                    credits.add(new Credit(NO_ENTITY, target.location(), gain.sample(), gain.count()));
+                }
                 iterator.remove();
             }
             if (remaining.isEmpty()) break;
         }
+        if (several) severalGivers.run();
         return List.copyOf(credits);
     }
 

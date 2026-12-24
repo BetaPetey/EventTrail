@@ -339,23 +339,20 @@ public final class EventTrailMaintenance {
                 commandOutcome = result;
                 logResult(lifecycle, result);
             } else {
-                // The newest stored time is read before the clock, so a row stored while the read waits cannot
-                // look newer than "now". A paused run needs no read.
-                boolean paused;
-                synchronized (LIFECYCLE_LOCK) { paused = lifecycle.clockSkipLatched; }
-                java.util.OptionalLong newest = paused ? java.util.OptionalLong.empty() : lifecycle.storage.newestTimestamp();
                 long now = lifecycle.wallClock.getAsLong();
                 cutoff = automaticCutoff(lifecycle.retentionDays, now);
                 // A skipped pass deletes nothing and is recorded as a failed pass, so status shows it as not run.
                 // A console or RCON purge is not checked and stays the way to delete old history on purpose.
-                if (!clockStopsAutomaticPass(lifecycle, kind, now, cutoff, newest)) {
+                // First what needs no stored time: a paused run, and a clock that jumped while running.
+                if (!clockStopsAutomaticPass(lifecycle, kind, now, cutoff, java.util.OptionalLong.empty())) {
                     LOGGER.info("Running bounded EventTrail {} retention maintenance for history older than {} days",
                             kind.name().toLowerCase(java.util.Locale.ROOT), lifecycle.retentionDays);
                     BooleanSupplier admission = kind == PassKind.BUSY ? () -> mayStartBusyBatch(lifecycle)
                             : () -> mayStartBatch(lifecycle, epoch, idle);
-                    result = Objects.requireNonNull(lifecycle.storage.deleteOlderThanWithResult(cutoff, admission,
-                            kind == PassKind.BUSY ? RetentionPace.GENTLE : RetentionPace.STANDARD), "retention result");
-                    logResult(lifecycle, result);
+                    StoredTimeCheck check = new StoredTimeCheck(lifecycle, kind, cutoff);
+                    result = Objects.requireNonNull(lifecycle.storage.deleteOlderThanChecked(cutoff, admission,
+                            kind == PassKind.BUSY ? RetentionPace.GENTLE : RetentionPace.STANDARD, check), "retention result");
+                    if (!check.stopped) logResult(lifecycle, result);
                 }
             }
         } catch (RuntimeException failure) {
@@ -495,6 +492,34 @@ public final class EventTrailMaintenance {
                 + "on a wrong clock, either can delete history that should be kept.", pass, lifecycle.retentionDays,
                 unsafe);
         return true;
+    }
+
+    /**
+     * The clock check against the newest stored time, which the storage reads where it deletes and hands in here. The
+     * clock is read after it, so a row stored while the read waits cannot look newer than "now". Later batches of the
+     * same pass are checked too, but only a stop is logged again.
+     */
+    private static final class StoredTimeCheck implements java.util.function.Predicate<java.util.OptionalLong> {
+        private final Lifecycle lifecycle;
+        private final PassKind kind;
+        private final long cutoff;
+        private boolean asked;
+        private boolean stopped;
+
+        private StoredTimeCheck(Lifecycle lifecycle, PassKind kind, long cutoff) {
+            this.lifecycle = lifecycle;
+            this.kind = kind;
+            this.cutoff = cutoff;
+        }
+
+        @Override
+        public boolean test(java.util.OptionalLong newest) {
+            long now = lifecycle.wallClock.getAsLong();
+            if (asked && clockCheck(now, cutoff, newest) == null) return true;
+            asked = true;
+            stopped = clockStopsAutomaticPass(lifecycle, kind, now, cutoff, newest);
+            return !stopped;
+        }
     }
 
     /** More than this between wall-clock time and monotonic time since start is a clock jump while running. */

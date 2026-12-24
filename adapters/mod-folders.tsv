@@ -16,6 +16,7 @@ io.github.betapetey.eventtrail.events.location.sable.SableAuditLocationProvider	
 io.github.betapetey.eventtrail.events.location.sable.SableAuditState	sable	sable	support
 io.github.betapetey.eventtrail.events.location.sable.SableNativeAuditHooks	sable	sable	support
 io.github.betapetey.eventtrail.events.location.sable.SablePoseProjection	sable	sable	support
+io.github.betapetey.eventtrail.events.location.sable.SableRead	sable	sable	support
 io.github.betapetey.eventtrail.events.mekanism.MekanismMeltdownBlasts	mekanism	mekanism	support
 io.github.betapetey.eventtrail.events.parts.Ae2ChargerMoves	ae2	ae2	support
 io.github.betapetey.eventtrail.events.parts.Ae2InPlaceMoves	ae2	ae2	support

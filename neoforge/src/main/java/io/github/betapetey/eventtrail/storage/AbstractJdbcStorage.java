@@ -1307,6 +1307,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             params.add(cached);
             return;
         }
+        appendServerRefByName(sql, params);
+    }
+
+    /**
+     * This server's list id as the database that runs the statement knows it, never the remembered one. Every delete
+     * uses it: while a server is moved to another database, older connections still reach the first one, and the id
+     * remembered from there can be another server's in the second.
+     */
+    private void appendServerRefByName(StringBuilder sql, List<Object> params) {
         sql.append("(SELECT s2.server_ref FROM ").append(listTableName(LogList.SERVER))
                 .append(" s2 WHERE s2.server_id = ").append(listTextParameterSql()).append(')');
         params.add(serverId);
@@ -8732,12 +8741,26 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         java.util.Objects.requireNonNull(mayStartBatch, "mayStartBatch");
         java.util.Objects.requireNonNull(pace, "pace");
         try (EventTrailJdbcLogScope.Scope ignored = EventTrailJdbcLogScope.open()) {
-            return deleteOlderThanScoped(cutoffTimestamp, mayStartBatch, pace);
+            return deleteOlderThanScoped(cutoffTimestamp, mayStartBatch, pace, null);
         }
     }
 
+    @Override
+    public final RetentionResult deleteOlderThanChecked(long cutoffTimestamp, java.util.function.BooleanSupplier mayStartBatch,
+                                                        RetentionPace pace,
+                                                        java.util.function.Predicate<java.util.OptionalLong> mayDelete) {
+        java.util.Objects.requireNonNull(mayStartBatch, "mayStartBatch");
+        java.util.Objects.requireNonNull(pace, "pace");
+        java.util.Objects.requireNonNull(mayDelete, "mayDelete");
+        try (EventTrailJdbcLogScope.Scope ignored = EventTrailJdbcLogScope.open()) {
+            return deleteOlderThanScoped(cutoffTimestamp, mayStartBatch, pace, mayDelete);
+        }
+    }
+
+    /** {@code mayDelete} is null for a pass that is not checked: a purge the admin confirmed. */
     private RetentionResult deleteOlderThanScoped(long cutoffTimestamp, java.util.function.BooleanSupplier mayStartBatch,
-                                                  RetentionPace pace) {
+                                                  RetentionPace pace,
+                                                  java.util.function.Predicate<java.util.OptionalLong> mayDelete) {
         if (Thread.currentThread().isInterrupted()) {
             return new RetentionResult(0L, RetentionResult.Outcome.INTERRUPTED);
         }
@@ -8784,20 +8807,27 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 try {
                     mutation.enterNative();
                     int timeoutSeconds = EventTrailConfig.DATABASE_QUERY_TIMEOUT_SECONDS.get();
-                    // Built after the borrow: connection() forgets every cached id on a new physical connection, so
-                    // the select binds this server's id in the database as it is now, never one cached from a
-                    // database replaced since (the key and row deletes are built after the borrow too).
+                    // The select and the row delete find this server's id by its name in the statement itself, so in
+                    // the database that this very connection reaches; the remembered id can be another database's.
                     ReadParts select = buildRetentionSelectBatchQuery(cutoffTimestamp, pace.batchSize());
                     boolean autoCommit = connection.getAutoCommit();
                     // Name-column design 3: the batch's IDs, then their keys, then the rows by the same IDs, in one
                     // transaction, so no key outlives its row and no row is deleted without its keys.
                     connection.setAutoCommit(false);
                     // True only while the transaction is proven ended (committed, or rolled back by a rollback that
-                    // returned normally) or never begun (the yield exit): only then is auto-commit restored, because
+                    // returned normally) or has only read (the yield exit): only then is auto-commit restored, because
                     // switching it on during an open transaction commits that transaction (JDBC).
                     boolean restoreAutoCommit = true;
                     Throwable batchFailure = null;
                     try {
+                        // The automatic pass asks here, in the transaction that deletes: every batch borrows its
+                        // connection anew, and only this one is sure to reach the rows the batch could delete.
+                        if (mayDelete != null
+                                && !mayDelete.test(newestOfThisServer(connection, operation.statement, timeoutSeconds))) {
+                            connection.rollback();
+                            outcome = RetentionResult.Outcome.FAILED;
+                            break;
+                        }
                         List<Long> ids = new ArrayList<>();
                         PreparedStatement statement = connection.prepareStatement(select.sql());
                         try (statement) {
@@ -8821,6 +8851,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                                     timeoutSeconds);
                             deleted = executeRetentionDelete(connection, operation.statement,
                                     buildRetentionRowDelete(ids), timeoutSeconds);
+                        } else if (deletedTotal == 0L && usesServerIdColumn()
+                                && !serverListed(connection, operation.statement, timeoutSeconds)) {
+                            LOGGER.info("EventTrail deleted no old entries: the database that the clean-up reached has"
+                                    + " no entries of this server (server id '{}')", serverId);
                         }
                         connection.commit();
                         committed = true;
@@ -9170,6 +9204,14 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
     }
 
+    /** The server filter of a delete, by this server's name (see {@link #appendServerRefByName}). */
+    private void appendDeleteServerFilter(StringBuilder sql, List<Object> params) {
+        if (!usesServerIdColumn()) return;
+        sql.append("server_ref = ");
+        appendServerRefByName(sql, params);
+        sql.append(" AND ");
+    }
+
     /** A full row read: the log row's own columns and its list texts, under their old column names. */
     private StringBuilder selectBase() {
         return new StringBuilder("SELECT lg.timestamp, a.action_type, p.player_uuid, p.player_name, w.world, lg.pos_x,"
@@ -9217,7 +9259,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         if (batchSize <= 0) throw new IllegalArgumentException("Retention batch size must be positive");
         StringBuilder sql = new StringBuilder("SELECT id FROM ").append(tableName()).append(" WHERE ");
         List<Object> params = new ArrayList<>();
-        appendServerFilter(sql, params, "");
+        appendDeleteServerFilter(sql, params);
         sql.append("timestamp < ? ORDER BY timestamp ASC, id ASC LIMIT ?");
         params.add(cutoffTimestamp);
         params.add(batchSize);
@@ -9244,10 +9286,59 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
         StringBuilder sql = new StringBuilder("DELETE FROM ").append(table).append(" WHERE ");
         List<Object> params = new ArrayList<>(ids.size() + 1);
-        if (serverScoped) appendServerFilter(sql, params, "");
+        if (serverScoped) appendDeleteServerFilter(sql, params);
         sql.append(idColumn).append(" IN (").append(placeholders(ids.size())).append(')');
         params.addAll(ids);
         return new DeleteParts(sql.toString(), List.copyOf(params));
+    }
+
+    /** Whether the database behind {@code connection} lists this server at all. */
+    private boolean serverListed(Connection connection, WriteOperation operation, int timeoutSeconds)
+            throws SQLException {
+        return serverRefByName(connection, operation, timeoutSeconds).isPresent();
+    }
+
+    /** This server's id by its name in the database behind {@code connection}; empty when it lists no such server. */
+    private java.util.OptionalLong serverRefByName(Connection connection, WriteOperation operation, int timeoutSeconds)
+            throws SQLException {
+        StringBuilder sql = new StringBuilder("SELECT ");
+        List<Object> params = new ArrayList<>();
+        appendServerRefByName(sql, params);
+        return readNumber(connection, operation, new ReadParts(sql.toString(), params), timeoutSeconds);
+    }
+
+    /**
+     * {@link #newestTimestamp} for a delete: on its connection and in its transaction, and for this server by its
+     * name. The id is read first and then bound, so MAX is read from the end of the time index.
+     */
+    private java.util.OptionalLong newestOfThisServer(Connection connection, WriteOperation operation,
+                                                      int timeoutSeconds) throws SQLException {
+        String newest = "SELECT MAX(timestamp) FROM " + tableName();
+        if (!usesServerIdColumn()) {
+            return readNumber(connection, operation, new ReadParts(newest, List.of()), timeoutSeconds);
+        }
+        java.util.OptionalLong server = serverRefByName(connection, operation, timeoutSeconds);
+        if (server.isEmpty()) return server;
+        return readNumber(connection, operation, new ReadParts(newest + " WHERE server_ref = ?",
+                List.of(server.getAsLong())), timeoutSeconds);
+    }
+
+    /** The one number that {@code read} selects; empty for no row or NULL. */
+    private static java.util.OptionalLong readNumber(Connection connection, WriteOperation operation, ReadParts read,
+                                                     int timeoutSeconds) throws SQLException {
+        PreparedStatement statement = connection.prepareStatement(read.sql());
+        try (statement) {
+            operation.register(statement);
+            statement.setQueryTimeout(timeoutSeconds);
+            bind(statement, read.params());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) return java.util.OptionalLong.empty();
+                long value = result.getLong(1);
+                return result.wasNull() ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(value);
+            }
+        } finally {
+            operation.clear(statement);
+        }
     }
 
     private static int executeRetentionDelete(Connection connection, WriteOperation operation, DeleteParts delete,

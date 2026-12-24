@@ -3,6 +3,10 @@ package io.github.betapetey.eventtrail.inventory.core;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
@@ -153,6 +157,39 @@ public final class PhysicalContainerLocationBinding {
     private Optional<ContainerTarget> invalidate() {
         nativeAuthorityValid = false;
         return Optional.empty();
+    }
+
+    /**
+     * {@code target} at the place its block has in the world now: the block's own position on the ground, and where the ship
+     * has carried it on a ship, which keeps its blocks far away from there. Empty when that cannot be told.
+     */
+    public static Optional<ContainerTarget> inTheWorld(ServerPlayer player, ContainerTarget target) {
+        try {
+            return frame(player, target).flatMap(AuditBlockLocations.Frame::currentLocation)
+                    .map(now -> now.position().equals(target.accessPosition()) ? target
+                            : new ContainerTarget(now.dimensionId().toString(), now.position().getX(), now.position().getY(),
+                                    now.position().getZ(), target.label(), target.accessKind(), target.backingContextKind(),
+                                    target.stableContextKey()));
+        } catch (RuntimeException | LinkageError unreadable) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * What carries the block of {@code target} now: the ground or one ship. Asked later, it answers for that ship alone, also
+     * when another one has come to lie at the same address.
+     */
+    public static Optional<AuditBlockLocations.Frame> frame(ServerPlayer player, ContainerTarget target) {
+        try {
+            if (player == null || target == null || !target.hasAccessPosition()) return Optional.empty();
+            Level level = player.level();
+            if (!level.dimension().location().toString().equals(target.dimensionId())) {
+                level = player.server.getLevel(ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(target.dimensionId())));
+            }
+            return level == null ? Optional.empty() : AuditBlockLocations.capture(level, target.accessPosition());
+        } catch (RuntimeException | LinkageError unreadable) {
+            return Optional.empty();
+        }
     }
 
     public boolean belongsTo(Level expectedLevel) { return level == expectedLevel; }

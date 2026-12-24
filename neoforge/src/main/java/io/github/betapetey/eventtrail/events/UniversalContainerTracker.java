@@ -348,6 +348,7 @@ public final class UniversalContainerTracker {
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
     public static void onRightClickBlockFirst(PlayerInteractEvent.RightClickBlock event) {
         markClickBeforeOtherHandlers(event);
+        PlayerActionScopes.blockClickPosted(event.getEntity(), event.getLevel(), event.getPos(), true, event::isCanceled);
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
@@ -461,10 +462,16 @@ public final class UniversalContainerTracker {
         countInputBefore(event::getPlayer);
     }
 
-    /** F7: as {@link #onCommandFirst}, for a hit on a block (the start, stop or abort of breaking it). */
+    /**
+     * F7: as {@link #onCommandFirst}, for a hit on a block (the start, stop or abort of breaking it). Like a right click's
+     * first event, it is also kept for the click's own rows, which ask at the end whether anyone canceled it or forbade
+     * the block's part in it: the game then leaves the block alone.
+     */
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
     public static void onLeftClickBlockFirst(PlayerInteractEvent.LeftClickBlock event) {
         countInputBefore(event::getEntity);
+        PlayerActionScopes.blockClickPosted(event.getEntity(), event.getLevel(), event.getPos(), false,
+                () -> event.isCanceled() || event.getUseBlock().isFalse());
     }
 
     /** F7: as {@link #onCommandFirst}, for an attack on an entity. */
@@ -733,8 +740,11 @@ public final class UniversalContainerTracker {
     public static void onUseItemOnBlock(UseItemOnBlockEvent event) {
         ServerPlayer actor = null;
         try {
-            if (event.getUsePhase() != UseItemOnBlockEvent.UsePhase.BLOCK) return;
-            PlayerActionScopes.blockUseListenersRan(event.getPlayer(), event.getLevel(), event.getPos(), event.isCanceled());
+            if (event.getUsePhase() != UseItemOnBlockEvent.UsePhase.BLOCK) {
+                PlayerActionScopes.itemUseListenersRan(event.getPlayer(), event.getLevel(), event.getPos(), event::isCanceled);
+                return;
+            }
+            PlayerActionScopes.blockUseListenersRan(event.getPlayer(), event.getLevel(), event.getPos(), event::isCanceled);
             if (event.getHand() != InteractionHand.MAIN_HAND) return;
             if (event.isCanceled()
                     && event.getCancellationResult() != ItemInteractionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION) {
@@ -1227,6 +1237,13 @@ public final class UniversalContainerTracker {
                         // added to this open's baseline.
                         adapterFailures += observeAccessPointOpen(player, menu, selection.adapter(),
                                 accessTarget.orElseThrow(), authoritativeAccessTarget.orElseThrow());
+                    } else if (authoritativeAccessTarget.filter(access -> standsInTheWorld(access.target())).isPresent()) {
+                        // A ship may carry the block on while its screen is open. Only the ship of the opening is asked at
+                        // the close: another one may lie at the same address by then.
+                        var frame = PhysicalContainerLocationBinding.frame(player, authoritativeAccessTarget.orElseThrow().target());
+                        NeoForgeContainerAccessAuditBridge.observeOpen(player, menu, accessTarget.orElseThrow(), () -> true,
+                                () -> { }, opened -> frame.map(ship -> !ship.moving() ? opened : ship.currentLocation()
+                                        .map(now -> opened.at(now.position())).orElse(null)).orElse(null));
                     } else {
                         NeoForgeContainerAccessAuditBridge.observeOpen(
                                 player, menu, accessTarget.orElseThrow());
@@ -3144,6 +3161,18 @@ public final class UniversalContainerTracker {
         }
     }
 
+    /**
+     * Where a row at a terminal stands. An adapter names the block where the world keeps it, and for a ship that is far away
+     * from the ship. A terminal the player carries already stands at the player.
+     */
+    private static Optional<ContainerTarget> terminalPlace(ServerPlayer player, ContainerTarget target) {
+        return standsInTheWorld(target) ? PhysicalContainerLocationBinding.inTheWorld(player, target) : Optional.of(target);
+    }
+
+    private static boolean standsInTheWorld(ContainerTarget target) {
+        return target.accessKind() == AccessKind.WIRED_NETWORK || target.accessKind() == AccessKind.PHYSICAL;
+    }
+
     private static boolean sameBlock(ContainerTarget extra, ContainerTarget resolved) {
         return extra.hasAccessPosition()
                 && resolved.hasAccessPosition()
@@ -3270,6 +3299,12 @@ public final class UniversalContainerTracker {
                     // A2-44: every transfer's evidence is built first; the action is then published once, whole.
                     List<InventoryTransactionEvidence> action = new ArrayList<>(transfers.size());
                     for (AuthoritativeTransactionCollector.Transfer transfer : transfers) {
+                        Optional<ContainerTarget> place = terminalPlace(player,
+                                transfer.target() != null ? transfer.target() : token.authoritativeTarget);
+                        if (place.isEmpty()) {
+                            reportUnattributableAction(session.adapter, "terminal at an unknown place");
+                            return;
+                        }
                         InventoryTransactionEvidence evidence = new InventoryTransactionEvidence(
                                 System.currentTimeMillis(),
                                 player.getUUID(),
@@ -3280,7 +3315,7 @@ public final class UniversalContainerTracker {
                                 transfer.direction(),
                                 transfer.item(),
                                 transfer.quantity(),
-                                transfer.target() != null ? transfer.target() : token.authoritativeTarget,
+                                place.orElseThrow(),
                                 OwnCellsClick.provider(token.ownCells, transfer, session.adapter.adapterId()),
                                 EvidenceKind.AUTHORITATIVE_MOD_OPERATION,
                                 InventorySlotRole.STORAGE);
@@ -4302,7 +4337,8 @@ public final class UniversalContainerTracker {
     private static ContainerTarget stashItemTarget(ActionToken token, ItemStack item, ContainerTarget access,
             String endpoint) {
         return new ContainerTarget(access.dimensionId(), access.x(), access.y(), access.z(),
-                item.getHoverName().getString(), AccessKind.PORTABLE_MENU, BackingContextKind.ITEM_BOUND,
+                DisplayNameResolver.storedTitle(item.getHoverName().getString(), () -> DisplayNameResolver.gameName(item)),
+                AccessKind.PORTABLE_MENU, BackingContextKind.ITEM_BOUND,
                 "eventtrail:item-stash:" + token.playerId + ":" + token.proofSessionId + ":"
                         + token.actionSequence + ":" + endpoint);
     }
@@ -5985,12 +6021,18 @@ public final class UniversalContainerTracker {
         }
     }
 
+    /**
+     * Whether the close gave the player exactly the {@code escrowQuantity} he held on the cursor, and changed nothing else. An
+     * item he has none of before and after did not come back: something took it off the cursor since the last click.
+     */
     static boolean isExactCloseRetention(
             Map<InventoryItemIdentity, Long> before,
             Map<InventoryItemIdentity, Long> after,
             InventoryItemIdentity escrowItem,
             long escrowQuantity) {
+        if (escrowQuantity <= 0L) return false;
         Set<InventoryItemIdentity> keys = new HashSet<>();
+        keys.add(escrowItem);
         keys.addAll(before.keySet());
         keys.addAll(after.keySet());
         for (InventoryItemIdentity key : keys) {
@@ -6125,7 +6167,7 @@ public final class UniversalContainerTracker {
 
     private static RecentTarget entityTarget(Entity entity, Level level, BlockPos pos, String label, long whenMs) {
         var interaction = new EntityInteraction(entity, entity.getUUID(), level);
-        return new RecentTarget(level.dimension(), pos.immutable(), label,
+        return new RecentTarget(level.dimension(), pos.immutable(), DisplayNameResolver.storedTitle(label, entity),
                 whenMs, RecentTarget.NO_TICK, null, true, false, interaction);
     }
 
@@ -7103,7 +7145,7 @@ public final class UniversalContainerTracker {
 
         BlockPos position = entity.blockPosition();
         var pose = entity.position();
-        String label = interactionLabel(entity.getName().getString());
+        String label = interactionLabel(DisplayNameResolver.storedTitle(entity.getName().getString(), entity));
         String identity = ContainerTarget.entityKey(uuid);
         ContainerTarget target = ContainerTarget.block(level.dimension().location().toString(),
                 position, label, BackingContextKind.ENTITY_BOUND, identity);
@@ -7287,8 +7329,12 @@ public final class UniversalContainerTracker {
                     return Optional.empty();
                 }
                 MenuAccessTarget resolved = authoritativeAccessTarget.orElseThrow();
+                // An access point has asked for its place itself.
+                Optional<ContainerTarget> place = resolved.accessPoint() ? Optional.of(resolved.target())
+                        : terminalPlace(player, resolved.target());
+                if (place.isEmpty()) return Optional.empty();
                 return Optional.of(ContainerAccessTargetSnapshot.from(
-                        resolved.target(),
+                        place.orElseThrow(),
                         resolved.technicalTargetId(),
                         selection.adapterId()));
             }
@@ -7417,7 +7463,7 @@ public final class UniversalContainerTracker {
                 String customOrMenuName = title.getString();
                 // A title whose key has no translation is no name: the block's own name is used.
                 if (customOrMenuName != null && !customOrMenuName.isBlank() && DisplayNameResolver.hasText(title)) {
-                    return customOrMenuName;
+                    return DisplayNameResolver.storedTitle(customOrMenuName, () -> physicalContainerLabel(player, pos, null));
                 }
             }
         } catch (RuntimeException ignored) {}

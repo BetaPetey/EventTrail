@@ -186,9 +186,16 @@ public final class NeoForgeEntityDeathAuditBridge {
             ResourceLocation mechanismId = direct != null && direct != causing
                     ? entityTypeId(direct)
                     : null;
-            WeaponCapture weapon = deviceNamedPlayer
+            ItemStack castFrom = deviceNamedPlayer ? null : castItem(victim, source);
+            ItemStack struckWith = deviceNamedPlayer ? null : struckItem(victim, source, directExtraction);
+            WeaponCapture weapon = castFrom != null
+                    ? new WeaponCapture(castFrom.copy(), false)
+                    : deviceNamedPlayer
+                    || struckWith == null && !dealtByItsItem(victim, source, directExtraction, damageTypeId)
                     ? new WeaponCapture(ItemStack.EMPTY, false)
                     : captureWeapon(source);
+            // The source reads the hand now, and a script can have changed it since the blow: the item that struck counts.
+            if (struckWith != null && !weapon.unavailable()) weapon = new WeaponCapture(struckWith.copy(), false);
             EntityKillAttribution attribution = safeAttribution(
                     victim,
                     directExtraction,
@@ -208,6 +215,9 @@ public final class NeoForgeEntityDeathAuditBridge {
                     causingExtraction.unavailable(),
                     deviceNamedPlayer,
                     CommandCreditGuard.active());
+            if (struckWith != null && weapon.source() == EntityDamageEvidence.WeaponSource.HELD) {
+                weapon = new WeaponCapture(struckWith.copy(), false, EntityDamageEvidence.WeaponSource.HELD);
+            }
             // FU-288 F1 (Bosses'Rise): the death is the recorded lethal hit's. The boss's own finishing hit names
             // whoever the mod kept (the Kraken's target, say), so that hit's entities and weapon are not stored. CP3
             // option B: a player's own finishing blow (attribution() returned it) keeps its entities and weapon.
@@ -941,6 +951,64 @@ public final class NeoForgeEntityDeathAuditBridge {
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             logFailure("capture causing damage entity", failure);
             return new EntityExtraction(null, true);
+        }
+    }
+
+    /**
+     * The item that struck {@code victim} in this very hit, the blow or a sweep hit of a player's or a device's own
+     * {@code Player.attack} ({@link ItemStrikes}), as it was when that attack began; {@code null} for any other hit.
+     */
+    private static ItemStack struckItem(LivingEntity victim, DamageSource source, EntityExtraction directExtraction) {
+        try {
+            return directExtraction.entity() instanceof Player player && !isSpell(victim, source)
+                    ? ItemStrikes.struck(player, victim, source)
+                    : null;
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            logFailure("tell a blow from other damage", failure);
+            return null;
+        }
+    }
+
+    private static boolean isSpell(LivingEntity victim, DamageSource source) {
+        return IronsSpellAuditRuntime.isIronSource(source) || ArsSpellAuditRuntime.isArsDamage(victim, source);
+    }
+
+    /**
+     * Whether the item that {@code source} names really dealt the damage, when it was no blow ({@link #struckItem}). For a
+     * player or a mob as the direct entity the game always names the main hand, also when a spell, a potion or an ability
+     * did it. So a player's item counts only when {@link ItemStrikes} sees this very hit come from its own use tick. What a
+     * charm or a script strikes in the same moment borrows no item. An Iron's or an Ars spell never counts here
+     * ({@link #castItem}), and a mob's item only for the game's own melee damage. Any other entity (an arrow, a trident)
+     * names the item it carries itself. A check that fails names no item. Never throws.
+     */
+    private static boolean dealtByItsItem(LivingEntity victim, DamageSource source, EntityExtraction directExtraction,
+                                          ResourceLocation damageTypeId) {
+        try {
+            if (directExtraction.unavailable()) return false;
+            Entity direct = directExtraction.entity();
+            if (!(direct instanceof LivingEntity)) return true;
+            if (!(direct instanceof Player player)) {
+                return source.is(DamageTypes.MOB_ATTACK) || source.is(DamageTypes.MOB_ATTACK_NO_AGGRO);
+            }
+            // Magic counts for a scepter that drains, but only as damage of the item's own mod: what another mod's charm or
+            // a script strikes in that moment borrows no item.
+            return !isSpell(victim, source) && ItemStrikes.drained(player, victim, source)
+                    && BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem()).getNamespace()
+                    .equals(damageTypeId.getNamespace());
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            logFailure("tell a blow from other damage", failure);
+            return false;
+        }
+    }
+
+    /** The item that this very spell was cast from, when its cast was followed to this hit; {@code null} when not known. */
+    private static ItemStack castItem(LivingEntity victim, DamageSource source) {
+        try {
+            ItemStack item = IronsSpellAuditRuntime.castItem(victim, source);
+            return item != null ? item : ArsSpellAuditRuntime.castItem(victim, source);
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            logFailure("tell what a spell was cast from", failure);
+            return null;
         }
     }
 

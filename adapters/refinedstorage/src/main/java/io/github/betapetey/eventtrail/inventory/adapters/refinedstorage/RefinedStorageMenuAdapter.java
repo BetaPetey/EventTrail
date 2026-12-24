@@ -221,7 +221,8 @@ public final class RefinedStorageMenuAdapter implements MenuTransactionAdapter {
         String technicalId = canonicalItemId(accessItem);
         if (networkLocation == null || technicalId == null) return Optional.empty();
 
-        String label = accessItem.getHoverName().getString();
+        String label = DisplayNameResolver.storedTitle(
+                accessItem.getHoverName().getString(), () -> DisplayNameResolver.gameName(accessItem));
         if (label == null || label.isBlank()) label = "Wireless Grid";
         return Optional.of(wirelessAccessTarget(
                 player.level().dimension().location().toString(),
@@ -252,7 +253,8 @@ public final class RefinedStorageMenuAdapter implements MenuTransactionAdapter {
         String technicalId = canonicalItemId(accessItem);
         if (storageReference == null || technicalId == null) return Optional.empty();
 
-        String label = accessItem.getHoverName().getString();
+        String label = DisplayNameResolver.storedTitle(
+                accessItem.getHoverName().getString(), () -> DisplayNameResolver.gameName(accessItem));
         if (label == null || label.isBlank()) label = "Portable Grid";
         return Optional.of(portableItemAccessTarget(
                 player.level().dimension().location().toString(),

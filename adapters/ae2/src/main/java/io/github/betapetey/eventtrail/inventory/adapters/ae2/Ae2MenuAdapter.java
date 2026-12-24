@@ -171,7 +171,8 @@ public final class Ae2MenuAdapter implements MenuTransactionAdapter {
         if (technicalId == null) return Optional.empty();
 
         String label = accessDisplayLabel(
-                stack.getHoverName().getString(), exactLabel, menuLabel(menu));
+                DisplayNameResolver.storedTitle(stack.getHoverName().getString(), () -> DisplayNameResolver.gameName(stack)),
+                exactLabel, menuLabel(menu));
         return Optional.of(wirelessAccessTarget(
                 player.level().dimension().location().toString(),
                 player.blockPosition().immutable(),

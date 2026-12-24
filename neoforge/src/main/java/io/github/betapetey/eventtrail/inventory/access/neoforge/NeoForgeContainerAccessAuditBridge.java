@@ -11,6 +11,8 @@ import io.github.betapetey.eventtrail.inventory.access.ContainerAccessNormalizer
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessRuntimeDiagnostics;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessSessionTracker;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessTargetSnapshot;
+import io.github.betapetey.eventtrail.inventory.core.AccessKind;
+import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import org.apache.logging.log4j.LogManager;
@@ -98,7 +100,18 @@ public final class NeoForgeContainerAccessAuditBridge {
     public static void observeOpen(
             ServerPlayer player, AbstractContainerMenu menu,
             ContainerAccessTargetSnapshot target, BooleanSupplier currentAuthority, Runnable onAuthorityLost) {
-        observeOpen(player, menu, target, currentAuthority, onAuthorityLost, UnaryOperator.identity());
+        observeOpen(player, menu, target, currentAuthority, onAuthorityLost,
+                opened -> standsAtThePlayer(opened) ? opened.at(player.level().dimension().location().toString(),
+                        player.blockPosition()) : opened);
+    }
+
+    /**
+     * Whether this store has no place of its own, so that its rows stand where the player is: a carried item, or a network
+     * reached from anywhere. RFTools' scanner is reached from anywhere too, and its rows stand at the scanner (PROXY).
+     */
+    static boolean standsAtThePlayer(ContainerAccessTargetSnapshot store) {
+        return store.accessKind() == AccessKind.PORTABLE_MENU
+                || store.accessKind() == AccessKind.WIRELESS_NETWORK && store.backingContextKind() != BackingContextKind.PROXY;
     }
 
     /**

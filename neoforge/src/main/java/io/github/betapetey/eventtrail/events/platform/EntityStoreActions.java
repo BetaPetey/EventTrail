@@ -559,7 +559,8 @@ public final class EntityStoreActions {
             }
             UUID uuid = target.getUUID();
             ContainerTarget nativeTarget = ContainerTarget.entity(level.dimension().location().toString(), position,
-                    ContainerTarget.entityLabel(DisplayNameResolver.entityName(target)), uuid);
+                    ContainerTarget.entityLabel(DisplayNameResolver.storedTitle(DisplayNameResolver.entityName(target), target)),
+                    uuid);
             BooleanSupplier guard = EntityBackingGuard.capture(nativeTarget, level, target,
                     UniversalContainerTracker::runtimeGeneration, () -> true,
                     () -> !player.isRemoved() && player.isAlive() && player.level() == level, () -> true,
@@ -620,7 +621,7 @@ public final class EntityStoreActions {
             }
             UUID uuid = frame.getUUID();
             ContainerTarget nativeTarget = ContainerTarget.entity(level.dimension().location().toString(), position,
-                    ContainerTarget.entityLabel(frame.getName().getString()), uuid);
+                    ContainerTarget.entityLabel(DisplayNameResolver.storedTitle(frame.getName().getString(), frame)), uuid);
             BooleanSupplier guard = EntityBackingGuard.capture(nativeTarget, level, frame,
                     UniversalContainerTracker::runtimeGeneration, () -> true,
                     () -> !player.isRemoved() && (shot || player.isAlive() && player.level() == level), () -> true,

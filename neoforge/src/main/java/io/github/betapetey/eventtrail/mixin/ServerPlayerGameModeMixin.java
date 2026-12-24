@@ -21,6 +21,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.ItemInteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -260,10 +261,10 @@ abstract class ServerPlayerGameModeMixin {
         }
 
         // Parts A: a part removal inside the mod's call is bracketed only after the existing checks passed and a
-        // preimage exists, outside the try above, so the bridge can never abort or skip the existing break row.
-        PartRemovalAuditBridge.Removal parts = (session != null && preimage != null)
-                ? PartRemovalAuditBridge.beginRemoval(level, position, player, preimage, this.eventtrail$breakFrame)
-                : PartRemovalAuditBridge.Removal.NOOP;
+        // preimage exists (without one it only ends another player's click here), outside the try above, so the bridge
+        // can never abort or skip the existing break row.
+        PartRemovalAuditBridge.Removal parts =
+                PartRemovalAuditBridge.beginRemoval(level, position, player, preimage, this.eventtrail$breakFrame);
         boolean returned = false;
         boolean removed;
         try {
@@ -323,6 +324,29 @@ abstract class ServerPlayerGameModeMixin {
                     "Could not finalize EventTrail block-break evidence at {} ({})",
                     position,
                     EventTrailDiagnostics.safeFailureSummary(failure));
+        }
+    }
+
+    /**
+     * A script can run another player's use inside a click, with no packet of its own. It is never the click's. The whole
+     * method is wrapped because a wrench acts in the right-click event, before the block's own use. A fake player's use
+     * stays the click's, except at a cable or conduit, where that click ends unwritten.
+     */
+    @WrapMethod(
+            method = "useItemOn(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;"
+                    + "Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;"
+                    + "Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+            require = 1,
+            expect = 1,
+            allow = 1)
+    private InteractionResult eventtrail$separateAnotherPlayersUse(ServerPlayer player, Level level, ItemStack stack,
+            InteractionHand hand, BlockHitResult hit, Operation<InteractionResult> original) {
+        try (PlayerActionScopes.Scope scope = PlayerActionScopes.openInnerUse(player);
+             PartRemovalAuditBridge.UseBoundary parts =
+                     PartRemovalAuditBridge.beginInnerUse(player, hand, hit.getBlockPos())) {
+            InteractionResult result = original.call(player, level, stack, hand, hit);
+            parts.success();
+            return result;
         }
     }
 }

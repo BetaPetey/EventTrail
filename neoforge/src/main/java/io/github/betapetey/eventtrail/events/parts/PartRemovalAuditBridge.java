@@ -49,6 +49,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.fml.ModList;
@@ -255,18 +256,80 @@ public final class PartRemovalAuditBridge {
         }
     }
 
+    /**
+     * The game mode begins a use on the block at {@code position}. When another player's click is open there (a script or
+     * a mod runs this use inside it), that click's action ends first, unwritten and counted, and this use is its own
+     * player's; a fake player's opens nothing. A use elsewhere inside another player's action only has that action's
+     * cable watched ({@link CableWatch}). Any other use gets the no-op boundary: its packet has opened the action
+     * already. Never throws.
+     */
+    public static UseBoundary beginInnerUse(ServerPlayer player, InteractionHand hand, BlockPos position) {
+        ServerScope current = scope;
+        if (current == null || current.open == null || player == null || position == null) return UseBoundary.NOOP;
+        try {
+            if (player.server == null || !player.server.isSameThread()) return UseBoundary.NOOP;
+            if (current.endForAnotherPlayer(player, player.serverLevel(), position)) {
+                return current.beginUse(player, hand, position);
+            }
+            return UseBoundary.watching(current.watchFor(player));
+        } catch (Throwable failure) {
+            current.slot.voidOpen(); // what this use then does to the open action's cable could not be seen
+            current.failed(null, RECORD_SITE, failure);
+            return UseBoundary.NOOP;
+        }
+    }
+
+    /**
+     * An open action's cable as it was when another player's use or break began inside that action, at another block. When
+     * the cable is not the same afterwards, nobody can be proven: the action is voided, so it writes nothing and counts
+     * once when it ends. An untouched cable leaves the action as it was.
+     */
+    private record CableWatch(ServerScope owner, OpenAction action, Block block, BlockEntity blockEntity,
+                              List<PartReader.Piece> pieces) {
+        /** The other player's use or break is over, also when it threw. Never throws. */
+        void end() {
+            try {
+                if (owner.open == action && !same(owner.look(action))) owner.slot.voidOpen();
+            } catch (Throwable failure) {
+                owner.slot.voidOpen();
+                owner.failed(action.row.row().key(), RECORD_SITE, failure);
+            }
+        }
+
+        private boolean same(CableWatch now) {
+            if (block != now.block || blockEntity != now.blockEntity || pieces == null || now.pieces == null
+                    || pieces.size() != now.pieces.size()) return false;
+            for (int i = 0; i < pieces.size(); i++) {
+                PartReader.Piece was = pieces.get(i);
+                PartReader.Piece is = now.pieces.get(i);
+                if (!was.slot().equals(is.slot()) || !was.pieceId().equals(is.pieceId())
+                        || !ItemStack.matches(was.item(), is.item())) return false;
+            }
+            return true;
+        }
+    }
+
     /** The use path's boundary: {@link #success()} after the packet returned normally, then {@link #close()}. */
     public static final class UseBoundary implements AutoCloseable {
         static final UseBoundary NOOP = new UseBoundary(null, null);
 
         private final ServerScope owner;
         private final OpenAction action;
+        /** Another player's action, whose cable is looked at again when this use ends; else null. */
+        private CableWatch watch;
         private boolean succeeded;
         private boolean closed;
 
         private UseBoundary(ServerScope owner, OpenAction action) {
             this.owner = owner;
             this.action = action;
+        }
+
+        private static UseBoundary watching(CableWatch watch) {
+            if (watch == null) return NOOP;
+            UseBoundary boundary = new UseBoundary(null, null);
+            boundary.watch = watch;
+            return boundary;
         }
 
         /** The packet returned normally. */
@@ -282,6 +345,7 @@ public final class PartRemovalAuditBridge {
         /** Finishes the action if {@link #success()} ran, else abandons it; always empties the slot. Never throws. */
         @Override
         public void close() {
+            if (watch != null) watch.end();
             if (action == null || closed) return;
             closed = true;
             try {
@@ -424,9 +488,10 @@ public final class PartRemovalAuditBridge {
     // ---------------------------------------------------------------------------------------------------------
 
     /**
-     * Opens a break-path action around the mod's {@code onDestroyedByPlayer}, called only when the existing break
-     * checks passed and its preimage exists. Returns a join handle when a use action is open at the same position,
-     * and a no-op otherwise when anything else is open (the open action is voided). Never throws.
+     * Opens a break-path action around the mod's {@code onDestroyedByPlayer}. Another player's use action open at the
+     * same position ends first, unwritten and counted. Without a preimage (the existing break checks refused the break,
+     * as they do a fake player's) nothing more happens. Returns a join handle when the same player's use action is open
+     * there, and a no-op otherwise when anything else is open (the open action is voided). Never throws.
      */
     public static Removal beginRemoval(
             Level level,
@@ -454,6 +519,8 @@ public final class PartRemovalAuditBridge {
         private final ServerScope owner;
         private final OpenAction action;
         private final PartActionSlot.Handle join;
+        /** Another player's action, whose cable is looked at again when this break ends; else null. */
+        private CableWatch watch;
         private boolean done;
 
         private Removal(ServerScope owner, OpenAction action, PartActionSlot.Handle join) {
@@ -462,11 +529,19 @@ public final class PartRemovalAuditBridge {
             this.join = join;
         }
 
+        private static Removal watching(CableWatch watch) {
+            if (watch == null) return NOOP;
+            Removal removal = new Removal(null, null, null);
+            removal.watch = watch;
+            return removal;
+        }
+
         /**
          * The mod's call returned {@code removed}. True: the existing break path owns the removal and the bridge
          * writes nothing (a joined use action is marked so). False: the bridge decides. Never throws.
          */
         public void finish(boolean removed) {
+            if (watch != null) watch.end();
             if (owner == null || done) return;
             done = true;
             try {
@@ -485,6 +560,7 @@ public final class PartRemovalAuditBridge {
 
         /** The mod's call threw: the action is void (nothing written) and the slot is emptied. Never throws. */
         public void abandon() {
+            if (watch != null) watch.end();
             if (owner == null || done) return;
             done = true;
             try {
@@ -853,8 +929,8 @@ public final class PartRemovalAuditBridge {
             if (!piece.item().isEmpty()) explainedTypes.add(itemType(piece.item().getItem()));
         }
         if (gone && facts.ownItemType() != null) explainedTypes.add(facts.ownItemType());
-        PartRemovalItemCollector.Explained explained =
-                PartRemovalItemCollector.explained(facts.handedOver(), explainedTypes);
+        PartRemovalItemCollector.Explained explained = noExtraFacades(
+                PartRemovalItemCollector.explained(facts.handedOver(), explainedTypes), considered, facts.savedTypes());
         List<ItemRow> rows = new ArrayList<>();
         int unnamed = 0;
         boolean unclear = false;
@@ -890,6 +966,32 @@ public final class PartRemovalAuditBridge {
         }
         return new Outcome(gone ? Outcome.Kind.BLOCK_GONE : Outcome.Kind.PIECES_LEFT, rows, unnamed,
                 explained.unexplained(), facts.refusedTypes().size(), unclear, cable);
+    }
+
+    /**
+     * A script can add a facade in the same click. AE2 and Integrated Dynamics save a facade as the block it shows, so
+     * the facade item is in the saved data only when one is stored inside. When none is, no more of a facade count than
+     * left the block; the rest is counted as not explained.
+     */
+    static PartRemovalItemCollector.Explained noExtraFacades(
+            PartRemovalItemCollector.Explained explained, List<PartReader.Piece> pieces, Set<String> savedTypes) {
+        Set<String> types = new HashSet<>();
+        Map<InventoryItemIdentity, Long> left = new LinkedHashMap<>();
+        for (PartReader.Piece piece : pieces) {
+            if (piece.item().isEmpty()) continue;
+            if (facade(piece.slot())) types.add(itemType(piece.item().getItem()));
+            left.merge(InventoryItemIdentity.of(piece.item()), 1L, Long::sum);
+        }
+        types.removeAll(savedTypes);
+        Map<InventoryItemIdentity, Long> kept = new LinkedHashMap<>();
+        int unexplained = explained.unexplained();
+        for (Map.Entry<InventoryItemIdentity, Long> item : explained.kept().entrySet()) {
+            long count = !types.contains(item.getKey().registryId()) ? item.getValue()
+                    : Math.min(item.getValue(), left.getOrDefault(item.getKey(), 0L));
+            if (count > 0L) kept.put(item.getKey(), count);
+            if (count < item.getValue()) unexplained++;
+        }
+        return new PartRemovalItemCollector.Explained(kept, unexplained);
     }
 
     /** What of a machine's own item type was taken, per kind, and whether a kind was left out as not certain. */
@@ -1625,10 +1727,14 @@ public final class PartRemovalAuditBridge {
                 BlockAuditPreimage preimage,
                 AuditBlockLocations.Frame frame) {
             if (!(level instanceof ServerLevel serverLevel) || !(player instanceof ServerPlayer serverPlayer)
-                    || position == null || preimage == null
+                    || position == null
                     || serverLevel.getServer() == null || !serverLevel.getServer().isSameThread()) return Removal.NOOP;
             long tick = serverLevel.getServer().getTickCount();
             dropStale(tick);
+            endForAnotherPlayer(serverPlayer, serverLevel, position);
+            // A fake player's break has no preimage: it ends another player's click here, has that click's cable watched
+            // when it is elsewhere, and opens nothing.
+            if (preimage == null) return Removal.watching(watchFor(serverPlayer));
             switch (slot.enterRemoval(position, serverLevel)) {
                 case JOIN:
                     // FU-058: a joined removal inside a running command marks the open use action, which then
@@ -1663,6 +1769,32 @@ public final class PartRemovalAuditBridge {
                 if (removal == null) release(handle);
             }
             return removal == null ? Removal.NOOP : removal;
+        }
+
+        /**
+         * Another player's break or use of the clicked block, run inside that click by a script or through a fake player,
+         * never joins the click: what left the block could no longer be told apart. The click's action ends here,
+         * unwritten, with one count; the slot is then free, so the break or use is its own player's action. Returns
+         * whether a click ended.
+         */
+        private boolean endForAnotherPlayer(ServerPlayer other, ServerLevel level, BlockPos position) {
+            OpenAction click = open;
+            if (click == null || click.player == other || click.handle.path != PartActionSlot.Path.USE
+                    || click.level != level || !click.position.equals(position)) return false;
+            unrecorded(click, ACTION_VOIDED);
+            release(click, true);
+            return true;
+        }
+
+        /** The open action's cable as it is now, when that action is another player's than {@code other}; else null. */
+        private CableWatch watchFor(ServerPlayer other) {
+            return open == null || open.player == other ? null : look(open);
+        }
+
+        private CableWatch look(OpenAction action) {
+            BlockEntity blockEntity = action.level.getBlockEntity(action.position);
+            return new CableWatch(this, action, action.level.getBlockState(action.position).getBlock(), blockEntity,
+                    blockEntity != null && claims(action.row, blockEntity) ? pieces(action.row, blockEntity) : List.of());
         }
 
         /** Abandons a handle whose action could not be opened, and forgets that action if it was set. */

@@ -237,32 +237,30 @@ public final class AuditEntryPresenter {
     }
 
     /**
-     * A block's real name and any custom name (plan G1, display-time fix for old rows too): the stored name when it
-     * already holds both ({@code Chest (renamed "X")}); otherwise, when the stored block-entity evidence names the
-     * block differently from its registry name, that name is the custom name and the registry name the real one.
+     * A block's real name and any custom name (plan G1, display-time fix for old rows too): when the stored block-entity
+     * evidence names the block differently from its registry name, that name is the custom name and the registry name
+     * the real one; otherwise the stored name, split when it holds both ({@code Chest (renamed "X")}). The evidence
+     * comes first and its name is never split, because a player can type that very form as a chest's name in an anvil.
      */
     static RowPart.Thing blockThing(AuditRecord record) {
         String technical = record.subject().technicalIdentity();
         String shown = record.subject().presentationIdentity();
         String id = blockId(technical);
         Split split = splitRenamed(shown);
-        if (split.custom() != null) return new RowPart.Thing(split.real(), split.custom(), id, RowPart.Role.OBJECT);
         if (record.evidence() instanceof AuditEvidence.Block block) {
             try {
                 String withEvidence = DisplayNameResolver.blockStateDisplayName(technical, block.encodedPayload());
                 String registryName = DisplayNameResolver.capturedBlockStateDisplayName(
                         technical, BlockEntityEvidence.absent());
-                if (withEvidence != null && registryName != null && !withEvidence.equals(registryName)) {
-                    Split stored = splitRenamed(withEvidence);
-                    return stored.custom() != null
-                            ? new RowPart.Thing(stored.real(), stored.custom(), id, RowPart.Role.OBJECT)
-                            : new RowPart.Thing(registryName, withEvidence, id, RowPart.Role.OBJECT);
+                if (withEvidence != null && registryName != null && !withEvidence.equals(registryName)
+                        && !withEvidence.equals(split.custom())) {
+                    return new RowPart.Thing(registryName, withEvidence, id, RowPart.Role.OBJECT);
                 }
             } catch (RuntimeException | LinkageError ignored) {
-                // The stored name below is still shown whole; a lost custom name is never invented.
+                // The stored name below is still shown; a lost custom name is never invented.
             }
         }
-        return new RowPart.Thing(shown, null, id, RowPart.Role.OBJECT);
+        return new RowPart.Thing(split.real(), split.custom(), id, RowPart.Role.OBJECT);
     }
 
     /** "ns:path" from a serialized block state "ns:path[props]"; null when it is not a registry ID. */

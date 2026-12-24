@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 public interface ILogStorage {
     void init() throws Exception;
@@ -153,6 +154,18 @@ public interface ILogStorage {
                                                       RetentionPace pace) {
         Objects.requireNonNull(pace, "pace");
         return deleteOlderThanWithResult(cutoffTimestamp, mayStartBatch);
+    }
+
+    /**
+     * The same pass for the automatic cleanup. {@code mayDelete} gets the newest stored time (see
+     * {@link #newestTimestamp}) and answers whether the clock looks right; when it says no, nothing more is deleted
+     * and the pass ends as FAILED. The database storages ask before every batch, in the transaction that deletes it, so
+     * the answer is always about the very rows the batch could delete. This default asks once, before the pass.
+     */
+    default RetentionResult deleteOlderThanChecked(long cutoffTimestamp, BooleanSupplier mayStartBatch,
+                                                   RetentionPace pace, Predicate<OptionalLong> mayDelete) {
+        if (!mayDelete.test(newestTimestamp())) return new RetentionResult(0L, RetentionResult.Outcome.FAILED);
+        return deleteOlderThanWithResult(cutoffTimestamp, mayStartBatch, pace);
     }
 
     /** Measures an admin-started table shrink; called on the retention worker only, never on the server thread. */

@@ -17,7 +17,7 @@ final class PurgeConfirmations {
     static final long CONFIRM_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(60);
 
     enum Step {
-        /** {@code /eventtrail purge confirm} starts the purge. */
+        /** {@code /eventtrail purge confirm <days>} starts the purge when it names {@link Pending#days}. */
         PURGE,
         /** {@code /eventtrail purge shrink confirm}: SQLite starts; MySQL/PostgreSQL ask about the free space. */
         SHRINK,

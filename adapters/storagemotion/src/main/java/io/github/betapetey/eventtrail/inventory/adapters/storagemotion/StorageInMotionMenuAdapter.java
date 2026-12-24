@@ -772,7 +772,8 @@ public final class StorageInMotionMenuAdapter implements MenuTransactionAdapter 
     private static String label(Anchor anchor) {
         try {
             var custom = anchor.entity().getCustomName();
-            String name = custom == null ? null : EventTrailTextBounds.literalDisplayText(custom.getString());
+            String name = custom == null ? null : DisplayNameResolver.storedTitle(
+                    EventTrailTextBounds.literalDisplayText(custom.getString()), anchor.entity());
             if (name != null) return name;
             String storage = DisplayNameResolver.itemContainerLabel(anchor.wrapper().getWrappedStorageStack());
             if (storage != null && !storage.isBlank()) return storage;

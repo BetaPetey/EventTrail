@@ -12,6 +12,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Explosion;
 
 import java.util.Optional;
@@ -69,11 +70,19 @@ public final class ArsSpellAuditRuntime {
      */
     public static DamageBoundary beginDamage(Entity victim, DamageSource source, ServerPlayer actor,
                                              BooleanSupplier admissionAuthority, BooleanSupplier completionAuthority) {
+        return beginDamage(victim, source, actor, admissionAuthority, completionAuthority, null);
+    }
+
+    /** The same, with the item the spell was cast from as it was at the cast, or {@code null} when it is not known. */
+    public static DamageBoundary beginDamage(Entity victim, DamageSource source, ServerPlayer actor,
+                                             BooleanSupplier admissionAuthority, BooleanSupplier completionAuthority,
+                                             ItemStack castFrom) {
         DamageFrame previous = DAMAGE.get();
         // Nested damage revokes its outer attribution before any fallible source
         // inspection, including a modded DamageSource getter.
         if (previous != null) previous.admitted = false;
         DamageFrame frame = new DamageFrame(victim, source, actor, previous, completionAuthority);
+        frame.castFrom = castFrom;
         try {
             frame.direct = source == null ? null : source.getDirectEntity();
             frame.generation = EventTrailManager.getInstance().recordingSnapshot().generation();
@@ -108,6 +117,13 @@ public final class ArsSpellAuditRuntime {
                     EntityKillAttribution.ProvenanceKind.DIRECT_PLAYER, actor));
         }
         return Optional.of(EntityKillAttribution.unattributed(EntityKillAttribution.ProvenanceKind.UNSUPPORTED_SECONDARY));
+    }
+
+    /** The item this exact spell damage was cast from, only while it credits its caster; {@code null} when not known. */
+    public static ItemStack castItem(LivingEntity victim, DamageSource source) {
+        DamageFrame frame = DAMAGE.get();
+        if (frame == null || frame.castFrom == null) return null;
+        return resolveDamage(victim, source).map(EntityKillAttribution::accountablePlayer).isPresent() ? frame.castFrom : null;
     }
 
     // M-2: the spell ledger writes no row (a cast's row is counted at its own capture point), so this gate is the
@@ -175,6 +191,7 @@ public final class ArsSpellAuditRuntime {
         private final DamageFrame previous;
         private final BooleanSupplier completionAuthority;
         private Entity direct;
+        private ItemStack castFrom;
         private long generation;
         private boolean admitted;
         private DamageFrame(Entity victim, DamageSource source, ServerPlayer actor, DamageFrame previous,

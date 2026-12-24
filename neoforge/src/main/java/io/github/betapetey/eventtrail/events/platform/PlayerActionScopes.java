@@ -435,6 +435,25 @@ public final class PlayerActionScopes {
         }
     }
 
+    /**
+     * The game mode begins a use on a block. A script can run another real player's inside an open scope, with no packet
+     * of its own: it never joins, as in {@link #openDestroy}, nor does a FakePlayer's, or any player object's other than
+     * the ticket's own, inside a ticket's later work. Any other use, an ordinary click above all, changes nothing.
+     */
+    public static Scope openInnerUse(ServerPlayer player) {
+        try {
+            if (OPEN.get() == 0 || player == null) return NOOP;
+            Open outer = ACTIVE.get();
+            if (outer == null || outer.closed || outer.player == player) return NOOP;
+            return nesting(outer.frame.kind, outer.playerId, player.getUUID(),
+                    NeoForgePlayerProvenance.isSynthetic(player)
+                            || notTheTicketsPlayer(outer.frame.kind, outer.player, player)) == Nesting.FOREIGN
+                    ? new Foreign(outer.frame) : NOOP;
+        } catch (Throwable failure) {
+            report("open", failure);
+            return NOOP;
+        }
+    }
 
     /** Brackets the original held stack's mutation, before Quark borrows the hand for its seed copy. */
     public static InteractionResult observeQuarkPlantingUse(UseOnContext context,
@@ -662,8 +681,32 @@ public final class PlayerActionScopes {
         original.attack(state, level, position, actor);
     }
 
-    /** The last listeners before the clicked block's own use have run, and may have {@code canceled} it. */
-    public static void blockUseListenersRan(Player actor, Level level, BlockPos position, boolean canceled) {
+    /** The game's event for a click on a block ({@code useOn}: a right click) reaches its first listener; any may cancel it. */
+    public static void blockClickPosted(Player actor, Level level, BlockPos position, boolean useOn, BooleanSupplier canceled) {
+        try {
+            Open open = active();
+            if (open != null && open.directStore != null) {
+                DirectStoreActions.clickPosted(open.directStore, level, position, actor, useOn, canceled);
+            }
+        } catch (Throwable failure) {
+            report("block click event", failure);
+        }
+    }
+
+    /** The last listeners before the use of the item in the hand have run, and may have {@code canceled} it, or still may. */
+    public static void itemUseListenersRan(Player actor, Level level, BlockPos position, BooleanSupplier canceled) {
+        try {
+            Open open = active();
+            if (open != null && open.directStore != null) {
+                DirectStoreActions.itemUseListenersRan(open.directStore, level, position, actor, canceled);
+            }
+        } catch (Throwable failure) {
+            report("item use listeners", failure);
+        }
+    }
+
+    /** The last listeners before the clicked block's own use have run, and may have {@code canceled} it, or still may. */
+    public static void blockUseListenersRan(Player actor, Level level, BlockPos position, BooleanSupplier canceled) {
         try {
             Open open = active();
             if (open != null && open.directStore != null) {
@@ -3746,10 +3789,13 @@ public final class PlayerActionScopes {
                 pos -> placements.contains(pos)
                         || open.frame.owns(new PlayerActionScopeFrame.Key(open.frame.clickedLevel, pos)));
         if (debit == null) return List.of();
+        AuditLocation place = AuditBlockLocations.capture(open.player.level(), open.frame.clicked)
+                .flatMap(AuditBlockLocations.Frame::currentLocation).orElse(null);
+        if (place == null) return List.of();
         long sessionId = NEXT_SESSION.incrementAndGet();
         if (sessionId <= 0L) return List.of();
         return quarkPlantingWithdrawal(debit, now, sessionId, open.playerId, open.playerName,
-                open.player.level().dimension().location(), open.frame.clicked, open.useOnHand,
+                place.dimensionId(), place.position(), open.useOnHand,
                 DisplayNameResolver.itemContainerLabel(planting.pouch()),
                 EventTrailManager.getInstance().canAcceptAuditWrite());
     }
@@ -3798,7 +3844,7 @@ public final class PlayerActionScopes {
             BlockPos position = location.position();
             String dimension = location.dimensionId().toString();
             ContainerTarget target = ContainerTarget.block(dimension, position,
-                    DisplayNameResolver.capturedBlockStateDisplayName(preimage.canonicalBlockState().storageText(),
+                    DisplayNameResolver.capturedStoreName(preimage.canonicalBlockState().storageText(),
                             preimage.blockEntityEvidence()),
                     BackingContextKind.WORLD_BLOCK,
                     dimension + "|" + position.getX() + "," + position.getY() + "," + position.getZ());
@@ -3849,6 +3895,7 @@ public final class PlayerActionScopes {
 
     private static List<PlayerActionScopePickups.Target> targets(Open open, PlayerActionScopeFrame.Plan plan) {
         List<PlayerActionScopePickups.Target> targets = new ArrayList<>();
+        Set<PlayerActionScopeFrame.Touch> placed = new HashSet<>();
         for (PlayerActionScopeFrame.Planned planned : plan.rows()) {
             switch (planned.outcome()) {
                 case BREAK, SWAP, HARVEST -> {
@@ -3858,15 +3905,31 @@ public final class PlayerActionScopes {
                         if (touch.quarkReset) continue;
                         Optional<AuditLocation> location = location(touch);
                         if (location.isEmpty() || !(touch.key.level() instanceof Level level)) continue;
-                        Set<Item> kinds = PlayerActionScopePickups.dropKinds(level, touch.key.position(),
-                                touch.before, planned.after(), open.player);
-                        if (!kinds.isEmpty()) targets.add(new PlayerActionScopePickups.Target(location.get(), kinds));
+                        targets.add(new PlayerActionScopePickups.Target(location.get(), PlayerActionScopePickups.dropKinds(
+                                level, touch.key.position(), touch.before, planned.after(), open.player)));
+                        placed.add(touch);
                     } catch (Throwable failure) {
                         report("pickup target", failure);
                     }
                 }
                 default -> { }
             }
+        }
+        // Every other block that was changed in the click can have given an item, too, also when it stands there again or
+        // cannot be read now.
+        for (PlayerActionScopeFrame.Touch touch : open.frame.touches()) {
+            if (placed.contains(touch) || touch.before.isAir()) continue;
+            Set<Item> kinds = Set.of();
+            try {
+                Level level = (Level) touch.key.level();
+                BlockState now = level.getBlockState(touch.key.position());
+                if (now != touch.before && !touch.quarkReset) {
+                    kinds = PlayerActionScopePickups.dropKinds(level, touch.key.position(), touch.before, now, open.player);
+                }
+            } catch (Throwable failure) {
+                report("pickup target", failure);
+            }
+            targets.add(new PlayerActionScopePickups.Target(null, kinds));
         }
         return targets;
     }
@@ -3889,7 +3952,8 @@ public final class PlayerActionScopes {
                 gains, PlayerActionScopeGains.allocate(vanished, gains));
         if (left.isEmpty()) return List.of();
         List<PlayerActionScopePickups.Credit> credits = PlayerActionScopePickups.allocate(
-                open.taken, left, () -> plan == null ? List.of() : targets(open, plan));
+                open.taken, left, () -> plan == null ? List.of() : targets(open, plan),
+                () -> UniversalContainerTracker.reportUnattributableAction(null, "a pick-up that one of several blocks gave"));
         if ((commandRan(open) || open.frame.kind == PlayerActionScopeRules.Kind.USE_ON && !quarkPackingWithoutCommand(open))
                 && credits.stream().anyMatch(PlayerActionScopePickups.Credit::fromBlock)) {
             // Only the inventory says how much of a block's drops reached it, and the command may have given some.

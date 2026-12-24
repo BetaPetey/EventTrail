@@ -229,7 +229,7 @@ public final class IronsCastAuditBridge {
                 && source.getDirectEntity() == cast.player && source.getEntity() == cast.player ? cast.player : null);
         CALLBACK.remove();
         try (var boundary = IronsSpellAuditRuntime.beginDamage(target, source, actor, false,
-                () -> cast != null && cast.active())) {
+                () -> cast != null && cast.active(), cast == null ? null : cast.castFrom)) {
             return original.getAsBoolean();
         } finally { restore(CALLBACK, cast); }
     }
@@ -308,6 +308,10 @@ public final class IronsCastAuditBridge {
         for (EquipmentSlot value : EquipmentSlot.values()) if (value.getName().equals(slot)) return player.getItemBySlot(value);
         return null;
     }
+    /** The item as it was at the cast when a hand held it; a worn spell book is no item in the hand. */
+    static ItemStack heldAtCast(String slot, ItemStack stack) {
+        return EquipmentSlot.MAINHAND.getName().equals(slot) || EquipmentSlot.OFFHAND.getName().equals(slot) ? stack.copy() : null;
+    }
     // R2-inner: the three swallowing helpers fail conservatively on ANY Throwable. A failed check grants no permit
     // (false / null) and the failure is reported to IRONS; a throwable other than RuntimeException or LinkageError
     // (an Error) also invalidates the frames of this thread, every pending cast and every pending effect, because a
@@ -342,11 +346,13 @@ public final class IronsCastAuditBridge {
     private static final class Cast {
         final Input input; final ServerPlayer player; final ServerLevel level; final MagicData data; final AbstractSpell spell;
         final int spellLevel; final CastSource source; final String slot; final ItemStack stack; final ISpellContainer container;
+        final ItemStack castFrom;
         final long started = System.nanoTime(), generation; boolean invalid, callbackUsed, executionEntered; int descendants; Entity descendant;
         Cast(Input input, MagicData data, AbstractSpell spell, int spellLevel, CastSource source,
                 String slot, ItemStack stack, ISpellContainer container) {
             this.input = input; this.player = input.player; this.level = player.serverLevel(); this.data = data; this.spell = spell;
             this.spellLevel = spellLevel; this.source = source; this.slot = slot; this.stack = stack; this.container = container;
+            this.castFrom = heldAtCast(slot, stack);
             this.generation = EventTrailManager.getInstance().recordingSnapshot().generation();
         }
         boolean active() { return !invalid && !input.invalid && live(player) && player.serverLevel() == level

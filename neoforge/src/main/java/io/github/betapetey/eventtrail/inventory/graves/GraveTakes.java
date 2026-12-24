@@ -13,12 +13,14 @@ import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.inventory.access.TrashTargets;
 import io.github.betapetey.eventtrail.inventory.action.TrashMoveWriter;
+import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
 import io.github.betapetey.eventtrail.inventory.core.EvidenceKind;
 import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
+import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.inventory.graves.api.GraveIdentity;
 import io.github.betapetey.eventtrail.inventory.graves.api.GraveOwnerFacts;
@@ -358,6 +360,9 @@ public final class GraveTakes {
 
         boolean actingAt(UUID playerId, Object level, BlockPos position);
 
+        /** The grave at its place in the world: on a ship not its own position. Empty when that cannot be told. */
+        Optional<ContainerTarget> inTheWorld(ServerPlayer player, ContainerTarget grave);
+
         UUID id(ServerPlayer player);
 
         /** The player's 41 slots (main, armour, offhand), by reference. */
@@ -548,17 +553,20 @@ public final class GraveTakes {
 
     /** Step 9: the take's rows and loss pairs in one batch; true only when storage took them. */
     static boolean writeRows(Live live, GraveAdapterSpec<?> spec, String site, ServerPlayer rowsPlayer,
-            GraveIdentity identity, GraveOwnerFacts owner, Map<InventoryItemIdentity, List<OwnerPortion>> taken,
+            GraveIdentity grave, GraveOwnerFacts owner, Map<InventoryItemIdentity, List<OwnerPortion>> taken,
             Map<InventoryItemIdentity, Long> lost) {
         boolean anyLoss = lost.values().stream().anyMatch(units -> units > 0L);
         if (taken.isEmpty() && !anyLoss) return false;
         try {
             Admission admission = live.admit(rowsPlayer);
             if (admission.status() == Admission.Status.NOT_TRACKED) return false;
-            if (admission.status() != Admission.Status.ADMITTED) {
+            ContainerTarget place = live.inTheWorld(rowsPlayer, grave.target()).orElse(null);
+            if (admission.status() != Admission.Status.ADMITTED || place == null) {
                 GraveCounts.count(GraveCounts.Reason.GRAVE_ROWS_NOT_RECORDED);
                 return false;
             }
+            var identity = new GraveIdentity(grave.kind(), place.dimensionId(), place.accessPosition(), grave.graveId(),
+                    grave.display(), grave.stableKey());
             List<AuditRecord> lossRecords = List.of();
             if (anyLoss) {
                 Optional<TrashTargets.TrashTarget> trash = spec.lossTarget(rowsPlayer, site);
@@ -632,6 +640,11 @@ public final class GraveTakes {
         @Override
         public boolean actingAt(UUID playerId, Object level, BlockPos position) {
             return GraveTakerEvidence.actingAt(playerId, level, position);
+        }
+
+        @Override
+        public Optional<ContainerTarget> inTheWorld(ServerPlayer player, ContainerTarget grave) {
+            return PhysicalContainerLocationBinding.inTheWorld(player, grave);
         }
 
         @Override

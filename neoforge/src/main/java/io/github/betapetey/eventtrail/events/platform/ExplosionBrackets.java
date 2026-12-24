@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.util.RateLimitedDiagnosticGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.Explosion;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -119,6 +120,21 @@ final class ExplosionBrackets {
     record PositionKey(ResourceLocation dimensionId, BlockPos position) {
     }
 
+    /** One listing of a position, a new object each time: a block put back and destroyed again is listed again. */
+    static final class Listing {
+        private final Kind by;
+        /** The block that was removed. */
+        private final Block block;
+        /** The listing the position had before this one, or null. */
+        private final Listing earlier;
+
+        private Listing(Kind by, Block block, Listing earlier) {
+            this.by = by;
+            this.block = block;
+            this.earlier = earlier;
+        }
+    }
+
     /** One open bracket on this thread. */
     static final class Frame {
         final Kind kind;
@@ -130,10 +146,11 @@ final class ExplosionBrackets {
         final ResourceLocation dimension;
         /**
          * The outermost bracket's positions already listed and the kind of bracket that listed each, shared by every
-         * bracket nested in it. A mod bracket skips any listed position; the vanilla bracket skips only a position a
-         * mod bracket listed, so vanilla explosions alone (even nested in each other) list exactly what they did.
+         * bracket nested in it. A mod bracket skips any listed position; the vanilla bracket skips a position a mod
+         * bracket listed, and one where another explosion listed the same block during its own block call: that one
+         * removed the block. Another block came there after its own, so both are listed.
          */
-        final Map<PositionKey, Kind> accounted;
+        final Map<PositionKey, Listing> accounted;
         ExplosionAuditSession session;
         Explosion explosion;
         boolean deferred;
@@ -142,7 +159,7 @@ final class ExplosionBrackets {
         int openTickets;
         boolean closed;
 
-        private Frame(Kind kind, long tick, ResourceLocation dimension, Map<PositionKey, Kind> accounted) {
+        private Frame(Kind kind, long tick, ResourceLocation dimension, Map<PositionKey, Listing> accounted) {
             this.kind = kind;
             this.tick = tick;
             this.dimension = dimension;
@@ -438,6 +455,7 @@ final class ExplosionBrackets {
                 frame, session, world, dimension, copy, candidate, location, preimage, null);
         ticket.part = part;
         ticket.partBefore = partState;
+        if (frame != null) ticket.listedBefore = frame.accounted.get(new PositionKey(dimension, copy));
         return ticket;
     }
 
@@ -460,8 +478,11 @@ final class ExplosionBrackets {
                 ? null
                 : new PositionKey(ticket.dimension, ticket.position);
         if (key != null) {
-            Kind listedBy = ticket.frame.accounted.get(key);
-            if (listedBy != null && (ticket.frame.kind == Kind.HELPER || listedBy == Kind.HELPER)) return;
+            Listing listed = ticket.frame.accounted.get(key);
+            if (listed != null && (ticket.frame.kind == Kind.HELPER || listed.by == Kind.HELPER)) return;
+            for (; listed != null && listed != ticket.listedBefore; listed = listed.earlier) {
+                if (ticket.preimage != null && listed.block == ticket.preimage.blockState().getBlock()) return;
+            }
         }
         if (ticket.preimage == null || ticket.location == null) {
             // Review-01 MAJOR-1: a begun block without a location frame or preimage may be destroyed by the game
@@ -476,7 +497,10 @@ final class ExplosionBrackets {
             var destroyed = session.complete(
                     ticket.candidate, ticket.preimage, ticket.world.state(ticket.position));
             destroyed.ifPresent(evidence -> {
-                if (key != null) ticket.frame.accounted.put(key, ticket.frame.kind);
+                if (key != null) {
+                    ticket.frame.accounted.put(key, new Listing(ticket.frame.kind,
+                            ticket.preimage.blockState().getBlock(), ticket.frame.accounted.get(key)));
+                }
                 committedFrame.currentLocation().ifPresentOrElse(
                         location -> session.list(evidence, location),
                         session::unlisted);

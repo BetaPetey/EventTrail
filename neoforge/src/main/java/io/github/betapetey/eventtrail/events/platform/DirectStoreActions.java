@@ -418,6 +418,16 @@ public final class DirectStoreActions {
         private boolean ownClick;
         /** What the player had as that use began; null when it never did, began twice or could not be read. */
         private Map<InventoryItemIdentity, Long> playerAtUse;
+        /** Whether NeoForge's last event before that use is canceled by now; null when it never came. */
+        private BooleanSupplier useCanceled;
+        /** Whether each of this click's events is canceled by now ({@link #movedByAnother}). */
+        private final List<BooleanSupplier> canceledEvents = new ArrayList<>(3);
+        /** The game posted its event for this right click. */
+        private boolean rightClickPosted;
+        /** The first use of this click, by the item in the hand or by the block, has begun. */
+        private boolean anyUseSeen;
+        /** What the player has changed before that use began, or in the last event before the block's own. */
+        private boolean movedBeforeUse;
         /** Nothing is wrong but a drop nobody can explain: {@link #record} may write only "not verified" rows. */
         private boolean unprovenDrop;
         /** A "not verified" row was left out because the same kind of item also fell. */
@@ -2197,6 +2207,7 @@ public final class DirectStoreActions {
     static void enterBlockUse(Watch watch, Level level, BlockPos clicked, Player actor) {
         if (watch == null || watch.ended || !watch.useOn || actor != watch.player || level != watch.level
                 || !watch.clicked.equals(clicked)) return;
+        useBegins(watch);
         boolean first = !watch.ownUseSeen;
         watch.ownUseSeen = true;
         watch.ownUse = false;
@@ -2216,12 +2227,64 @@ public final class DirectStoreActions {
      * NeoForge asks its listeners once more inside the block's use call ({@code UseItemOnBlockEvent}, phase BLOCK), after
      * {@link #enterBlockUse}. When one of them canceled the use, or moved the player's items, the click is not the block's
      * alone. What the player had as the block's own use began is what he has now, and nothing is known of a canceled one.
+     * A listener of the same priority may run later and cancel it still, so {@code canceled} is asked again at the end
+     * ({@link #useCanceledLater}).
      */
-    static void blockUseListenersRan(Watch watch, Level level, BlockPos clicked, Player actor, boolean canceled) {
-        if (watch.ended || !watch.useOn || watch.playerAtUse == null || actor != watch.player || level != watch.level
+    static void blockUseListenersRan(Watch watch, Level level, BlockPos clicked, Player actor, BooleanSupplier canceled) {
+        if (watch.ended || !watch.useOn || actor != watch.player || level != watch.level
                 || !watch.clicked.equals(clicked)) return;
-        watch.playerAtUse = canceled ? null : playerNow(watch);
+        watch.canceledEvents.add(canceled);
+        if (watch.playerAtUse == null) return;
+        var now = playerNow(watch);
+        watch.movedBeforeUse |= !watch.playerAtUse.equals(now);
+        watch.playerAtUse = canceled.getAsBoolean() ? null : now;
         watch.ownClick = watch.ownClick && playerAsBefore(watch, watch.playerAtUse);
+        watch.useCanceled = canceled;
+    }
+
+    /** The click's first event, before any other listener. Any of them may cancel it, which is asked at the click's end. */
+    static void clickPosted(Watch watch, Level level, BlockPos clicked, Player actor, boolean useOn, BooleanSupplier canceled) {
+        if (watch.ended || watch.useOn != useOn || actor != watch.player || level != watch.level
+                || !watch.clicked.equals(clicked)) return;
+        watch.canceledEvents.add(canceled);
+        watch.rightClickPosted |= useOn;
+    }
+
+    /** The last listeners before the use of the item in the hand have run: before the block's own use, or after it. */
+    static void itemUseListenersRan(Watch watch, Level level, BlockPos clicked, Player actor, BooleanSupplier canceled) {
+        if (watch.ended || !watch.useOn || actor != watch.player || level != watch.level
+                || !watch.clicked.equals(clicked)) return;
+        watch.canceledEvents.add(canceled);
+        useBegins(watch);
+    }
+
+    private static void useBegins(Watch watch) {
+        if (!watch.anyUseSeen) watch.movedBeforeUse = !playerAsBefore(watch, playerNow(watch));
+        watch.anyUseSeen = true;
+    }
+
+    /**
+     * Whether something other than the use of the block or of the item in the hand may have moved the items of this click: it
+     * was {@link #canceled}, or what the player has changed before the use. A script that takes one ingot as a fee and puts
+     * another into the block leaves the same numbers as a put, so such a row says "store not verified". So does a true row of a
+     * mod that cancels its own click, as Sophisticated Storage does when a sneak-click puts an upgrade in: nothing here sees
+     * that it was the mod.
+     */
+    private static boolean movedByAnother(Watch watch) {
+        return watch.movedBeforeUse || canceled(watch);
+    }
+
+    /** Whether one of the click's events was canceled, or a right click passed its listeners and yet no use of it began. */
+    private static boolean canceled(Watch watch) {
+        return watch.rightClickPosted && !watch.anyUseSeen
+                || watch.canceledEvents.stream().anyMatch(BooleanSupplier::getAsBoolean);
+    }
+
+    /** At the click's end: a use that was canceled after {@link #blockUseListenersRan} never began. */
+    private static void useCanceledLater(Watch watch) {
+        if (watch.useCanceled == null || !watch.useCanceled.getAsBoolean()) return;
+        watch.playerAtUse = null;
+        watch.ownClick = false;
     }
 
     /**
@@ -2267,8 +2330,10 @@ public final class DirectStoreActions {
      * Items such a listener has already moved, or a second attack in one click, prove nothing.
      */
     static void enterBlockAttack(Watch watch, Level level, BlockPos clicked, Player actor) {
-        if (watch == null || watch.ended || watch.useOn || watch.handlerBefore == null || actor != watch.player
+        if (watch == null || watch.ended || watch.useOn || actor != watch.player
                 || level != watch.level || !watch.clicked.equals(clicked)) return;
+        useBegins(watch);
+        if (watch.handlerBefore == null) return;
         boolean first = !watch.ownUseSeen;
         watch.ownUseSeen = true;
         watch.ownUse = false;
@@ -2580,7 +2645,7 @@ public final class DirectStoreActions {
     }
 
     static AuditLocation vanishedLocation(Refusal result, Optional<ContainerTarget> target) {
-        return result == Refusal.RECORDED ? target.map(where ->
+        return result == Refusal.RECORDED || result == Refusal.RECORDED_UNVERIFIED ? target.map(where ->
                 AuditLocation.of(where.dimensionId(), where.x(), where.y(), where.z())).orElse(null) : null;
     }
 
@@ -2774,6 +2839,7 @@ public final class DirectStoreActions {
     }
 
     private static Refusal record(Watch watch) {
+        useCanceledLater(watch);
         Refusal createCommand = createCommandRefusal(watch);
         if (createCommand != null) return createCommand;
         Refusal stoveCommand = stoveCommandRefusal(watch);
@@ -3150,6 +3216,17 @@ public final class DirectStoreActions {
         }
         Refusal millCommand = rollingMillCommandRefusal(watch);
         if (millCommand != null) return millCommand;
+        // A creative hand may keep the bucket it used. Then nothing shows that the block handed over the other one.
+        boolean lonePour = poured != null && transfers == poured && poured.size() == 1;
+        // These three saw the mod's own code move the items; every other row, a bucket's too, rests on numbers that fit.
+        boolean seen = transfers != poured && (watch.createHand != null || watch.rotor != null || watch.moduleInstall != null);
+        boolean unsure = lonePour || !seen && movedByAnother(watch);
+        if (unsure && !destroyed.isEmpty()) {
+            // The rows of an item destroyed for lack of room have no "not verified" form.
+            watch.commandGap = true;
+            UniversalContainerTracker.reportUnattributableAction(null, "Item destroyed in a canceled click");
+            return Refusal.NOT_DESTROYED;
+        }
         boolean lossEnabled = !destroyed.isEmpty() && (ContainerTransactionRecordingPolicy.enabled(TransactionDirection.WITHDRAWAL)
                 || ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT));
         if (!lossEnabled) {
@@ -3162,8 +3239,6 @@ public final class DirectStoreActions {
         long session = NEXT_SESSION.incrementAndGet();
         if (session <= 0) return Refusal.FAILED;
         ContainerTarget where = target.get();
-        // A creative hand may keep the bucket it used. Then nothing shows that the block handed over the other one.
-        boolean lonePour = poured != null && transfers == poured && poured.size() == 1;
         List<TrashMoveWriter.Records> losses = new ArrayList<>(destroyed.size());
         for (DestroyedPart part : destroyed) {
             Optional<TrashMoveWriter.Records> loss = DestroyedTakes.lossPair(watch.answer.key(), watch.answer.site(),
@@ -3180,7 +3255,7 @@ public final class DirectStoreActions {
             for (InventoryTransactionEvidence row : rows(watch.when, player.getUUID(), name, session, transfers,
                     where, ContainerTransactionRecordingPolicy::enabled)) {
                 normalized.addAll(InventoryTransactionNormalizer.toAuditRecords(
-                        lonePour ? UnverifiedMoves.marked(row) : row, manager.canAcceptAuditWrite()));
+                        unsure ? UnverifiedMoves.marked(row) : row, manager.canAcceptAuditWrite()));
             }
             lateCreateRefusal[0] = createCommandRefusal(watch);
             if (lateCreateRefusal[0] != null) return;
@@ -3189,7 +3264,7 @@ public final class DirectStoreActions {
         });
         if (lateCreateRefusal[0] != null) return lateCreateRefusal[0];
         if (!handed) return Refusal.FAILED;
-        return lonePour ? Refusal.RECORDED_UNVERIFIED : Refusal.RECORDED;
+        return unsure ? Refusal.RECORDED_UNVERIFIED : Refusal.RECORDED;
     }
 
     /**
@@ -3288,10 +3363,12 @@ public final class DirectStoreActions {
         UUID player = watch.player.getUUID();
         String name = watch.player.getGameProfile().getName();
         List<InventoryTransactionEvidence> rows = new ArrayList<>();
+        boolean unsure = canceled(watch);
         for (int i = 0; i < puts.size(); i++) {
             // Each block's rows, and its marked ones, are an action of their own: rows are numbered from 1 in each.
-            rows.addAll(rows(watch.when, player, name, NEXT_SESSION.incrementAndGet(), puts.get(i).own(), targets.get(i),
-                    ContainerTransactionRecordingPolicy::enabled));
+            var own = rows(watch.when, player, name, NEXT_SESSION.incrementAndGet(), puts.get(i).own(), targets.get(i),
+                    ContainerTransactionRecordingPolicy::enabled);
+            rows.addAll(unsure ? own.stream().map(UnverifiedMoves::marked).toList() : own);
             rows.addAll(UnverifiedMoves.rows(watch.when, player, name, NEXT_SESSION.incrementAndGet(),
                     puts.get(i).marked(), targets.get(i), ContainerTransactionRecordingPolicy::enabled));
         }
@@ -3301,7 +3378,8 @@ public final class DirectStoreActions {
             }
         });
         if (!handed) return Refusal.FAILED;
-        return puts.stream().allMatch(put -> put.marked().isEmpty()) ? Refusal.RECORDED : Refusal.RECORDED_UNVERIFIED;
+        return !unsure && puts.stream().allMatch(put -> put.marked().isEmpty())
+                ? Refusal.RECORDED : Refusal.RECORDED_UNVERIFIED;
     }
 
     private static Refusal recordUnverified(Watch watch, Map<InventoryItemIdentity, Long> playerAfter, Refusal trigger) {
