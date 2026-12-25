@@ -173,6 +173,8 @@ public final class PlayerActionScopes {
 
     private static final ThreadLocal<Open> ACTIVE = new ThreadLocal<>();
     private static final ThreadLocal<MekanismDestroy> MEKANISM_DESTROY = new ThreadLocal<>();
+    /** The sender of the payload task running on this thread for whom no scope opened (a gadget in hand). */
+    private static final ThreadLocal<ServerPlayer> UNSCOPED_SENDER = new ThreadLocal<>();
     /** Open scopes on every thread: the hot paths read this first and return at once when it is zero. */
     private static final AtomicInteger OPEN = new AtomicInteger();
     private static final AtomicLong NEXT_SESSION = new AtomicLong();
@@ -2124,6 +2126,7 @@ public final class PlayerActionScopes {
         boolean frameInCommand = frameAction && DirectStoreActions.frameCommandActive();
         MinecraftServer server = player.server;
         if (server == null) return NOOP;
+        if (UnprovenOwner.names(player)) return NOOP; // a shot of theirs that they did not fire is ticking
         Admission admission = admission(server::isSameThread, () -> OPEN.get() > 0 && ACTIVE.get() != null,
                 () -> NeoForgePlayerProvenance.isSynthetic(player), () -> gadgetInHand(player),
                 () -> NeoForgePlayerProvenance.isAdmittedPlayer(player));
@@ -2135,7 +2138,9 @@ public final class PlayerActionScopes {
                             || notTheTicketsPlayer(outer.frame.kind, outer.player, player)) == Nesting.FOREIGN
                     ? new Foreign(outer.frame) : NOOP; // the same player joins the outermost
         }
-        if (admission != Admission.OPEN) return NOOP;
+        if (admission != Admission.OPEN) {
+            return kind == PlayerActionScopeRules.Kind.PAYLOAD ? unscoped(player) : NOOP;
+        }
         ServerLevel level = player.serverLevel();
         String detail = detail(player, level, clicked, hand, fallbackDetail);
         List<ItemStack> inventoryBefore = kind.isUse() ? inventory(player) : null;
@@ -2907,6 +2912,25 @@ public final class PlayerActionScopes {
             report("launch", failure);
             return null;
         }
+    }
+
+    /** A payload whose scope was refused opens nothing; only {@link #payloadSender} knows its sender while it runs. */
+    private static Scope unscoped(ServerPlayer sender) {
+        ServerPlayer outer = UNSCOPED_SENDER.get();
+        UNSCOPED_SENDER.set(sender);
+        return () -> {
+            if (outer == null) UNSCOPED_SENDER.remove();
+            else UNSCOPED_SENDER.set(outer);
+        };
+    }
+
+    /**
+     * The player who sent the custom payload whose task runs on this thread, also when no scope opened for them (a
+     * gadget in hand), or null. It proves no action: use it only to leave a name alone, never to give one.
+     */
+    static ServerPlayer payloadSender() {
+        ServerPlayer unscoped = UNSCOPED_SENDER.get();
+        return unscoped != null ? unscoped : launchActor(Set.of(PlayerActionScopeRules.Kind.PAYLOAD));
     }
 
     /**

@@ -165,7 +165,7 @@ public final class NeoForgeArrowPickupAuditBridge {
 
     private static ActorProvenance resolveAuditActor(ServerPlayer player) {
         try {
-            return NeoForgePlayerProvenance.capture(player, ActorProvenance.Causality.DIRECT, null)
+            return NeoForgePlayerProvenance.captureTaker(player, ActorProvenance.Causality.DIRECT, null)
                     .orElse(null);
         } catch (RuntimeException | LinkageError failure) {
             logFailure("resolve arrow-pickup actor", failure);

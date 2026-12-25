@@ -773,7 +773,7 @@ public final class NeoForgeItemPickupAuditBridge {
 
     private static ActorProvenance resolveAuditActor(ServerPlayer player) {
         try {
-            return NeoForgePlayerProvenance.capture(
+            return NeoForgePlayerProvenance.captureTaker(
                             player,
                             ActorProvenance.Causality.DIRECT,
                             null)

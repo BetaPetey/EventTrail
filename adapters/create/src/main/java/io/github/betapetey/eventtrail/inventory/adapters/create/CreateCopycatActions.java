@@ -2,6 +2,7 @@ package io.github.betapetey.eventtrail.inventory.adapters.create;
 
 import com.simibubi.create.content.decoration.copycat.CopycatBlockEntity;
 import io.github.betapetey.eventtrail.events.platform.NeoForgePlacementAuditBridge;
+import io.github.betapetey.eventtrail.events.platform.UnprovenOwner;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -26,7 +27,9 @@ public final class CreateCopycatActions {
 
     /** Around what Create does with a Copycat that was just placed. Another mod may still undo the placement. */
     public static void placed(Level level, BlockPos pos, LivingEntity placer, Runnable original) {
-        var click = placer instanceof Player player ? CreateHandMoves.atBlock(level, pos, player, PROVIDER) : null;
+        // A cannon can place one for the player steering it, who did not fire it and put nothing in.
+        var click = placer instanceof Player player && !UnprovenOwner.names(player)
+                ? CreateHandMoves.atBlock(level, pos, player, PROVIDER) : null;
         ItemStack offered = click == null ? ItemStack.EMPTY : placer.getItemInHand(InteractionHand.OFF_HAND).copy();
         boolean bare = inside(level, pos).isEmpty();
         original.run();

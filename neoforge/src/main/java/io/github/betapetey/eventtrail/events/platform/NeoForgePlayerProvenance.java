@@ -19,7 +19,17 @@ public final class NeoForgePlayerProvenance {
     private NeoForgePlayerProvenance() {
     }
 
+    /** The player as the one who does something now; empty as well in the tick of a shot of theirs they did not fire. */
     public static Optional<ActorProvenance> capture(
+            Player player,
+            ActorProvenance.Causality causality,
+            String detail) {
+        Objects.requireNonNull(player, "player");
+        return UnprovenOwner.names(player) ? Optional.empty() : captureTaker(player, causality, detail);
+    }
+
+    /** The player as the one who ends up holding an item, which stays true whoever fired the shot that brought it. */
+    static Optional<ActorProvenance> captureTaker(
             Player player,
             ActorProvenance.Causality causality,
             String detail) {

@@ -37,6 +37,8 @@ public final class FakePlayerAttackGuard {
         try {
             if (attacker == null) return false;
             if (enterIfSynthetic(attacker.getClass())) return true;
+            // A thrown weapon can hit with its owner's own attack: a device's too when that owner did not fire it.
+            if (UnprovenOwner.names(attacker)) return openScope();
             // GF-FAKEPLAYER-ID (B51): a ServerPlayer that is not a FakePlayer but is not the PlayerList's own object for
             // its UUID (a mod's fake) attacks as a device too. The scope only withholds credit; isRealPlayer below
             // stays type-only, so a source naming any non-FakePlayer inside a device attack is still withheld.

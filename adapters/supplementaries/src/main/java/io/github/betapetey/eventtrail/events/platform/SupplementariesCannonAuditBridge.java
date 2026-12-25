@@ -43,6 +43,13 @@ import java.util.function.BooleanSupplier;
  * and the owner is not named. Any other ball a cannon fires carries that nobody is proven, so its owner is not named
  * either.</p>
  *
+ * <p>Anything else a cannon fires (a block, a thrown weapon) can do its work through its owner: a fired block is placed
+ * by that player, a Pickarang breaks and hits with that player's own hand. The mod names whoever steers the cannon when
+ * it goes off, also one who took the controls, or sat down in the cannon boat, after it was lit. Unless that player's own
+ * click or packet lit it, the shot is marked ({@link UnprovenOwner}) and nothing it does names them. The one who did light
+ * it is not named instead. This asks for less than the proof above, which a gadget in hand already prevents: it names
+ * nobody, it only leaves the name that the log gives such a shot anyway.</p>
+ *
  * <p>The proof is not saved. A fuse that was already burning when the cannon was loaded (lit just before a restart)
  * fires a ball whose blast is logged with no player if the mod saved a name with it, which it only has from the steering
  * screen; every other blast without proof is left exactly as it was. A shot that a player clearly lit and that still
@@ -54,7 +61,7 @@ public final class SupplementariesCannonAuditBridge {
     private static final ResourceLocation CANNONBALL =
             ResourceLocation.fromNamespaceAndPath("supplementaries", "cannonball");
     /** A fuse this server saw being lit, but by no player's own action. */
-    private static final FuseProof UNPROVEN = new FuseProof(null, null);
+    private static final FuseProof UNPROVEN = new FuseProof(null, null, null);
     /** On a ball instead of its real shooter: nobody is proven. No player has either id. */
     static final UUID NOBODY = new UUID(0L, 0L);
     /** The same, for a ball whose fuse was already burning when its cannon was loaded. */
@@ -72,14 +79,20 @@ public final class SupplementariesCannonAuditBridge {
     private SupplementariesCannonAuditBridge() {
     }
 
-    /** One accepted lighting of one cannon's fuse by one player's own action. Held in memory only. */
+    /**
+     * One accepted lighting of one cannon's fuse. Held in memory only. {@code playerId}: the player whose own action is
+     * proven to have done it, or null. {@code sentBy}: whose click or packet did it, also without that proof; never a
+     * reason to name them.
+     */
     public static final class FuseProof {
         private final UUID playerId;
         private final ServerLevel level;
+        private final UUID sentBy;
 
-        private FuseProof(UUID playerId, ServerLevel level) {
+        private FuseProof(UUID playerId, ServerLevel level, UUID sentBy) {
             this.playerId = playerId;
             this.level = level;
+            this.sentBy = sentBy;
         }
     }
 
@@ -122,6 +135,7 @@ public final class SupplementariesCannonAuditBridge {
             unlit = cannon.eventtrail$fuse() <= 0;
             if (unlit) lighter = lighter(level, position, igniter);
             if (lighter != null) proof = prove(level, lighter);
+            if (unlit && proof.playerId == null) proof = new FuseProof(null, null, sender(level, position, igniter));
         } catch (RuntimeException | LinkageError failure) {
             proof = UNPROVEN;
             logFailure(failure);
@@ -129,7 +143,7 @@ public final class SupplementariesCannonAuditBridge {
         original.run();
         if (unlit && cannon.eventtrail$fuse() > 0) {
             cannon.eventtrail$setFuseProof(proof);
-            if (lighter != null && proof == UNPROVEN) gap("Cannon lit by a player while other work was running");
+            if (lighter != null && proof.playerId == null) gap("Cannon lit by a player while other work was running");
         }
     }
 
@@ -149,7 +163,10 @@ public final class SupplementariesCannonAuditBridge {
         }
     }
 
-    /** The server add of a cannon's payload: a proven shot's cannonball becomes its player's own projectile. */
+    /**
+     * The server add of a cannon's payload: a proven shot's cannonball becomes its player's own projectile, and any other
+     * projectile the mod gives to a player whose own click or packet did not fire it is marked as not theirs.
+     */
     public static boolean launch(ServerLevel level, Entity payload, BooleanSupplier original) {
         boolean added = original.getAsBoolean();
         Shot shot = SHOT.get();
@@ -159,7 +176,7 @@ public final class SupplementariesCannonAuditBridge {
                         && ball.getType().builtInRegistryHolder().is(CANNONBALL)) {
                     SHOT.remove();
                     if (!proven(shot, level, ball)) {
-                        if (shot.proof != null && shot.proof != UNPROVEN && !CommandPresence.inCommand()) {
+                        if (shot.proof != null && shot.proof.playerId != null && !CommandPresence.inCommand()) {
                             gap("Cannon shot could not be tied to the player who lit it");
                         }
                         carrier.eventtrail$setRealShooterId(shot.litBeforeLoading ? LIT_BEFORE_LOADING : NOBODY);
@@ -167,6 +184,12 @@ public final class SupplementariesCannonAuditBridge {
                         carrier.eventtrail$setActionLauncherId(shot.proof.playerId);
                     } else {
                         carrier.eventtrail$setRealShooterId(shot.proof.playerId);
+                    }
+                } else if (payload instanceof Projectile other && other.getOwner() instanceof Player named
+                        && (shot.proof == null || !named.getUUID().equals(shot.proof.sentBy))) {
+                    UnprovenOwner.mark(other, named);
+                    if (shot.proof != null && shot.proof.playerId != null && !CommandPresence.inCommand()) {
+                        gap("Cannon shot lit by a player whom the mod does not name");
                     }
                 }
             } catch (RuntimeException | LinkageError failure) {
@@ -242,6 +265,28 @@ public final class SupplementariesCannonAuditBridge {
                 && PlayerActionScopes.launchActor(NeoForgeLaunchEvidence.MARKING_SCOPES) == player ? player : null;
     }
 
+    /**
+     * Whose click or packet lights the cannon at {@code position}, by the same three ways as {@link #lighter}, but also
+     * when no action of theirs is open (a gadget in hand keeps it shut). Never the name inside the packet. Null for
+     * everything that is no listed player's own doing there: a command, a hit-back, a running blast, redstone.
+     */
+    private static UUID sender(Level level, BlockPos position, Entity igniter) {
+        if (CommandPresence.inCommand() || RetaliationScope.hitBackOpen()
+                || ExplosionRemovalAudit.removingBlocksNow(level)) return null;
+        ServerPlayer sender = NeoForgeProjectileActionAuditBridge.actingPlayer();
+        boolean lit;
+        if (sender != null) {
+            Click click = CLICK.get();
+            lit = igniter == null ? click != null && click.player == sender && click.level == level
+                    && click.position.equals(position) : igniter == sender;
+        } else {
+            sender = PlayerActionScopes.payloadSender();
+            lit = sender != null && (igniter != null || steeredWithoutAName());
+        }
+        return lit && !NeoForgePlayerProvenance.isSynthetic(sender) && NeoForgePlayerProvenance.isListedPlayer(sender)
+                ? sender.getUUID() : null;
+    }
+
     private static boolean steeredWithoutAName() {
         return WALKER.walk(frames -> frames.limit(32).anyMatch(frame -> CANNON_TILE.equals(frame.getClassName())
                 && "setTrustedInternalAttributes".equals(frame.getMethodName())));
@@ -259,11 +304,12 @@ public final class SupplementariesCannonAuditBridge {
         if (actor != player || PlayerActionScopes.launchActor(NeoForgeLaunchEvidence.MARKING_SCOPES) != player) {
             return UNPROVEN;
         }
-        return new FuseProof(player.getUUID(), serverLevel);
+        return new FuseProof(player.getUUID(), serverLevel, player.getUUID());
     }
 
     private static boolean proven(Shot shot, ServerLevel level, Projectile ball) {
-        if (shot.proof == null || shot.proof == UNPROVEN || level != shot.proof.level || CommandPresence.inCommand()) {
+        if (shot.proof == null || shot.proof.playerId == null || level != shot.proof.level
+                || CommandPresence.inCommand()) {
             return false;
         }
         // The very ball the mod made for this shot: owned by whom it names, or by nobody when it names nobody (a click)

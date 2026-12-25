@@ -77,6 +77,7 @@ public final class NeoForgeProjectileActionAuditBridge {
         carrier.eventtrail$setRealShooterId(null);
         // GF-LAUNCH: so does it for the launch mark (a deflection, a mod's later owner change).
         if (launcherId == null) NeoForgeLaunchEvidence.clear(projectile);
+        UnprovenOwner.inherit(projectile, owner);
     }
 
     /**

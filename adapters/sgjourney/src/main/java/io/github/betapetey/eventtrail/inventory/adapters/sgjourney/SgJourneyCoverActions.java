@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.UnprovenOwner;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -343,7 +344,8 @@ public final class SgJourneyCoverActions {
         return player != null && !EventTrailEventHandler.isFakePlayer(player)
                 && player.server != null && player.server.isSameThread() && !player.isRemoved()
                 && !player.isSpectator()
-                && player.serverLevel().getEntity(player.getUUID()) == player;
+                && player.serverLevel().getEntity(player.getUUID()) == player
+                && !UnprovenOwner.names(player);
     }
 
     private static boolean invalidateOpen() {
