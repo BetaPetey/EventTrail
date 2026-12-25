@@ -30,14 +30,31 @@ jobs:
         run: |
           echo "423cb469ccc0ecc31f0e4e1c309976198ccb734cdcbb7029d4bda0f18f57e8d9  gradle/wrapper/gradle-wrapper.jar" | sha256sum --check --strict
 
-      # The exact Temurin build of the release gate's JDK, always downloaded, checksum and signature enforced.
+      # The exact Temurin build of the release gate's JDK, from Adoptium's own GitHub release at a fixed address.
+      # Nothing is unpacked or run unless the file has the sha256 written here. JAVA_HOME, JAVA_HOME_21_X64 and PATH
+      # then name this JDK for every later step. Gradle's settings name one service that finds other JDKs,
+      # api.foojay.io; the last two lines send that name to the runner itself, so Gradle cannot download a JDK, and
+      # print where the name leads.
       - name: Set up JDK 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '21.0.12.1+1'
-          force-download: true
-          verify-signature: true
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=jdk::$1"; exit 1; }
+          file="$RUNNER_TEMP/jdk-21.tar.gz"
+          jdk="$RUNNER_TEMP/jdk-21"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors --output "$file" \
+            "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jdk_x64_linux_hotspot_21.0.12.1_1.tar.gz" \
+            || fail "the JDK could not be downloaded"
+          echo "ce79869e1307ed8ee1e2baa86a412b1eb5b75d10a01006d788a6f968bcfaee94  $file" | sha256sum --check --strict \
+            || fail "the downloaded JDK does not have the reviewed sha256"
+          mkdir "$jdk"
+          tar -xzf "$file" -C "$jdk" --strip-components=1
+          "$jdk/bin/java" -version
+          echo "JAVA_HOME=$jdk" >> "$GITHUB_ENV"
+          echo "JAVA_HOME_21_X64=$jdk" >> "$GITHUB_ENV"
+          echo "$jdk/bin" >> "$GITHUB_PATH"
+          printf '\n127.0.0.1 api.foojay.io\n::1 api.foojay.io\n' | sudo tee -a /etc/hosts
+          getent ahosts api.foojay.io
 
       - name: Require dependency verification
         run: |
