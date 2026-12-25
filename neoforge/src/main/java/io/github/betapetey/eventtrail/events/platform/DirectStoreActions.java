@@ -2795,6 +2795,19 @@ public final class DirectStoreActions {
         return Refusal.UNPROVEN_STORE;
     }
 
+    /** Whether the ME network may have a part in what {@code moved} says of the item in the clicking hand. */
+    private static boolean filledUp(Watch watch, List<PhysicalInventoryActionCorrelator.Transfer> moved) {
+        return RestockSwitch.installed() && watch.useOn && RestockSwitch.mayHaveFilled(watch.player, watch.held,
+                held -> moved.stream().anyMatch(transfer -> transfer.item().stackWithCount(1).is(held)));
+    }
+
+    /** One gap for the click, and no row at all. */
+    private static Refusal filledUpGap(Watch watch, Refusal refusal) {
+        watch.commandGap = true;
+        UniversalContainerTracker.reportUnattributableAction(null, "Items moved in a click with Restock on");
+        return refusal;
+    }
+
     /** The clicked drawer's own insert took, or its own extract gave, {@code count} of {@code item}. */
     static void noteDrawerMove(Watch watch, Object drawer, TransactionDirection direction, ItemStack item, long count) {
         if (watch == null || watch.ended || drawer != watch.blockEntity || item.isEmpty() || count <= 0) return;
@@ -3009,6 +3022,10 @@ public final class DirectStoreActions {
                     watch.commandGap = true;
                     UniversalContainerTracker.reportUnattributableAction(null, "Put into a controller with too many places");
                     return Refusal.UNREADABLE;
+                }
+                if (RestockSwitch.installed() && puts != null
+                        && puts.stream().anyMatch(put -> filledUp(watch, put.marked()))) {
+                    return filledUpGap(watch, Refusal.UNPROVEN_STORE);
                 }
                 boolean leftOver = puts != null && watch.connected.leftOver();
                 Refusal gap = leftOver ? unseenGap(watch) : null;
@@ -3411,6 +3428,7 @@ public final class DirectStoreActions {
             UniversalContainerTracker.reportUnattributableAction(null, "Items moved in a click that the drawer did not move");
             return trigger;
         }
+        if (filledUp(watch, transfers)) return filledUpGap(watch, trigger);
         watch.keptBack = transfers.size() != all.size();
         watch.fallenLost = !counted && storeLostWhatFell(watch);
         for (int i = 0; i < watch.storesAfter.size() && !watch.copiedPut; i++) {

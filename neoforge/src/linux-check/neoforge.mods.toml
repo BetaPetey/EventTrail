@@ -1,0 +1,16 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="Apache-2.0"
+
+[[mods]]
+modId="etlinuxcheck"
+version="1.0.0"
+displayName="EventTrail Linux check (test only)"
+description='''Test helper for one Linux run of EventTrail. Never shipped.'''
+
+[[dependencies.etlinuxcheck]]
+modId="neoforge"
+type="required"
+versionRange="[21.1.221,21.2)"
+ordering="NONE"
+side="BOTH"

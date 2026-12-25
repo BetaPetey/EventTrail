@@ -525,6 +525,10 @@ public final class HookCatalog {
         one(rows, AdapterKey.SOPHISTICATED_BACKPACK_PICKUPS,
                 "sophisticated.SophisticatedPickupUpgradeMixin",
                 "sophisticated.SophisticatedMagnetPullMixin");
+        // Create: the blocks of a moving structure that come back or are taken up inside a player's action.
+        one(rows, AdapterKey.CREATE_CONTRAPTION_PAUSE,
+                "create.CreateContraptionPauseMixin",
+                "create.CreatePulleyPauseMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
             if (byClass.put(row.hookClass(), row) != null) {

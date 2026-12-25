@@ -204,7 +204,10 @@ public enum AdapterKey {
     DRACONIC_REACTOR_FUEL(Kind.BRIDGE, "draconicevolution", "Draconic Evolution reactor fuel"),
     /** Names the upgrade and backpack that took a ground item, and sees a carried magnet's pull. Its own key, so a
      * changed upgrade class turns off only that, never the backpack menus. */
-    SOPHISTICATED_BACKPACK_PICKUPS(Kind.BRIDGE, "sophisticatedbackpacks", "Sophisticated Backpacks pickups");
+    SOPHISTICATED_BACKPACK_PICKUPS(Kind.BRIDGE, "sophisticatedbackpacks", "Sophisticated Backpacks pickups"),
+    /** Create sets a moving structure's blocks back, or takes them up, inside a player's action: they aren't
+     * the player's. Its own key, so a changed Create class turns off only this, never Create's other logging. */
+    CREATE_CONTRAPTION_PAUSE(Kind.BRIDGE, "create", "Create moving structures");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

@@ -66,12 +66,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.entity.EntityDimensions;
-import net.minecraft.world.entity.Pose;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.material.FluidState;
-import net.minecraft.world.phys.AABB;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -113,8 +109,6 @@ public final class ExtendedLookup {
     private static final long TELEPORT_LINK_TTL_MS = 5L * 60L * 1000L;
     private static final int MAX_TELEPORT_LINKS_PER_PLAYER = MAX_PER_PAGE;
     private static final double TELEPORT_COMPLETION_TOLERANCE = 1.0E-3D;
-    private static final double COLLISION_EPSILON = 1.0E-7D;
-    private static final double SUPPORT_PROBE_DEPTH = 1.0E-4D;
 
     private static final String LOOKUP_PERMISSION = "command.eventtrail.lookup";
     private static final String PAGE_PERMISSION = "command.eventtrail.page";
@@ -982,6 +976,10 @@ public final class ExtendedLookup {
             return target.buildFuture();
         }
 
+        // The IDs of block:, item: and entity: (Owner 8:53 PM 12-24, point 9); null when none of them is being typed.
+        Suggestions ids = LookupIdSuggestions.suggest(remaining, builder.getStart(), LookupIdSuggestions::catalog);
+        if (ids != null) return CompletableFuture.completedFuture(ids);
+
         suggestOptional(source, target, token, complete);
         return target.buildFuture();
     }
@@ -1223,7 +1221,7 @@ public final class ExtendedLookup {
                     if (!InvestigationSessions.REGISTRY.publishLookup(transition, session)) return;
                     render(currentPlayer, session, result);
                 },
-                (currentPlayer, error) -> handleLookupFailure(transition, error,
+                (currentPlayer, error) -> handleLookupFailure(transition, error, query,
                         "structured EventTrail lookup",
                         () -> EventTrailPermissions.hasExactPermission(
                                 currentPlayer.createCommandSourceStack(), STATUS_PERMISSION),
@@ -1241,8 +1239,8 @@ public final class ExtendedLookup {
      * no results header, count or "No match for" line, which only a lookup that finished may show (Owner 9:11 PM
      * 12-02; pg-timeout-text-01).
      */
-    static void handleLookupFailure(RequestTransition transition, Throwable error, String operation,
-            BooleanSupplier statusAuthorized, Consumer<Component> send) {
+    static void handleLookupFailure(RequestTransition transition, Throwable error, AdvancedQuery query,
+            String operation, BooleanSupplier statusAuthorized, Consumer<Component> send) {
         if (!InvestigationSessions.REGISTRY.failSearch(transition)) return;
         if (EventTrailQueryException.find(error) == null
                 && !EventTrailQueryDispatcher.isExpectedRejection(error)) {
@@ -1253,7 +1251,19 @@ public final class ExtendedLookup {
                 : EventTrailAvailabilityMessages.isUnavailable(error)
                 ? EventTrailAvailabilityMessages.unavailable(statusAuthorized.getAsBoolean())
                 : EventTrailQueryException.safeUserMessage(error);
-        send.accept(Component.literal("§c" + message));
+        send.accept(Component.literal("§c" + withAdviceFor(query, message)));
+    }
+
+    /**
+     * The advice after the time limit (Owner 10:21 PM 12-24): an {@code item:} or {@code block:} search gets quicker with
+     * one more filter, an {@code action:}, not with fewer; one that names an action already gets the time range only. Any
+     * other search and any other text stay as they are.
+     */
+    private static String withAdviceFor(AdvancedQuery query, String message) {
+        if (query.things().blocks().isEmpty() && query.things().items().isEmpty()) return message;
+        return message.replace("Try a shorter time range or fewer filters.", query.actionSelection().restricted()
+                ? "Try a shorter time range."
+                : "Try a shorter time range, or add an action, for example action:break.");
     }
 
     private static int startPageQuery(
@@ -1301,7 +1311,7 @@ public final class ExtendedLookup {
                             if (!InvestigationSessions.REGISTRY.publishLookup(transition, updated)) return;
                             render(currentPlayer, updated, result);
                         }),
-                (currentPlayer, error) -> handleLookupFailure(transition, error,
+                (currentPlayer, error) -> handleLookupFailure(transition, error, pageQuery,
                         "structured EventTrail lookup paging",
                         () -> EventTrailPermissions.hasExactPermission(
                                 currentPlayer.createCommandSourceStack(), STATUS_PERMISSION),
@@ -1451,6 +1461,14 @@ public final class ExtendedLookup {
                     if (totalThingValues(p) + filters.size() > MAX_RESOLVED_FILTER_VALUES) {
                         p.error = "That EventTrail lookup is too large or complex. Narrow the search and try again.";
                         return p;
+                    }
+                    if (key.equals("item")) {
+                        p.itemBlocks = ItemBlockLinks.linkedBlockIds(filters);
+                        if (p.itemBlocks == null) {
+                            p.error = "item: stands for more than " + ItemBlockLinks.MAX_LINKED_BLOCKS
+                                    + " blocks. Narrow the ID.";
+                            return p;
+                        }
                     }
                     switch (key) {
                         case "block" -> p.blocks = List.copyOf(filters);
@@ -1883,7 +1901,8 @@ public final class ExtendedLookup {
                 p.perPage,
                 p.page,
                 null,
-                new ThingFilters(p.blocks, p.items, p.entities, p.mods)
+                new ThingFilters(p.blocks, p.items, p.entities, p.mods),
+                p.itemBlocks
         );
     }
 
@@ -2079,16 +2098,17 @@ public final class ExtendedLookup {
         int x = link.x();
         int y = link.y();
         int z = link.z();
-        BlockPos safe = findSafeTeleportPosition(target, player, new BlockPos(x, y, z));
-        if (safe == null) {
+        BlockPos logged = new BlockPos(x, y, z);
+        SafeTeleportSearch.Spot spot = SafeTeleportSearch.find(target, player, logged);
+        if (spot == null) {
             source.sendFailure(Component.literal(String.format(Locale.ROOT,
                     "§cCould not find a safe teleport position near %d,%d,%d in %s.", x, y, z, worldId)));
             return 0;
         }
 
-        double targetX = safe.getX() + 0.5D;
-        double targetY = safe.getY();
-        double targetZ = safe.getZ() + 0.5D;
+        double targetX = spot.feet().x;
+        double targetY = spot.feet().y;
+        double targetZ = spot.feet().z;
         try {
             player.teleportTo(target, targetX, targetY, targetZ,
                     player.getYRot(), player.getXRot());
@@ -2109,9 +2129,9 @@ public final class ExtendedLookup {
                     "§cEventTrail could not complete that teleport. The link remains available."));
             return 0;
         }
-        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT,
-                "§6EventTrail §8» §7Teleported to §f%d,%d,%d §7in §b%s§7.",
-                safe.getX(), safe.getY(), safe.getZ(), worldId)));
+        // Someone who clicked while falling stands on a floor now; the fall before the click must not hurt them there.
+        player.resetFallDistance();
+        player.sendSystemMessage(arrivalMessage(logged, spot, worldId));
         return 1;
     }
 
@@ -2220,125 +2240,20 @@ public final class ExtendedLookup {
         return null;
     }
 
-    private static BlockPos findSafeTeleportPosition(
-            ServerLevel level, ServerPlayer player, BlockPos loggedPos) {
-        // Prefer standing one block above the logged block, then search a small
-        // vertical window while retaining the historical X/Z coordinate.
-        return findSafeTeleportPosition(
-                loggedPos,
-                level.getMinBuildHeight(),
-                level.getMaxBuildHeight(),
-                feet -> isSafeStandingPosition(level, player, feet));
-    }
-
-    static BlockPos findSafeTeleportPosition(
-            BlockPos loggedPos,
-            int minBuildHeight,
-            int maxBuildHeight,
-            StandingPositionPredicate safety) {
-        long preferredY = (long) loggedPos.getY() + 1L;
-        int[] offsets = {0, 1, 2, 3, 4, 5, -1, -2, -3};
-        for (int offset : offsets) {
-            long candidateY = preferredY + offset;
-            if (candidateY < minBuildHeight || candidateY >= maxBuildHeight) continue;
-            BlockPos feet = new BlockPos(loggedPos.getX(), (int) candidateY, loggedPos.getZ());
-            if (safety.test(feet)) return feet;
+    /**
+     * What the player reads after the teleport. The logged spot itself and the top of its block get the plain line;
+     * any other place says that it is not the logged spot (Owner 8:53 PM 12-24, point 10d).
+     */
+    static Component arrivalMessage(BlockPos logged, SafeTeleportSearch.Spot spot, String worldId) {
+        BlockPos block = spot.block();
+        if (spot.nearest()) {
+            return Component.literal(String.format(Locale.ROOT,
+                    "§6EventTrail §8» §7No safe spot at §f%d,%d,%d§7. Teleported you to the nearest one: §f%d,%d,%d§7.",
+                    logged.getX(), logged.getY(), logged.getZ(), block.getX(), block.getY(), block.getZ()));
         }
-        return null;
-    }
-
-    private static boolean isSafeStandingPosition(
-            ServerLevel level, ServerPlayer player, BlockPos feet) {
-        AABB standingBox = standingPlayerBox(player, feet);
-        boolean withinBuildHeight = isStandingBoxWithinBuildHeight(
-                standingBox, level.getMinBuildHeight(), level.getMaxBuildHeight());
-        if (!withinBuildHeight) {
-            return false;
-        }
-        boolean withinWorldBorder = level.getWorldBorder().isWithinBounds(standingBox);
-        if (!withinWorldBorder) {
-            return false;
-        }
-
-        AABB collisionBox = standingBox.deflate(COLLISION_EPSILON);
-        // getFluidState synchronously obtains only the chunk(s) overlapped by
-        // this bounded player box before collision iteration examines them.
-        boolean fluidFree = !containsFluid(collisionBox, level::getFluidState);
-        if (!fluidFree) {
-            return false;
-        }
-        // noCollision checks block shapes, collidable entities according to
-        // player.canCollideWith, and the world-border collision shape.
-        boolean collisionFree = level.noCollision(player, collisionBox);
-        if (!collisionFree) {
-            return false;
-        }
-
-        // The unshifted box is collision-free. Moving it down a tiny amount
-        // must introduce block collision, proving actual support beneath the
-        // player's footprint rather than merely finding a non-empty floor shape.
-        AABB supportProbe = standingSupportProbe(standingBox);
-        boolean supported = !level.noBlockCollision(player, supportProbe);
-        return meetsStandingSafetyCriteria(
-                withinBuildHeight, withinWorldBorder, collisionFree, fluidFree, supported);
-    }
-
-    static AABB standingPlayerBox(ServerPlayer player, BlockPos feet) {
-        return standingPlayerBox(player.getDimensions(Pose.STANDING), feet);
-    }
-
-    static AABB standingPlayerBox(EntityDimensions standingDimensions, BlockPos feet) {
-        return standingDimensions.makeBoundingBox(
-                feet.getX() + 0.5D,
-                feet.getY(),
-                feet.getZ() + 0.5D);
-    }
-
-    static boolean isStandingBoxWithinBuildHeight(
-            AABB standingBox, int minBuildHeight, int maxBuildHeight) {
-        return standingBox.minY >= minBuildHeight && standingBox.maxY <= maxBuildHeight;
-    }
-
-    static AABB standingSupportProbe(AABB standingBox) {
-        return standingBox.deflate(COLLISION_EPSILON)
-                .move(0.0D, -SUPPORT_PROBE_DEPTH, 0.0D);
-    }
-
-    static boolean meetsStandingSafetyCriteria(
-            boolean withinBuildHeight,
-            boolean withinWorldBorder,
-            boolean collisionFree,
-            boolean fluidFree,
-            boolean supported) {
-        return withinBuildHeight
-                && withinWorldBorder
-                && collisionFree
-                && fluidFree
-                && supported;
-    }
-
-    static boolean fluidBlocksStandingSpace(FluidState fluid) {
-        return fluid != null && !fluid.isEmpty();
-    }
-
-    static boolean containsFluid(AABB standingBox, FluidStateLookup fluidLookup) {
-        int minX = net.minecraft.util.Mth.floor(standingBox.minX + COLLISION_EPSILON);
-        int minY = net.minecraft.util.Mth.floor(standingBox.minY + COLLISION_EPSILON);
-        int minZ = net.minecraft.util.Mth.floor(standingBox.minZ + COLLISION_EPSILON);
-        int maxX = net.minecraft.util.Mth.floor(standingBox.maxX - COLLISION_EPSILON);
-        int maxY = net.minecraft.util.Mth.floor(standingBox.maxY - COLLISION_EPSILON);
-        int maxZ = net.minecraft.util.Mth.floor(standingBox.maxZ - COLLISION_EPSILON);
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-        for (int x = minX; x <= maxX; x++) {
-            for (int y = minY; y <= maxY; y++) {
-                for (int z = minZ; z <= maxZ; z++) {
-                    cursor.set(x, y, z);
-                    FluidState fluid = fluidLookup.get(cursor);
-                    if (fluidBlocksStandingSpace(fluid)) return true;
-                }
-            }
-        }
-        return false;
+        return Component.literal(String.format(Locale.ROOT,
+                "§6EventTrail §8» §7Teleported to §f%d,%d,%d §7in §b%s§7.",
+                block.getX(), block.getY(), block.getZ(), worldId));
     }
 
     private static String currentWorld(ServerPlayer player) {
@@ -2709,16 +2624,6 @@ public final class ExtendedLookup {
         }
     }
 
-    @FunctionalInterface
-    interface StandingPositionPredicate {
-        boolean test(BlockPos feet);
-    }
-
-    @FunctionalInterface
-    interface FluidStateLookup {
-        FluidState get(BlockPos position);
-    }
-
     enum Scope { RADIUS, WORLD, GLOBAL }
 
     static final class Parsed {
@@ -2737,6 +2642,8 @@ public final class ExtendedLookup {
         List<ThingFilter> items = List.of();
         List<ThingFilter> entities = List.of();
         List<String> mods = List.of();
+        /** The blocks the game ties to the item: values' items, where the block's ID differs. */
+        List<String> itemBlocks = List.of();
         int perPage;
         int page;
         String baseQuery;

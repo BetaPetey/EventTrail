@@ -116,6 +116,8 @@
     "create.CreateDepotDirectStoreMixin",
     "create.CreateBeltDirectStoreMixin",
     "create.CreateBasinDirectStoreMixin",
+    "create.CreateContraptionPauseMixin",
+    "create.CreatePulleyPauseMixin",
     "create.SophisticatedMountedMenuCarrierMixin",
     "create.SophisticatedMountedOpenPacketMixin",
     "createaddition.CreateAdditionRollingMillReturnMixin",

@@ -8,6 +8,7 @@ import io.github.betapetey.eventtrail.audit.AuditSubject;
 import io.github.betapetey.eventtrail.commands.investigation.PageWindow;
 import io.github.betapetey.eventtrail.events.block.BlockEntityEvidence;
 import io.github.betapetey.eventtrail.events.block.ExplosionPartTag;
+import io.github.betapetey.eventtrail.events.item.ItemAuditPayload;
 import io.github.betapetey.eventtrail.events.item.ItemAuditPayloadCodec;
 import io.github.betapetey.eventtrail.events.platform.UnverifiedMoves;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessPayloadCodec;
@@ -19,8 +20,10 @@ import io.github.betapetey.eventtrail.util.DisplayNameResolver;
 import io.github.betapetey.eventtrail.util.EntityEventPayloadCodec;
 import io.github.betapetey.eventtrail.util.EventTrailNbtUtil;
 import io.github.betapetey.eventtrail.util.EventTrailTextBounds;
+import io.github.betapetey.eventtrail.util.ItemDetails;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 
 import java.util.ArrayList;
@@ -41,6 +44,15 @@ public final class AuditEntryPresenter {
     private static final String RENAMED_MARKER = " (renamed \"";
     private static final Pattern COUNTED_ITEM = Pattern.compile("(\\d{1,10})[x×] (.+)", Pattern.DOTALL);
     private static final RowPart SPACE = new RowPart.Joiner(" ");
+    /** How DisplayNameResolver marks an item it has no name for: "Unresolved item (gonemod:thing)". */
+    private static final String UNRESOLVED_ITEM = "Unresolved item (";
+    /** A name that is only a translation key without text ("item.somemod.thing"). */
+    private static final Pattern RAW_NAME_KEY = Pattern.compile("(?:item|block)\\.[a-z0-9_.-]+\\.[a-z0-9_./-]+");
+    /** The kill row's stored keys that say what was kept of its weapon, as EntityEventPayloadCodec writes them. */
+    private static final String DAMAGE = "damage";
+    private static final String WEAPON = "weapon";
+    private static final String WEAPON_NAME = "weapon_name";
+    private static final String WEAPON_DETAILS_UNAVAILABLE = "weapon_metadata_unavailable";
 
     private final RelativeAgeFormatter ages;
     private final AuditActionPresentationCatalog actions;
@@ -275,7 +287,8 @@ public final class AuditEntryPresenter {
      * Drops and pick-ups: "3x Diamond (renamed "X")" as stored becomes 3×, the item and its ID. The count always shows,
      * a count of one included ("dropped 1× Torch", "dropped 7× Torch"), as it does on every other row with an item
      * count (a standing Owner rule). A stored count below one shows no count part; the only such row is a use that took
-     * none, which says so after the item ("used Arrow (none taken)").
+     * none, which says so after the item ("used Arrow (none taken)"). An item whose extra details weren't stored says
+     * so on its name's hover.
      */
     private static void itemParts(AuditRecord record, List<RowPart> parts) {
         String shown = record.subject().presentationIdentity();
@@ -285,20 +298,26 @@ public final class AuditEntryPresenter {
         if (counted.matches()) {
             long count = Long.parseLong(counted.group(1));
             if (count >= 1L) parts.add(new RowPart.Count(count));
-            parts.add(thing(counted.group(2), id, RowPart.Role.OBJECT));
-        } else {
-            parts.add(thing(shown, id, RowPart.Role.OBJECT));
+            shown = counted.group(2);
         }
+        RowPart.Thing item = thing(shown, id, RowPart.Role.OBJECT);
+        boolean notSaved = itemPayload(record)
+                .filter(payload -> payload.metadataState() == ItemAuditPayload.MetadataState.UNAVAILABLE)
+                .isPresent();
+        parts.add(notSaved && nameKnown(item.realName())
+                ? item.withDetailsHover(AuditResultsComponentRenderer.DETAILS_NOT_SAVED_HOVER) : item);
         if (usedWithoutLoss(record)) parts.add(new RowPart.Note(NONE_TAKEN_NOTE));
     }
 
     /** A use whose measured count is zero (creative, Infinity): the item was used and the player lost none of it. */
     private static boolean usedWithoutLoss(AuditRecord record) {
-        if (record.action() != AuditAction.ITEM_USE || !(record.evidence() instanceof AuditEvidence.Item item)) {
-            return false;
-        }
-        ItemAuditPayloadCodec.DecodeResult decoded = ItemAuditPayloadCodec.decode(item.encodedPayload());
-        return decoded.successful() && decoded.payload().quantity() == 0;
+        return record.action() == AuditAction.ITEM_USE
+                && itemPayload(record).filter(payload -> payload.quantity() == 0).isPresent();
+    }
+
+    private static Optional<ItemAuditPayload> itemPayload(AuditRecord record) {
+        if (!(record.evidence() instanceof AuditEvidence.Item item)) return Optional.empty();
+        return Optional.ofNullable(ItemAuditPayloadCodec.decode(item.encodedPayload()).payload());
     }
 
     private void accessParts(AuditRecord record, AuditEvidence.ContainerAccess access, List<RowPart> parts) {
@@ -333,9 +352,7 @@ public final class AuditEntryPresenter {
             if (capturedName != null) {
                 parts.add(thing(capturedName, itemId, RowPart.Role.OBJECT));
             } else {
-                parts.add(new RowPart.Thing(DisplayNameResolver.itemDisplayName(itemId), null, itemId,
-                        RowPart.Role.OBJECT));
-                parts.add(new RowPart.Note(metadataFidelitySuffix(decoded.payload())));
+                unreadItemParts(decoded.payload(), itemId, parts);
             }
             // Graves design r6, 1.9: a grave row says whose grave it was instead of the container (as the flat detail).
             graveText = graves.transfer(decoded.payload().providerId(), decoded.payload().shownCause(),
@@ -363,6 +380,50 @@ public final class AuditEntryPresenter {
         if (unverifiedStore) parts.add(new RowPart.Note(AuditActionPresentationCatalog.STORE_NOT_VERIFIED_SUFFIX));
         if (loss && actions.inventoryFullLoss(record)) parts.add(new RowPart.Note(INVENTORY_FULL_NOTE));
         if (trash) parts.add(new RowPart.Note(TRASH_NOTE));
+    }
+
+    /**
+     * A moved item whose stored details give no name: the row has none, or they can't be rebuilt here (its mod is gone
+     * or changed). It is named by the name stored beside the details (every version 3 row), else by the game's name for
+     * its ID. A known name stands alone on the line (Owner 12-24); its hover says that the details weren't saved, and
+     * only when they weren't. An old row stored details without a name, and only they could tell whether the item was
+     * renamed: its hover says that they can't be read. The note stays where the name isn't known.
+     */
+    private static void unreadItemParts(ContainerTransferPayload payload, String itemId, List<RowPart> parts) {
+        ItemDetails details = payload.details();
+        boolean nameStored = details != null && details.identity().realName() != null;
+        RowPart.Thing item = nameStored
+                ? storedItem(details.identity(), itemId)
+                : new RowPart.Thing(DisplayNameResolver.itemDisplayName(itemId), null, itemId, RowPart.Role.OBJECT);
+        boolean detailsStored = details != null
+                ? details.state() == ItemDetails.State.CAPTURED || details.state() == ItemDetails.State.UNREADABLE
+                : payload.metadataState() == ContainerTransferPayload.MetadataState.CAPTURED;
+        if (!nameKnown(item.realName())) {
+            parts.add(item);
+            parts.add(new RowPart.Note(metadataFidelitySuffix(payload)));
+        } else {
+            parts.add(detailsStored && nameStored ? item : item.withDetailsHover(detailsStored
+                    ? AuditResultsComponentRenderer.DETAILS_UNREADABLE_HOVER
+                    : AuditResultsComponentRenderer.DETAILS_NOT_SAVED_HOVER));
+        }
+    }
+
+    /** The stored name and rename; a rename that couldn't be read is said as DisplayNameResolver says it. */
+    private static RowPart.Thing storedItem(ItemDetails.Identity identity, String itemId) {
+        DisplayNameResolver.RenameState rename = identity.rename();
+        String custom = rename.kind() == DisplayNameResolver.RenameState.Kind.TEXT ? rename.text() : null;
+        String unread = switch (rename.kind()) {
+            case NONE -> "";
+            case TEXT -> custom.isEmpty() ? " (renamed \"\")" : "";
+            case UNREADABLE -> " (renamed, name unreadable)";
+            case CHECK_FAILED -> " (rename check failed)";
+        };
+        return new RowPart.Thing(identity.realName() + unread, custom, itemId, RowPart.Role.OBJECT);
+    }
+
+    /** Whether an item's real name says what it is: not the marked "Unresolved item (id)", and not a bare key. */
+    private static boolean nameKnown(String realName) {
+        return !realName.startsWith(UNRESOLVED_ITEM) && !RAW_NAME_KEY.matcher(realName).matches();
     }
 
     private static void entityParts(AuditRecord record, AuditEvidence.Entity evidence, List<RowPart> parts) {
@@ -439,7 +500,7 @@ public final class AuditEntryPresenter {
                 parts.add(new RowPart.Name(projection.lastHitByPresentation()));
             }
         }
-        weaponParts(projection.weapon(), parts);
+        weaponParts(projection.weapon(), evidence, parts);
     }
 
     private static void ownerParts(EntityEventPayloadCodec.PresentationProjection projection, List<RowPart> parts) {
@@ -464,12 +525,29 @@ public final class AuditEntryPresenter {
 
     /**
      * " with Diamond Sword" (the mock's form), or " holding Diamond Sword" for a held-item weapon (Owner K2, as the
-     * flat detail); the weapon's plain name with no count (the Owner's name rule, 11-22), its ID on hover.
+     * flat detail); the weapon's plain name with no count (the Owner's name rule, 11-22), its ID on hover. As with a
+     * moved item, a known name carries no note (Owner 12-24): the hover says that the weapon's details weren't saved,
+     * and only when they weren't, or that its saved details can't be read when they are stored without a name. A weapon
+     * that wasn't recorded or has no known name keeps its note.
      */
-    private static void weaponParts(EntityEventPayloadCodec.WeaponPresentation weapon, List<RowPart> parts) {
+    private static void weaponParts(EntityEventPayloadCodec.WeaponPresentation weapon, AuditEvidence.Entity evidence,
+            List<RowPart> parts) {
         if (weapon == null) return;
         parts.add(new RowPart.Joiner(weapon.held() ? " holding " : " with "));
-        parts.add(thing(weapon.presentationIdentity(), weapon.technicalIdentity(), RowPart.Role.WEAPON));
+        RowPart.Thing named = thing(weapon.presentationIdentity(), weapon.technicalIdentity(), RowPart.Role.WEAPON);
+        if (weapon.metadataStatus() != EntityEventPayloadCodec.WeaponMetadataStatus.CAPTURED
+                && weapon.recorded() && nameKnown(named.realName())) {
+            CompoundTag damage = EntityEventPayloadCodec.decode(evidence.encodedPayload()).tag().getCompound(DAMAGE);
+            boolean detailsStored = damage.contains(WEAPON, Tag.TAG_COMPOUND)
+                    && !damage.getBoolean(WEAPON_DETAILS_UNAVAILABLE)
+                    && !damage.getCompound(WEAPON).getBoolean(EventTrailTextBounds.METADATA_UNAVAILABLE_KEY);
+            boolean nameStored = damage.contains(WEAPON_NAME, Tag.TAG_STRING);
+            parts.add(detailsStored && nameStored ? named : named.withDetailsHover(detailsStored
+                    ? AuditResultsComponentRenderer.DETAILS_UNREADABLE_HOVER
+                    : AuditResultsComponentRenderer.DETAILS_NOT_SAVED_HOVER));
+            return;
+        }
+        parts.add(named);
         switch (weapon.metadataStatus()) {
             case CAPTURED -> { }
             case UNAVAILABLE -> parts.add(new RowPart.Note(" (metadata unavailable)"));
@@ -598,16 +676,20 @@ public final class AuditEntryPresenter {
                 && payload.quantity() == transfer.quantity();
     }
 
+    /**
+     * The name the stored details give, or null. A version 3 row's details are read as the stored tree: the text form
+     * of some items' details (Draconic Evolution's tools: a list of mixed kinds prints an empty key) can't be read back.
+     */
     private String capturedItemName(ContainerTransferPayload payload) {
         if (payload.metadataState() != ContainerTransferPayload.MetadataState.CAPTURED) {
             return null;
         }
         try {
-            AuditSnbtParser.ParseResult parsed =
-                    AuditSnbtParser.parsePayload(payload.metadataSnbt(), 0);
-            if (!parsed.successful()) return null;
-            EventTrailNbtUtil.StackDecodeResult decoded =
-                    stackDecoder.apply(parsed.tag());
+            CompoundTag stored = payload.details() != null
+                    ? payload.details().details()
+                    : AuditSnbtParser.parsePayload(payload.metadataSnbt(), 0).tag();
+            if (stored == null) return null;
+            EventTrailNbtUtil.StackDecodeResult decoded = stackDecoder.apply(stored);
             if (decoded.metadataUnavailable() || decoded.stack().isEmpty()) return null;
             return DisplayNameResolver.stackDisplayName(decoded.stack());
         } catch (RuntimeException | LinkageError | StackOverflowError ignored) {

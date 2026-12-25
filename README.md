@@ -54,8 +54,9 @@ client it stays off and does nothing. Other Minecraft versions and loaders are f
 3. Start the server once. EventTrail creates its configuration file, `config/eventtrail-server.properties`, and, with
    the default SQLite database, `world/eventtrail/eventtrail.db`. The log shows which permission source EventTrail
    uses.
-4. To keep SQLite, nothing else is needed. To use MySQL or PostgreSQL instead, stop the server, follow
-   [Database setup](#database-setup), and start it again.
+4. To keep SQLite, nothing else is needed, as long as the world folder is on a disk that EventTrail can use (see
+   [SQLite](#sqlite)). To use MySQL or PostgreSQL instead, stop the server, follow [Database setup](#database-setup),
+   and start it again.
 5. Review the permissions below before you give staff access, then run `/eventtrail status` to check that
    EventTrail is recording.
 
@@ -87,10 +88,9 @@ particular:
   are still recorded, including a death from `/damage` (a player named with `by` is not credited with the kill)
   and a death that happens later from something a command set off, such as a summoned creeper's blast or `/tp` into
   lava.
-- What `/give` cannot fit into the inventory is dropped at the player's feet for that player alone, and picking it up
-  is not recorded. It is recorded as an ordinary pickup if the server restarts first, if that spot's chunk unloads
-  first, or if the item goes through a portal first. If it merges on the ground with other items meant only for that
-  player, the merged pile is recorded, or left out, as a whole.
+- What `/give` cannot fit into the inventory is dropped at the player's feet for that player alone, and picking it up is
+  not recorded, not even after a restart. If it merges on the ground with items that did not come from a command,
+  picking up the pile is recorded as a whole, the command's part included.
 
 Some things that follow a command are still recorded as a player's action. When a command closes a player's open
 screen, or kills the player while a screen is open, the items that fall out of that screen are recorded as that
@@ -156,17 +156,19 @@ so run a shrink from the server console to see its measurement before you confir
 - A purge deletes records only. The names EventTrail keeps once (players and their names, worlds, block states, and
   the item, block and entity names that lookups search) stay in the database after a purge. This version does not
   remove them.
-- Deleting records does not make the database file or table smaller. `/eventtrail purge shrink` gives that space back
-  (SQLite `VACUUM`, MySQL `OPTIMIZE TABLE`, PostgreSQL `VACUUM FULL`). It shows the size now and what the shrink
-  needs, then waits for `/eventtrail purge shrink confirm`. On SQLite it refuses to start without enough free disk
-  space next to the database file and enough free memory. For MySQL and PostgreSQL, EventTrail cannot see the
-  database server's disk, so it tells you how much free space the database server needs and waits for
-  `/eventtrail purge shrink confirm-space` after you have checked it. The shrink also refuses to start while the disk
-  spool is off.
-- While a shrink runs, new records wait in EventTrail's disk spool and are written afterwards. On SQLite and
-  PostgreSQL, lookups wait until it ends; PostgreSQL locks the table for the whole shrink, and MySQL locks it briefly
-  at the start and the end. When several servers share one MySQL or PostgreSQL database, the shrink affects them all.
-  Run it when the server is quiet, and back up first.
+- Deleting records does not make a MySQL or PostgreSQL database smaller by itself. With SQLite, EventTrail gives back
+  part of the free space on its own after a large clean-up, in small steps while nobody is online (not on Linux with an
+  ARM processor). `/eventtrail purge shrink` gives back all of it (SQLite `VACUUM`, MySQL `OPTIMIZE TABLE`, PostgreSQL
+  `VACUUM FULL`). It shows the size now and what the shrink needs, then waits for `/eventtrail purge shrink confirm`. On
+  SQLite it refuses to start without enough free disk space next to the database file and enough free memory. For MySQL
+  and PostgreSQL, EventTrail cannot see the database server's disk, so it tells you how much free space the database
+  server needs and waits for `/eventtrail purge shrink confirm-space` after you have checked it. The shrink also refuses
+  to start while the disk spool is off.
+- While a shrink runs, new records wait in EventTrail's disk spool and are written afterwards. On SQLite and PostgreSQL,
+  a lookup may have to wait. After about 30 seconds (with the default settings), the lookup gives up without results,
+  usually with the message that the search did not finish; search again when the shrink is done. PostgreSQL locks the
+  table for the whole shrink, and MySQL locks it briefly at the start and the end. When several servers share one MySQL
+  or PostgreSQL database, the shrink affects them all. Run it when the server is quiet, and back up first.
 - Purge and shrink write no EventTrail records of their own; each one writes lines to the server log naming who ran
   it.
 
@@ -191,21 +193,27 @@ at loading for a crossbow. When nothing was taken, as in creative or with Infini
 
 Deposits and withdrawals are shown as **added** and **took** rows, for example "added 7× Diamond to Chest" and "took 7× Diamond from Chest".
 
-`block:` matches the block of break, place and explosion rows, and a name in quotes also matches the container of
-open, close, deposit and withdrawal rows by the name it was logged with. `item:` matches the item of drop, pickup, use,
-deposit and withdrawal rows and the weapon of a kill or death. `entity:` matches the victim, the killer or the "via"
-entity of kill and death rows. Each takes one value or a comma list:
+`block:` finds only blocks: broken, placed, blown up, and containers that were opened or closed. A name in quotes also
+finds what was taken from or added to a container with that name; an ID doesn't. `item:` finds everything with that ID:
+what was taken, added, dropped, picked up or used, the weapon of a kill or death, and the item as a block: broken,
+placed, blown up, opened or closed. It works when the block has another ID, too: `item:minecraft:redstone` also finds
+placed redstone. `entity:` matches the victim, the killer or the "via" entity of kill and death rows. Each takes one
+value or a comma list:
 
-- an ID without quotes is exact: `minecraft:oak_log` is that ID only, and `oak_log` is that ID in any mod, so it
-  never finds `minecraft:stripped_oak_log`;
-- a name in `"..."` or `'...'` is the whole name, ignoring case: the thing's normal name or the name it was logged
-  with, custom names included, so `item:"Diamond"` also finds dirt renamed "Diamond"; on deposit, withdrawal, kill
-  and death rows a quoted name matches the item's normal name only, not an anvil name;
-- `*` is the only wildcard, in IDs and names: `block:*_log`, `item:"diamond*"`.
+- an ID without quotes is exact: `minecraft:oak_log` is that ID only (with `item:`, also the block it places), and
+  `oak_log` is that ID in any mod, so it never finds `minecraft:stripped_oak_log`;
+- a name in `"..."` or `'...'` is the whole name, ignoring case: the thing's normal name or the name it was logged with,
+  custom names included, so `item:"Diamond"` also finds dirt renamed "Diamond"; with `item:`, on deposit, withdrawal,
+  kill and death rows and for blocks, a quoted name matches the normal name only, not a custom name; for a renamed
+  container use `block:` with the name in quotes;
+- `*` is the only wildcard, in IDs and names: `block:*_log`, `item:"diamond*"`. If a value stands for too many blocks or
+  names, EventTrail asks you to narrow it.
 
-`mod:` takes mod IDs (lowercase, as the mod names itself, with `minecraft` for the game) and matches an entry when
-any block, item or entity it names is from that mod; entries of a removed mod still match. Tab lists the installed
-mod IDs. `name:` was removed; use `block:`, `item:` or `entity:` with the name in quotes.
+`mod:` takes mod IDs (as the mod names itself, with `minecraft` for the game; capitals don't matter) and finds
+everything from that mod, also its containers when somebody opened or closed them. An item that was taken or added is
+found by the item's own mod, not by the container's. Entries of a removed mod still match. Tab lists the installed mod
+IDs. Behind `block:`, `item:` and `entity:`, the chat suggests IDs while you type: `item:crusher` also suggests
+`mekanism:crusher`. `name:` was removed; use `block:`, `item:` or `entity:` with the name in quotes.
 
 ```text
 /eventtrail lookup radius:50 time:2h
@@ -217,8 +225,10 @@ mod IDs. `name:` was removed; use `block:`, `item:` or `entity:` with the name i
 /eventtrail lookup global time:1h action:container_deposit,container_withdrawal
 ```
 
-Coordinates in lookup and inspect results can be clicked to teleport, for players with `command.eventtrail.teleport`; other players see no link. The link
-is short-lived and bound to the player who received it.
+Coordinates in lookup and inspect results can be clicked to teleport, for players with `command.eventtrail.teleport`;
+other players see no link. The teleport tries the exact spot first, then the top of the block there, then the nearest
+safe spot within 8 blocks, and says so if it took a nearby spot. The link is short-lived and bound to the player who
+received it.
 
 ## Permissions
 
@@ -266,12 +276,9 @@ A value set in LuckPerms or FTB Ranks decides exactly as before. With LuckPerms,
 chosen source is not installed, or the value is not known, EventTrail uses the operator check and logs a warning; it
 never falls back to another permission mod on its own. A change applies after a restart.
 
-The server console and RCON are always allowed. Command blocks, functions, fake players and other non-player sources
-are denied. At start-up EventTrail logs one line naming the permission source and what chose it, for example:
-
-```text
-EventTrail permissions: LuckPerms (unset nodes are denied), chosen by auto
-```
+The server console and RCON are always allowed. Command blocks, functions, fake players and other non-player sources are
+denied. At start-up EventTrail logs one line naming the permission source and what chose it. With LuckPerms it begins
+with `EventTrail permissions: LuckPerms`.
 
 FTB Ranks also gates commands by itself, under names built from the command path (such as `command.eventtrail` and
 `command.eventtrail.lookup`). A value an FTB Ranks rank sets on such a name, or on a parent name, allows or denies
@@ -298,12 +305,17 @@ and the server log say why. Changing `database.backend` does not copy old record
 
 Restart the server after restoring or replacing its database (for example from a backup). While it runs, EventTrail
 remembers some of the numbers its tables use, and it reads them again from the database only when it starts or
-reconnects. If several servers share the database, read [Moving a shared database](#moving-a-shared-database) first.
+reconnects. Always restore the whole backup, never single tables. Otherwise, entries can name the wrong player, and new
+ones can be lost. If several servers share the database, read [Moving a shared database](#moving-a-shared-database)
+first.
 
 A database made by an earlier EventTrail build must be recreated: this build stores records in a new format and does
 not convert old ones. At start EventTrail refuses such a database, says why in the server log and stays off. Stop the
 server, keep the old database as a backup, and start EventTrail with a new, empty database (for SQLite, move the
 `world/eventtrail` folder away; for MySQL or PostgreSQL, create a new empty database as below).
+
+Until the full release, a database made with an alpha version may have to be reset. You then start EventTrail with a
+new, empty one, and the old entries aren't copied over.
 
 A name longer than its database column (a dimension id over 512 characters, for example) is still recorded, as long as
 the whole entry stays within EventTrail's limit for one entry (256 KiB; a larger entry is refused as before): it is
@@ -317,6 +329,15 @@ Nothing to set up. The database is `world/eventtrail/eventtrail.db` under the se
 folder's name). Keep it on a local disk, used by EventTrail only. Do not delete its `-wal`, `-shm` or `-journal` files
 or the `eventtrail.db.eventtrail.lock` file. To back it up, stop the server and copy the whole `world/eventtrail`
 folder.
+
+The world folder has to be on a disk that EventTrail can use: on Windows a drive in the computer itself, formatted with
+NTFS; on Linux with a 64-bit Intel, AMD or ARM processor ext4, XFS, Btrfs or ZFS, with a UTF-8 language setting such as
+`LC_ALL=C.UTF-8`. In Docker, use a volume or, with Docker on Linux, a folder of the host that's on such a disk. On Linux
+older than 5.8, use MySQL or PostgreSQL. SQLite on an ARM processor is new and had not been tried on a real machine when
+this was written: after the first start, break a block and check that a lookup finds it. Where SQLite can't be used,
+EventTrail starts without recording and says `AUDIT LOGGING DISABLED` in the server log. MySQL and PostgreSQL work on
+such a server, too, but the disk spool may stay off there: if the database can't be reached for longer, entries are
+lost.
 
 `database.sqlite.synchronous` is `FULL` by default. `NORMAL` is faster but can lose the newest records after a power
 cut or operating system crash. No other value is accepted.
@@ -379,28 +400,36 @@ cut or operating system crash. No other value is accepted.
 - `database.serverId` is required: a short name for this Minecraft server, up to 64 characters, such as `survival`.
   When several Minecraft servers share one database, give each a different `database.serverId`, or their records
   mix. Do not change it later: records saved under the old name are no longer shown.
+- Connect EventTrail to PostgreSQL directly, not through a connection pooler such as PgBouncer. Otherwise the same
+  entries can be saved twice.
 - `host` is a host name, an IPv4 address or an IPv6 address, with no port or slashes; the port goes in `port`.
-- The settings file treats a backslash as special: write `\\` for each `\` in a password.
+- The settings file treats a backslash as special: write `\\` for each `\`, in a password and in a path such as
+  `sslCaFile`. In a path you can also write `/` instead of `\`.
 - TLS: set `database.mysql.ssl=true` or `database.postgresql.ssl=true` to encrypt the connection. Do this whenever the
-  database runs on another machine. With TLS on, EventTrail checks the database server's certificate and host name,
-  and refuses to connect if they do not match; it never falls back to an unencrypted connection. MySQL also needs
-  `database.mysql.sslCaFile`, the certificate (PEM file) of the authority that signed the server's certificate.
-  For PostgreSQL, set the same in `database.postgresql.sslCaFile` too. Without it, the PostgreSQL driver looks for
-  its own default file (`.postgresql/root.crt` in the home folder of the user that runs the server, or
-  `postgresql\root.crt` under `%APPDATA%` on Windows), not the system's trusted certificates, and the connection
-  fails if that file is missing or does not match. The PostgreSQL server certificate must also list the host name or
-  address you connect to as a subject alternative name. A relative path is read from the `config` folder. Set
-  `sslCaFile` only when `ssl=true`.
-- `database.poolSize` (10, from 1 to 50) is the most connections EventTrail opens;
-  `database.connectionTimeoutMs` (10000) is how long it waits for a connection; `database.queryTimeoutSeconds` (30)
-  is how long a query may run.
+  database runs on another machine. With TLS on, EventTrail checks the database server's certificate and host name, and
+  refuses to connect if they do not match; it does not fall back to an unencrypted connection. There's one exception on
+  PostgreSQL: when a request to the database is stopped, for example a search at its time limit, the short message that
+  stops it isn't encrypted. It holds no password and no entries. MySQL also needs `database.mysql.sslCaFile`, the
+  certificate (PEM file) of the authority that signed the server's certificate. For PostgreSQL, set the same in
+  `database.postgresql.sslCaFile` too. Without it, the PostgreSQL driver looks for its own default file
+  (`.postgresql/root.crt` in the home folder of the user that runs the server, or `postgresql\root.crt` under
+  `%APPDATA%` on Windows), not the system's trusted certificates, and the connection fails if that file is missing or
+  does not match. The PostgreSQL server certificate must also list the host name or address you connect to as a subject
+  alternative name. A relative path is read from the `config` folder. Set `sslCaFile` only when `ssl=true`. On
+  PostgreSQL, EventTrail does not notice in some cases that a certificate has expired: when the CA has expired, or when
+  the expired certificate itself is in the file you set as `sslCaFile`. Renew them in time. After the start, run
+  `/eventtrail status`: it has to say `TLS: Active; certificate and hostname verified`. If the name of the `ssl` setting
+  is misspelled, it counts as not set: TLS stays off, or, with an `sslCaFile`, the server does not start.
+- `database.poolSize` (10, from 1 to 50) is the most connections EventTrail opens; `database.connectionTimeoutMs`
+  (10000) is how long it waits for a connection; `database.queryTimeoutSeconds` (30) is how long a single database query
+  may run. A lookup can need several, so it can take longer than that.
 
 ### Moving a shared database
 
 **Stop every server before you move a shared database.** If several servers share one MySQL or PostgreSQL database, stop
 all of them before you move or replace it. If one keeps running while the old database can still be reached, it can save
-new entries in the new database under the wrong player, block, world or server. For example, Alex breaks a stone, and the
-log says "Bea broke Stone".
+new entries in the new database under the wrong player, block, world or server. For example, Alex breaks a stone, and
+the log says "Bea broke Stone". In that time, a lookup on that server can also show another server's entries.
 
 It ends when you restart that server and it can only reach the new database.
 
@@ -414,9 +443,13 @@ Entries saved in the new database during that time stay wrong; EventTrail can't 
 whether it's one of them, so don't rely on any entry from that time. Entries from before the move and after the restart
 aren't affected.
 
-If a server still had entries waiting on its own disk when you moved the database, it puts them aside at the next start.
-They're saved only if the server reaches the old database again, and they're deleted once they're older than
-`retention.days`.
+If a server still had entries waiting on its own disk when you moved the database, what happens to them depends on the
+new one. If it's a full copy of the old database, made while every server that uses it was stopped, they're saved as
+usual. If it's a new, empty database, the server puts them aside at the next start. Then they're saved only if the
+server reaches the old database again, and they're deleted once they're older than `retention.days`.
+
+Make the copy only after you've stopped every server that uses the database. A copy made while one of them still runs
+can miss entries.
 
 SQLite isn't affected.
 
@@ -433,11 +466,14 @@ database when the server stops abruptly can be lost.
 
 ### When recording stops
 
-The console message `AUDIT LOGGING DISABLED - [CODE]` means EventTrail is not recording new events, and events
-missed meanwhile are not filled in later. Run `/eventtrail status` for the reason and the safe next step. Keep the
-code and the whole database, files included, before you change anything; do not create an empty database in its
-place or switch backends to get past it. Recording is back only when EventTrail says so and `/eventtrail status`
-confirms it.
+The console message `AUDIT LOGGING DISABLED - [CODE]` means EventTrail is not recording new events, and events missed
+meanwhile are not filled in later. Run `/eventtrail status` for the reason and the safe next step. Keep the code and the
+whole database, files included, before you change anything; do not create an empty database in its place or switch
+backends to get past it, unless the server log tells you to start EventTrail with a new, empty database (see
+[Database setup](#database-setup)), or the code is `SQLITE_VERIFICATION_UNAVAILABLE` and SQLite can't be used on this
+server (see [SQLite](#sqlite)). After you've fixed the cause, restart the Minecraft server. EventTrail doesn't start
+recording again by itself. Recording is back when `/eventtrail status` says `Recording: Available for new events`, or
+`DEGRADED / BUFFERING` while entries wait for a slow database.
 
 Players who hold `command.eventtrail.status` also get this alert in game. Under the operator check that means
 operators of level 3 or higher (`permissions.operatorLevel`): operators below that level no longer get the in-game
@@ -457,7 +493,8 @@ forever. A `true`/`false` setting with another value uses the default and logs a
 Some wrong settings stop the whole server from starting, not only EventTrail; the error in the server log says
 what is wrong:
 
-- a settings file that cannot be read or written back, or that holds a broken `\u` escape;
+- a settings file that cannot be read or written back, that is a link, that is larger than 1 MiB, or that holds a broken
+  `\u` escape;
 - an unknown `database.backend` or `database.sqlite.synchronous` value;
 - a `retention.days` value that is not a whole number EventTrail can read (for example `365d`, `1 year` or
   `99999999999`); the error names the bad value, and your file is left unchanged;
@@ -473,14 +510,18 @@ Check the server log after you change settings.
 
 Main settings:
 
-- `retention.days` (90; 0 turns off clean-up of old entries). Old entries are deleted automatically in the
-  background, quickly when no players are online and gently when they are; deleting them does not shrink the
-  database file (see [Purge and shrink](#purge-and-shrink)). If the server clock looks wrong, automatic clean-up
-  pauses until a `/eventtrail purge` run from the server console or RCON finishes, even one that deletes nothing, or
-  the server restarts, so fix the server clock before any purge or restart; waiting entries put aside in
-  `eventtrail/spool/` (for another database or `database.serverId`, or because their file was damaged) are deleted at
-  a start once they are older than `retention.days`. If EventTrail cannot read how old such a set is, it keeps the
-  whole set and looks again at every start, so with a lasting read fault the set stays for good;
+- `retention.days` (90; 0 turns off clean-up of old entries). Old entries are deleted automatically in the background,
+  quickly when no players are online and gently when they are; deleting them does not make a MySQL or PostgreSQL
+  database smaller, and with SQLite EventTrail gives back only part of the free space on its own (see
+  [Purge and shrink](#purge-and-shrink)). Clean-up goes by the server's clock. If the clock is some days ahead when the
+  server starts, records are deleted that many days too early, without a warning. The clock looks wrong to EventTrail
+  when it is ahead by about `retention.days` or more at the start, or jumps ahead by more than a day while the server
+  runs. If the server clock looks wrong, automatic clean-up pauses until a `/eventtrail purge` run from the server
+  console or RCON finishes, even one that deletes nothing, or the server restarts, so fix the server clock before any
+  purge or restart; waiting entries put aside in `eventtrail/spool/` (for another database or `database.serverId`, or
+  because their file was damaged) are deleted at a start once they are older than `retention.days`. If EventTrail cannot
+  read how old such a set is, it keeps the whole set and looks again at every start, so with a lasting read fault the
+  set stays for good;
 - `lookup.maxRadiusBlocks` (500);
 - `lookup.maxDaysWithoutExtendedPermission` (0: no limit);
 - `inspect.pageSize` (5);
@@ -500,7 +541,7 @@ without removing them.
 
 ## Building from source
 
-You need a Java 21 JDK. The Gradle wrapper in this repository downloads Gradle itself.
+You need a Java 21 JDK, installed before you start. The Gradle wrapper in this repository downloads Gradle itself.
 
 Windows:
 

@@ -56,6 +56,7 @@ import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -223,6 +224,8 @@ public final class PlayerActionScopes {
         QuarkHarvestClick quarkHarvestClick;
         PlayerActionScopeFrame.Key quarkReset;
         InteractionHand useOnHand;
+        /** The one gap for items that AE2 Wireless Terminals' Restock may have given in this click is counted. */
+        boolean restockGap;
         UseOnContext quarkPlantingContext;
         QuarkSeedPouchPlantingActions quarkPlanting;
         long frameActionCommandCount;
@@ -3847,6 +3850,9 @@ public final class PlayerActionScopes {
         if (packed == null && (vanished.isEmpty() || gains.isEmpty())) return List.of();
         if (!withdrawalsEnabled()) return List.of();
         List<PlayerActionScopeGains.Grant> grants = PlayerActionScopeGains.allocate(vanished, gains);
+        if (RestockSwitch.installed() && filledUp(open, grants.stream().map(PlayerActionScopeGains.Grant::sample).toList())) {
+            grants = List.of();
+        }
         int countedInTheBag = grants.size();
         if (packed != null) {
             grants = new ArrayList<>(grants);
@@ -3889,6 +3895,20 @@ public final class PlayerActionScopes {
      */
     private static boolean giftPossible(Open open, Set<InventoryItemIdentity> unexplained, ItemStack taken) {
         return open.player.isCreative() || commandRan(open) || unexplained.contains(InventoryItemIdentity.of(taken));
+    }
+
+    /**
+     * Whether the ME network may have given a part of {@code written}, items that only the inventory says came in. Then the
+     * click writes no row of them, and one gap. The rows of its blocks stay.
+     */
+    private static boolean filledUp(Open open, List<ItemStack> written) {
+        if (written.isEmpty() || open.useOnHand == null) return false;
+        int hand = open.useOnHand == InteractionHand.OFF_HAND ? Inventory.SLOT_OFFHAND : open.player.getInventory().selected;
+        if (!RestockSwitch.mayHaveFilled(open.player, open.inventoryBefore.get(hand),
+                held -> written.stream().anyMatch(stack -> stack.is(held)))) return false;
+        if (!open.restockGap) UniversalContainerTracker.reportUnattributableAction(null, "Items came in a click with Restock on");
+        open.restockGap = true;
+        return true;
     }
 
     private static boolean commandRan(Open open) {
@@ -3978,6 +3998,8 @@ public final class PlayerActionScopes {
         List<PlayerActionScopePickups.Credit> credits = PlayerActionScopePickups.allocate(
                 open.taken, left, () -> plan == null ? List.of() : targets(open, plan),
                 () -> UniversalContainerTracker.reportUnattributableAction(null, "a pick-up that one of several blocks gave"));
+        if (RestockSwitch.installed()
+                && filledUp(open, credits.stream().map(PlayerActionScopePickups.Credit::sample).toList())) return List.of();
         if ((commandRan(open) || open.frame.kind == PlayerActionScopeRules.Kind.USE_ON && !quarkPackingWithoutCommand(open))
                 && credits.stream().anyMatch(PlayerActionScopePickups.Credit::fromBlock)) {
             // Only the inventory says how much of a block's drops reached it, and the command may have given some.

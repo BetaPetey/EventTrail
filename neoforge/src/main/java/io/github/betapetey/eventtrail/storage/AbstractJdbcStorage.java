@@ -7741,7 +7741,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                                 }
                                 if (matches && thingCheck != null) {
                                     matches = thingCheck.matchesRow(payloadCodec, stored.get(actionColumn),
-                                            stored.get(subjectColumn), stored.get(payloadColumn));
+                                            stored.get(subjectColumn), stored.get(payloadColumn),
+                                            query.itemBlocks());
                                 }
                                 if (matches) scan.match(id);
                             }
@@ -7956,7 +7957,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         int baseLength = where.length();
 
         if (query.world() != null) {
-            where.append(" AND ");
+            where.append(checksWorldPerRow(query) ? " AND +" : " AND ");
             appendWorldRef(where, params, query.world());
         }
 
@@ -8049,7 +8050,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 String outer = where.toString();
                 List<Object> outerParams = List.copyOf(params);
                 boolean otherFilters = outer.length() != baseLength;
-                families = keyedFamilies(things, resolved);
+                families = keyedFamilies(things, query.itemBlocks(), !actionSelection.restricted()
+                        || actionSelection.actions().contains(AuditAction.CONTAINER_ACCESS), resolved);
                 for (KeyedFamily family : families) appendKeyedFamily(where, params, query, family);
                 if (javaChecked.isEmpty() && nameCheck == null) {
                     // SQL alone decides: a marker probe first, then an exact COUNT and the page.
@@ -8060,7 +8062,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 // Otherwise a text or name filter is checked in Java anyway: the keys only narrow the candidates
                 // and ThingFilters.matchesRow decides each one, after the other Java checks, exactly as before.
             } else {
-                appendThingPredicate(where, params, things);
+                appendThingPredicate(where, params, things, query.itemBlocks());
             }
         }
         return new WhereParts(where.toString(), params,
@@ -8069,6 +8071,18 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     }
 
     // ------------------------------------------------------------------ searchable-name keys: reading
+
+    /**
+     * SQLite only, for {@code block:} and {@code item:} on the stored keys without a radius: the world is then a check
+     * on each found row ({@code +lg.world_ref}, which SQLite never looks up in an index). Without it SQLite reads every
+     * entry of that world in the time window instead of the keys and the opened entries. A radius needs the index of
+     * world and position. MySQL and PostgreSQL choose by their own statistics.
+     */
+    private boolean checksWorldPerRow(AdvancedQuery query) {
+        ThingFilters things = query.things();
+        return !usesServerIdColumn() && (query.center() == null || query.radius() <= 0)
+                && (!things.blocks().isEmpty() || !things.items().isEmpty()) && keyedThingPath(things);
+    }
 
     /**
      * Test switch (name-column design 6 item 3): when set, every {@code block:}, {@code item:} and {@code entity:}
@@ -8094,29 +8108,58 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     /**
      * One family's filter on the keys: its values' key terms and its marker keys, and (ids design C) its ids on the
      * names dictionary once the lookup read them ({@code resolved}; null before, when the dictionary subquery is used).
+     * {@code opened}: the IDs that also find opened and closed rows, which have no ID key ({@link LookupThings}).
      */
     record KeyedFamily(ThingKeys.Family family, List<String> equalKeys, List<ThingFilter.KeyRange> ranges,
-                       List<String> markers, String nameMarker, ResolvedFamily resolved) {
+                       List<String> idMarkers, String nameMarker, LookupThings.OpenedIds opened,
+                       ResolvedFamily resolved) {
         /** True when this family is bound as name id values rather than as the dictionary subquery. */
         boolean byIds() {
             return resolved != null && resolved.matches() != null;
+        }
+
+        /** The family's marker keys: of its ID parts, and of its name part when a quoted name needs the names. */
+        List<String> markers() {
+            if (nameMarker == null) return idMarkers;
+            List<String> markers = new ArrayList<>(idMarkers);
+            markers.add(nameMarker);
+            return markers;
+        }
+
+        /** True when an opened or closed row can match: an ID is searched, and the block list may hold it. */
+        boolean readsOpened() {
+            return !opened.isEmpty() && (resolved == null || resolved.openedRefs() == null
+                    || !resolved.openedRefs().isEmpty());
         }
     }
 
     /**
      * A keyed family's ids on the names dictionary (ids design C): the ids of its matching keys, and the ids of its
-     * ID marker and of its name marker (null when the dictionary has none, or the family uses no name marker).
-     * {@code matches} is null when more than {@link #NAME_STATEMENT_KEYS} keys match: the family then stays the
-     * dictionary subquery, markers included (the same rows).
+     * ID markers and of its name marker (none, or null, when the dictionary has none, or the family uses no name
+     * marker). {@code matches} is null when more than {@link #NAME_STATEMENT_KEYS} keys match: the family then stays the
+     * dictionary subquery, markers included (the same rows). {@code openedRefs}: the block-list ids of the IDs that also
+     * find opened rows, null when there are more than {@link #NAME_STATEMENT_KEYS} (then a block-list subquery).
      */
-    record ResolvedFamily(List<Long> matches, Long idMarker, Long nameMarker) {
-        /** True when no row can match the family: no matching key and no marker key in the dictionary. */
+    record ResolvedFamily(List<Long> matches, List<Long> idMarkers, Long nameMarker, List<Long> openedRefs) {
+        /** A family with at most one ID marker that finds no opened row. */
+        ResolvedFamily(List<Long> matches, Long idMarker, Long nameMarker) {
+            this(matches, idMarker == null ? List.of() : List.of(idMarker), nameMarker, List.of());
+        }
+
+        /** The first ID marker's id, or null when the dictionary has none. */
+        Long idMarker() {
+            return idMarkers.isEmpty() ? null : idMarkers.getFirst();
+        }
+
+        /** True when no row can match the family: no matching key, no marker key and no opened ID in the lists. */
         boolean matchesNothing() {
-            return matches != null && matches.isEmpty() && idMarker == null && nameMarker == null;
+            return matches != null && matches.isEmpty() && idMarkers.isEmpty() && nameMarker == null
+                    && openedRefs != null && openedRefs.isEmpty();
         }
     }
 
-    private static List<KeyedFamily> keyedFamilies(ThingFilters things,
+    /** {@code openedRows}: false when the search's actions leave out opened and closed rows, which are then not read. */
+    private static List<KeyedFamily> keyedFamilies(ThingFilters things, List<String> itemBlocks, boolean openedRows,
                                                    Map<ThingKeys.Family, ResolvedFamily> resolved) {
         List<KeyedFamily> families = new ArrayList<>(3);
         for (ThingKeys.Family family : ThingKeys.Family.values()) {
@@ -8135,9 +8178,14 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             }
             // dbm-2243: the ID marker always counts; the name marker only when a quoted name needs the names.
             String nameMarker = ThingFilters.hasName(values) ? family.nameMarkerKey() : null;
-            List<String> markers = nameMarker == null ? List.of(family.idMarkerKey())
-                    : List.of(family.idMarkerKey(), nameMarker);
-            families.add(new KeyedFamily(family, List.copyOf(equal), List.copyOf(ranges), markers, nameMarker,
+            List<String> idMarkers = List.of(family.idMarkerKey());
+            if (family == ThingKeys.Family.ITEM) {
+                // Owner 12-24, point 8: item: also reads the block ID keys break, place and explosion rows have.
+                LookupThings.addItemBlockKeys(things, itemBlocks, equal, ranges);
+                idMarkers = List.of(family.idMarkerKey(), ThingKeys.Family.BLOCK.idMarkerKey());
+            }
+            families.add(new KeyedFamily(family, List.copyOf(equal), List.copyOf(ranges), idMarkers, nameMarker,
+                    openedRows ? LookupThings.OpenedIds.of(family, things, itemBlocks) : LookupThings.OpenedIds.NONE,
                     resolved == null ? null : resolved.get(family)));
         }
         return families;
@@ -8149,11 +8197,14 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * its names step committed, so every name id a visible key row holds is found here. Reading a family stops past
      * {@link #NAME_STATEMENT_KEYS} matching keys: that family stays the dictionary subquery.
      *
-     * <p>Own check MINOR-1: the database sends at most {@link #NAME_STATEMENT_KEYS} + 3 rows per family, so a short
-     * glob start never reads every matching name. The decision is unchanged: a family's rows hold at most its two
-     * marker keys (each key is unique per server), so fewer rows than the cap means every row was read, and a full
-     * cap holds at least {@link #NAME_STATEMENT_KEYS} + 1 non-marker keys, which overflows exactly as before.
-     * Package-private for the boundary test.</p>
+     * <p>Own check MINOR-1: the database sends at most {@link #NAME_STATEMENT_KEYS} + 1 rows and one for each of the
+     * family's marker keys, so a short glob start never reads every matching name. The decision is unchanged: a
+     * family's rows hold at most its marker keys (each key is unique per server), so fewer rows than the cap means
+     * every row was read, and a full cap holds at least {@link #NAME_STATEMENT_KEYS} + 1 non-marker keys, which
+     * overflows exactly as before. Package-private for the boundary test.</p>
+     *
+     * <p>A family that also finds opened rows gets those IDs' ids on this server's block list, read the same way
+     * ({@link #readOpenedRefs}): a list entry is committed before any row that uses it, as a name is.</p>
      */
     Map<ThingKeys.Family, ResolvedFamily> resolveKeyedFamilies(Connection connection,
                                                               List<KeyedFamily> families) throws Exception {
@@ -8165,21 +8216,23 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             appendNameServer(sql, params);
             appendNameTerms(sql, params, family, true);
             List<Long> matches = new ArrayList<>();
-            Long[] markerIds = new Long[2];
+            List<Long> idMarkers = new ArrayList<>();
+            Long[] nameMarker = new Long[1];
             boolean[] overflow = new boolean[1];
             try (PreparedStatement select = connection.prepareStatement(sql.toString())) {
                 int readLimitSeconds = lookupReadTimeLimit(select);
-                select.setMaxRows(RESOLVE_ROW_CAP);
+                // The cap counts two marker keys; an ID-only search has one, item: with a quoted name has three.
+                select.setMaxRows(RESOLVE_ROW_CAP - 2 + family.markers().size());
                 bind(select, params);
                 withActiveReadStatement(select, readLimitSeconds, () -> {
                     try (ResultSet rs = select.executeQuery()) {
                         while (rs.next()) {
                             long id = rs.getLong(1);
                             String key = rs.getString(2);
-                            if (family.family().idMarkerKey().equals(key)) {
-                                markerIds[0] = id;
+                            if (family.idMarkers().contains(key)) {
+                                idMarkers.add(id);
                             } else if (family.nameMarker() != null && family.nameMarker().equals(key)) {
-                                markerIds[1] = id;
+                                nameMarker[0] = id;
                             } else if (matches.size() == NAME_STATEMENT_KEYS) {
                                 overflow[0] = true;
                                 break;
@@ -8191,20 +8244,94 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     }
                 });
             }
-            resolved.put(family.family(), overflow[0] ? new ResolvedFamily(null, null, null)
-                    : new ResolvedFamily(List.copyOf(matches), markerIds[0], markerIds[1]));
+            List<Long> openedRefs = family.opened().isEmpty() ? List.of()
+                    : readOpenedRefs(connection, family.opened());
+            resolved.put(family.family(), overflow[0] ? new ResolvedFamily(null, List.of(), null, openedRefs)
+                    : new ResolvedFamily(List.copyOf(matches), List.copyOf(idMarkers), nameMarker[0], openedRefs));
         }
         return resolved;
     }
 
-    /** {@code AND id IN (<the family's possible rows>)}. */
+    /**
+     * This server's block-list ids of the IDs that find opened rows (exact IDs by the list's unique hash), or null when
+     * there are more than {@link #NAME_STATEMENT_KEYS}. None means no row was ever stored with such an ID.
+     */
+    private List<Long> readOpenedRefs(Connection connection, LookupThings.OpenedIds opened) throws Exception {
+        StringBuilder sql = new StringBuilder("SELECT b2.block_ref FROM ").append(listTableName(LogList.BLOCK))
+                .append(" b2 WHERE ");
+        List<Object> params = new ArrayList<>();
+        appendBlockListServer(sql, params);
+        opened.appendTo(sql, params, this, true);
+        try (PreparedStatement select = connection.prepareStatement(sql.toString())) {
+            int readLimitSeconds = lookupReadTimeLimit(select);
+            select.setMaxRows(NAME_STATEMENT_KEYS + 1);
+            LookupThings.ListRead read = new LookupThings.ListRead(select, params);
+            List<Long> refs = withActiveReadStatement(select, readLimitSeconds, read::ids);
+            return refs.size() > NAME_STATEMENT_KEYS ? null : List.copyOf(refs);
+        }
+    }
+
+    /** {@code b2.server_ref = <this server> AND } where the block list has a server column. */
+    private void appendBlockListServer(StringBuilder sql, List<Object> params) {
+        if (!listHasServer(LogList.BLOCK)) return;
+        sql.append("b2.server_ref = ");
+        appendServerRefValue(sql, params);
+        sql.append(" AND ");
+    }
+
+    /**
+     * {@code lg.action_ref = <opened or closed> AND lg.block_ref IN (<the family's opened IDs>)}: the ids bound as
+     * values once resolved, otherwise the block-list subquery of the same IDs. Only for a family that
+     * {@link KeyedFamily#readsOpened}.
+     */
+    private void appendOpenedCondition(StringBuilder sql, List<Object> params, KeyedFamily family) {
+        appendActions(sql, params, List.of(AuditAction.CONTAINER_ACCESS));
+        sql.append(" AND lg.block_ref IN (");
+        List<Long> refs = family.resolved() == null ? null : family.resolved().openedRefs();
+        if (refs != null) {
+            sql.append(placeholders(refs.size()));
+            params.addAll(refs);
+        } else {
+            sql.append("SELECT b2.block_ref FROM ").append(listTableName(LogList.BLOCK)).append(" b2 WHERE ");
+            appendBlockListServer(sql, params);
+            family.opened().appendTo(sql, params, this, false);
+        }
+        sql.append(')');
+    }
+
+    /**
+     * {@code SELECT lg.id FROM <log table> lg WHERE <this server, the time window, the high water, the opened IDs>}: the
+     * opened and closed rows a family finds by ID, read on the index of action and time.
+     */
+    private void appendOpenedSelect(StringBuilder sql, List<Object> params, AdvancedQuery query,
+                                    KeyedFamily family) {
+        sql.append("SELECT lg.id FROM ").append(tableName()).append(" lg WHERE ");
+        appendServerFilter(sql, params, "lg.");
+        sql.append("lg.timestamp >= ? AND lg.timestamp <= ? AND lg.id <= ? AND ");
+        params.add(query.fromTime());
+        params.add(query.throughTime());
+        params.add(query.highWaterId());
+        appendOpenedCondition(sql, params, family);
+    }
+
+    /**
+     * {@code AND id IN (<the family's possible rows>)}, and for a family that also finds opened rows
+     * {@code AND (id IN (<its possible rows>) OR (<opened, by its IDs>))}. The key rows stay a list, never a check on
+     * each row: SQLite then reads the two sides on their own indexes (the keys', and action and time), so a search with
+     * a player reads no other entry of the time window.
+     */
     private void appendKeyedFamily(StringBuilder where, List<Object> params, AdvancedQuery query,
                                    KeyedFamily family) {
-        where.append(" AND id IN (");
+        boolean opened = family.readsOpened();
+        where.append(opened ? " AND (id IN (" : " AND id IN (");
         appendKeySelect(where, params, query, false);
         where.append(" AND ");
         appendFamilyNameIds(where, params, family, true);
         where.append(')');
+        if (!opened) return;
+        where.append(" OR (");
+        appendOpenedCondition(where, params, family);
+        where.append("))");
     }
 
     /**
@@ -8247,7 +8374,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         ResolvedFamily ids = family.resolved();
         List<Long> list = new ArrayList<>(ids.matches());
         if (withMarkers) {
-            if (ids.idMarker() != null) list.add(ids.idMarker());
+            list.addAll(ids.idMarkers());
             if (ids.nameMarker() != null) list.add(ids.nameMarker());
         }
         appendNameIdList(sql, params, list);
@@ -8358,7 +8485,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 allByIds = false;
                 continue;
             }
-            if (family.resolved().idMarker() != null) markerIds.add(family.resolved().idMarker());
+            markerIds.addAll(family.resolved().idMarkers());
             if (family.resolved().nameMarker() != null) markerIds.add(family.resolved().nameMarker());
         }
         String probeSql = null;
@@ -8374,13 +8501,12 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             boolean first = true;
             for (KeyedFamily family : families) {
                 boolean byIds = family.byIds();
-                Long idMarker = byIds ? family.resolved().idMarker() : null;
-                if (!byIds || idMarker != null) {
+                List<Long> idMarkers = byIds ? family.resolved().idMarkers() : null;
+                if (!byIds || !idMarkers.isEmpty()) {
                     probe.append(first ? "id IN (" : " OR id IN (");
                     appendKeySelect(probe, probeParams, query, false);
                     probe.append(" AND ");
-                    appendExactNameIds(probe, probeParams, List.of(family.family().idMarkerKey()),
-                            byIds ? List.of(idMarker) : null);
+                    appendExactNameIds(probe, probeParams, family.idMarkers(), idMarkers);
                     probe.append(')');
                     first = false;
                 }
@@ -8395,7 +8521,14 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     appendKeySelect(probe, probeParams, query, false);
                     probe.append(" AND ");
                     appendFamilyNameIds(probe, probeParams, family, false);
-                    probe.append("))");
+                    probe.append(')');
+                    if (family.readsOpened()) {
+                        // Found by its opened ID, the row needs no name. CASE: a row without a block id is not found.
+                        probe.append(" AND CASE WHEN ");
+                        appendOpenedCondition(probe, probeParams, family);
+                        probe.append(" THEN 0 ELSE 1 END = 1");
+                    }
+                    probe.append(')');
                     first = false;
                 }
             }
@@ -8406,14 +8539,18 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         String driveFrom = null;
         String driveWhere = null;
         List<Object> driveParams = null;
-        if ((query.center() == null || query.radius() <= 0) && query.playerName() == null) {
+        // Never with opened rows on SQLite: given a world or an action, it goes through the whole joined list for each
+        // entry of that world or action. The WHERE itself (appendKeyedFamily) reads only the two indexes there.
+        boolean joins = true;
+        for (KeyedFamily family : families) {
+            if (family.readsOpened() && !usesServerIdColumn()) joins = false;
+        }
+        if (joins && (query.center() == null || query.radius() <= 0) && query.playerName() == null) {
             // No position or player filter: drive from the first family's keys (a DISTINCT derived table of log
             // IDs, joined), the other families as IN subqueries.
             StringBuilder from = new StringBuilder(" JOIN (");
             driveParams = new ArrayList<>();
-            appendKeySelect(from, driveParams, query, true);
-            from.append(" AND ");
-            appendFamilyNameIds(from, driveParams, families.getFirst(), true);
+            appendFamilyRows(from, driveParams, query, families.getFirst());
             from.append(") d ON id = d.log_id");
             StringBuilder rest = new StringBuilder(outer);
             List<Object> restParams = new ArrayList<>(outerParams);
@@ -8427,7 +8564,13 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
 
         String keyCount = null;
         List<Object> keyCountParams = null;
-        if (families.size() == 1 && !otherFilters) {
+        if (families.size() == 1 && !otherFilters && families.getFirst().readsOpened()) {
+            // As below, with the opened rows.
+            StringBuilder count = new StringBuilder("SELECT COUNT(*) FROM (");
+            keyCountParams = new ArrayList<>();
+            appendFamilyRows(count, keyCountParams, query, families.getFirst());
+            keyCount = count.append(") c").toString();
+        } else if (families.size() == 1 && !otherFilters) {
             // One family and no other filter: the exact count is the number of distinct log IDs on the key index.
             // The name ids are this server's (its dictionary), so their key rows are this server's rows.
             StringBuilder count = new StringBuilder("SELECT COUNT(DISTINCT k.log_id) FROM ")
@@ -8444,6 +8587,16 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         return new KeyedThings(probeSql, probeParams == null ? null : List.copyOf(probeParams), driveFrom, driveWhere,
                 driveParams == null ? null : List.copyOf(driveParams), keyCount,
                 keyCountParams == null ? null : List.copyOf(keyCountParams));
+    }
+
+    /** Each possible row of a family once: the distinct log IDs of its keys and, when it reads them, its opened rows. */
+    private void appendFamilyRows(StringBuilder sql, List<Object> params, AdvancedQuery query, KeyedFamily family) {
+        appendKeySelect(sql, params, query, true);
+        sql.append(" AND ");
+        appendFamilyNameIds(sql, params, family, true);
+        if (!family.readsOpened()) return;
+        sql.append(" UNION ");
+        appendOpenedSelect(sql, params, query, family);
     }
 
     /**
@@ -8476,7 +8629,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * cannot narrow its row family (a custom name is inside the payload, mostly binary), so a group holding a name
      * keeps only its action restriction. After a failed self-test every group keeps only its action restriction.
      */
-    private void appendThingPredicate(StringBuilder where, List<Object> params, ThingFilters things) {
+    private void appendThingPredicate(StringBuilder where, List<Object> params, ThingFilters things,
+                                      List<String> itemBlocks) {
         boolean prefilter = searchSqlUsable;
         if (!things.blocks().isEmpty()) {
             where.append(" AND (");
@@ -8487,8 +8641,12 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 // no SQL term can narrow (binary in transfers), so this family keeps only its action restriction.
                 where.append(" OR ");
                 appendFamily(where, params, ThingFilters.CONTAINER_ACTIONS, prefilter, null);
+            } else {
+                // What was opened, by its ID (with a quoted name every opened row is a candidate already).
+                appendIdFamily(where, params, List.of(AuditAction.CONTAINER_ACCESS), prefilter,
+                        LookupThings.idTerms(things.blocks(), List.of(), List.of("")));
             }
-            // HELD (G17, Q254): " OR " container rows by the container's registry ID (an ID value) goes here.
+            // HELD (G17, Q254): " OR " transfer rows by the container's registry ID (an ID value) goes here.
             where.append(')');
         }
         if (!things.items().isEmpty()) {
@@ -8501,6 +8659,11 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             where.append(" OR ");
             // G19 (a): a kill's weapon, whose item ID is a quoted SNBT string in the entity payload.
             appendFamily(where, params, ThingFilters.ENTITY_ACTIONS, prefilter, payloadIdTerms(things.items()));
+            // Owner 12-24, point 8: a block, and what was opened, by the item's ID or one of the item's blocks.
+            appendIdFamily(where, params, ThingFilters.BLOCK_ACTIONS, prefilter,
+                    LookupThings.idTerms(things.items(), itemBlocks, List.of("", "[%")));
+            appendIdFamily(where, params, List.of(AuditAction.CONTAINER_ACCESS), prefilter,
+                    LookupThings.idTerms(things.items(), itemBlocks, List.of("")));
             where.append(')');
         }
         if (!things.entities().isEmpty()) {
@@ -8536,9 +8699,21 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             appendFamily(where, params, ThingFilters.TRANSFER_ACTIONS, prefilter, transfer);
             where.append(" OR ");
             appendFamily(where, params, ThingFilters.ENTITY_ACTIONS, prefilter, entity);
-            // HELD (G17, Q254): " OR " container access rows by the container's ID goes here.
+            where.append(" OR ");
+            appendFamily(where, params, List.of(AuditAction.CONTAINER_ACCESS), prefilter, blockOrItem);
             where.append(')');
         }
+    }
+
+    /**
+     * {@code  OR (<the actions> AND (term OR ...))} for rows that match by an ID only ({@link LookupThings#idTerms}):
+     * nothing when the values name no ID, and every such row when there are too many terms (null).
+     */
+    private void appendIdFamily(StringBuilder where, List<Object> params, List<AuditAction> actions,
+                                boolean prefilter, List<String[]> terms) {
+        if (terms != null && terms.isEmpty()) return;
+        where.append(" OR ");
+        appendFamily(where, params, actions, prefilter, terms);
     }
 
     /**

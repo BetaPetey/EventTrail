@@ -17,6 +17,10 @@ import java.util.Set;
  * {@code blockNeedles}, {@code item}, {@code itemNeedles}, {@code entity} and {@code exactName} keep their
  * contains-match and exact-name meaning for the callers that still build them (the audit gate scenarios and their
  * tests); the lookup command no longer sets them.</p>
+ *
+ * <p>{@code itemBlocks}: the IDs of the blocks the game ties to an item the {@code item:} values name, where the block's
+ * own ID differs ({@code minecraft:redstone_wire} for {@code item:redstone}); {@code item:} finds them too (Owner 8:53 PM
+ * 12-24, point 8). The lookup command fills it from the game; empty without {@code item:} values.</p>
  */
 public record AdvancedQuery(
         long fromTime,
@@ -36,8 +40,34 @@ public record AdvancedQuery(
         int perPage,
         int page,
         String exactName,
-        ThingFilters things
+        ThingFilters things,
+        List<String> itemBlocks
 ) {
+    /** A query without blocks tied to an item: {@code item:} finds a block by the same ID only. */
+    public AdvancedQuery(
+            long fromTime,
+            long throughTime,
+            long highWaterId,
+            String world,
+            BlockPos center,
+            int radius,
+            String playerName,
+            ActionSelection actionSelection,
+            String block,
+            List<String> blockNeedles,
+            String item,
+            List<String> itemNeedles,
+            String entity,
+            ContainerAccessPhase accessPhase,
+            int perPage,
+            int page,
+            String exactName,
+            ThingFilters things) {
+        this(fromTime, throughTime, highWaterId, world, center, radius, playerName, actionSelection,
+                block, blockNeedles, item, itemNeedles, entity, accessPhase, perPage, page, exactName,
+                things, List.of());
+    }
+
     /** A query without thing filters (every caller before the exact block:, item:, entity: and mod: filters). */
     public AdvancedQuery(
             long fromTime,
@@ -106,13 +136,14 @@ public record AdvancedQuery(
             throw new IllegalArgumentException("An exact-name filter needs a name");
         }
         things = things == null ? ThingFilters.NONE : things;
+        itemBlocks = itemBlocks == null || things.items().isEmpty() ? List.of() : List.copyOf(itemBlocks);
     }
 
     public AdvancedQuery withHighWaterId(long capturedHighWaterId) {
         return new AdvancedQuery(
                 fromTime, throughTime, capturedHighWaterId, world, center, radius,
                 playerName, actionSelection, block, blockNeedles, item, itemNeedles,
-                entity, accessPhase, perPage, page, exactName, things);
+                entity, accessPhase, perPage, page, exactName, things, itemBlocks);
     }
 
     public AdvancedQuery withPage(int requestedPage) {
@@ -127,7 +158,7 @@ public record AdvancedQuery(
         return new AdvancedQuery(
                 fromTime, throughTime, highWaterId, world, center, radius,
                 playerName, actionSelection, block, blockNeedles, item, itemNeedles,
-                entity, accessPhase, requestedPerPage, requestedPage, exactName, things);
+                entity, accessPhase, requestedPerPage, requestedPage, exactName, things, itemBlocks);
     }
 
     /**

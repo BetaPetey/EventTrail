@@ -266,6 +266,10 @@ final class BlockServings {
         if (leftoverOf(watch.held, item)) return Refusal.UNBALANCED;
         // The whole block picked up is no serving: the scope's own rows have it.
         if (gone && item.stackWithCount(1).is(watch.before.getBlock().asItem())) return Refusal.NO_CHANGE;
+        if (RestockSwitch.mayHaveFilled(watch.player, watch.held, held -> item.stackWithCount(1).is(held))) {
+            UniversalContainerTracker.reportUnattributableAction(null, "Block serving in a click with Restock on");
+            return Refusal.UNBALANCED;
+        }
         return write(watch, seen, new Transfer(TransactionDirection.WITHDRAWAL, item, moved.get(item)));
     }
 

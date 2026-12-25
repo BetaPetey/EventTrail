@@ -22,7 +22,8 @@ import java.util.function.Supplier;
  * "@ x y z · dimension", the header rule, the rows (no coordinates), then the same pager. Header lines are
  * left-aligned and unpadded; nothing is ever shortened (a long row wraps).
  *
- * <p>Hovers and clicks sit only on: a thing's name (its ID, plus {@code Renamed: "X"}; the click copies the ID), the
+ * <p>Hovers and clicks sit only on: a thing's name (its ID, plus {@code Renamed: "X"}, plus
+ * {@link #DETAILS_NOT_SAVED_HOVER} or {@link #DETAILS_UNREADABLE_HOVER} for an item without its details; the click copies the ID), the
  * coordinates ("Click to teleport", plus the dimension when no line on screen names it; the click runs the teleport
  * link, which checks the permission; a viewer with no teleport link gets no click, and a hover with only the
  * dimension when no line on screen names it), the time (the exact time, then "Click to copy"; the click copies the exact
@@ -41,6 +42,11 @@ public final class AuditResultsComponentRenderer {
     public static final String COPY_HOVER = "Click to copy";
     public static final String EDIT_SEARCH_HOVER = "Click: edit this search";
     public static final String RENAMED_PREFIX = "Renamed: \"";
+    /** The Owner's words (12-24): on the name of an item whose row stored its name but not its extra details. */
+    public static final String DETAILS_NOT_SAVED_HOVER =
+            "Extra details of this item, such as enchantments, weren't saved.";
+    /** On the name of an item in an old row whose saved details can't be read: whether it was renamed isn't known. */
+    public static final String DETAILS_UNREADABLE_HOVER = "The saved details of this item can't be read.";
 
     private final PageNavigationComponentRenderer navigationRenderer;
     private final Supplier<ZoneId> zone;
@@ -274,14 +280,24 @@ public final class AuditResultsComponentRenderer {
         return out;
     }
 
-    /** A thing with an ID: hover [ID, Renamed: "X"], click copies the ID. A thing with no ID gets neither. */
+    /**
+     * A thing with an ID: hover [ID, Renamed: "X"], click copies the ID. A thing with no ID gets neither. An item with a
+     * sentence about its extra details gets it as its hover's last line, with or without an ID.
+     */
     private static MutableComponent interactive(MutableComponent text, RowPart.Thing thing) {
-        if (thing.id() == null) return text;
+        if (thing.id() == null) {
+            if (thing.detailsHover() == null) return text;
+            Component only = Component.literal(thing.detailsHover()).withStyle(ChatFormatting.GRAY);
+            return text.withStyle(style -> style.withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, only)));
+        }
         MutableComponent hover = Component.literal(thing.id()).withStyle(ChatFormatting.GRAY);
         if (thing.renamed()) {
             hover.append(Component.literal("\n" + RENAMED_PREFIX).withStyle(ChatFormatting.GRAY))
                     .append(Component.literal(thing.customName()).withStyle(ChatFormatting.WHITE, ChatFormatting.ITALIC))
                     .append(Component.literal("\"").withStyle(ChatFormatting.GRAY));
+        }
+        if (thing.detailsHover() != null) {
+            hover.append(Component.literal("\n" + thing.detailsHover()).withStyle(ChatFormatting.GRAY));
         }
         return text.withStyle(style -> style
                 .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, hover))

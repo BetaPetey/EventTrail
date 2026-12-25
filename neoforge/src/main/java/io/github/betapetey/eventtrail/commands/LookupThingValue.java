@@ -5,6 +5,7 @@ import io.github.betapetey.eventtrail.storage.ThingFilters;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.Predicate;
 
 /**
@@ -13,21 +14,21 @@ import java.util.function.Predicate;
  *
  * <ul>
  *   <li>Members are split on commas outside quotes; an empty member is refused.</li>
- *   <li>An unquoted member is an ID: lowercase, {@code namespace:path} or {@code path}, {@code *} allowed. Any other
- *   unquoted member is refused with a hint to quote it as a name.</li>
+ *   <li>An unquoted member is an ID: {@code namespace:path} in any letter case, or a lowercase {@code path}, {@code *}
+ *   allowed. Any other unquoted member is refused with a hint to quote it as a name.</li>
  *   <li>A member in "..." or '...' is a name: the whole name, ignoring case ({@link ThingFilter#foldName}); a name
  *   longer than {@link ThingFilter#MAX_NAME_CODE_POINTS} folded characters is refused (a name key holds no
  *   more).</li>
- *   <li>{@code mod:} members are literal mod IDs only: lowercase, no {@code *}, no quotes.</li>
+ *   <li>{@code mod:} members are literal mod IDs only, in any letter case: no {@code *}, no quotes.</li>
  * </ul>
  *
- * <p>The members are returned as typed (quotes kept), for the canonical query text.</p>
+ * <p>The members are returned as typed (quotes kept, an ID in lower case), for the canonical query text.</p>
  */
 final class LookupThingValue {
     private LookupThingValue() {
     }
 
-    /** One typed member: its text as typed (trimmed, quotes kept), and its name or ID value. */
+    /** One typed member: its text as typed (trimmed, quotes kept, an ID in lower case), and its name or ID value. */
     record Member(String typed, boolean quoted, String value) {
     }
 
@@ -102,7 +103,7 @@ final class LookupThingValue {
         return key + ":" + quote + value + quote;
     }
 
-    /** Parses a mod: value list: literal lowercase mod IDs. */
+    /** Parses a mod: value list: literal mod IDs, read in lower case. */
     static Result parseMods(String value) {
         Result split = split("mod", value);
         if (!split.successful()) return split;
@@ -143,8 +144,7 @@ final class LookupThingValue {
             } else {
                 end = text.indexOf(',', index);
                 if (end < 0) end = text.length();
-                String typed = text.substring(index, end).trim();
-                member = new Member(typed, false, typed);
+                member = unquoted(key, text.substring(index, end).trim());
             }
             members.add(member);
             if (end >= text.length()) break;
@@ -152,6 +152,18 @@ final class LookupThingValue {
             if (index >= text.length()) return failure(key + ": has an empty entry in its comma list.");
         }
         return new Result(List.copyOf(members), null);
+    }
+
+    /**
+     * An unquoted member. A mod's ID, and an ID typed with its mod, are read in lower case ({@code mod:Mekanism},
+     * {@code item:Mekanism:Crusher}): no ID holds a capital. Any other text stays as typed: a capital in
+     * {@code item:Diamond} is a name's, and its refusal says how to search for one.
+     */
+    private static Member unquoted(String key, String typed) {
+        String lower = typed.toLowerCase(Locale.ROOT);
+        boolean id = key.equals("mod") ? ThingFilters.MOD_ID_PATTERN.matcher(lower).matches()
+                : lower.indexOf(':') > 0 && ThingFilter.ID_PATTERN.matcher(lower).matches();
+        return id ? new Member(lower, false, lower) : new Member(typed, false, typed);
     }
 
     private static Result failure(String error) {

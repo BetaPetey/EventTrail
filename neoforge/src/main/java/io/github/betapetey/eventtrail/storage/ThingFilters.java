@@ -13,22 +13,23 @@ import java.util.regex.Pattern;
  * <p>Which parts of a row each filter reads (the row's {@link ThingKeys}):</p>
  * <ul>
  *   <li>{@code block:} the block of break, place and explosion rows ({@code block_state} up to '[', and the block's
- *   logged name); and, for a quoted name only, the container of container access and transfer rows by its logged
- *   name (G17 (a) name half, lead D-380).</li>
+ *   logged name); what was opened on container access rows, by its ID ({@code block_state}); and, for a quoted name
+ *   only, the container of container access and transfer rows by its logged name (G17 (a) name half, lead D-380).</li>
  *   <li>{@code item:} the item of drop, pickup and use rows ({@code block_state} and the item's logged name), of
  *   container deposit and withdrawal rows (the item ID that opens the transfer payload), and the weapon of kill and
- *   death rows (the weapon's stored item ID) (G19 (a)).</li>
+ *   death rows (the weapon's stored item ID) (G19 (a)); and, by ID, the block of break, place and explosion rows and
+ *   what was opened on container access rows, when the ID matches a value or is one of the search's
+ *   {@link AdvancedQuery#itemBlocks()}.</li>
  *   <li>{@code entity:} the victim, the killer and the "via" entity of kill and death rows: the victim by
  *   {@code block_state} and its logged names, the others by the stored direct and causing entities' IDs and logged
  *   names (G19 (a)).</li>
  *   <li>{@code mod:} the namespace of every block, item and entity ID the row names (R36): the block, the item,
- *   the victim, the killer, the "via" entity, the killer's owner and the weapon.</li>
+ *   the victim, the killer, the "via" entity, the killer's owner, the weapon and what was opened.</li>
  * </ul>
  *
- * <p>HELD, not built (lookup-01 open-g.md): G17's ID half and Q254, {@code block:} IDs and {@code mod:} on
- * container access and transfer rows by the container's registry ID, once the Q254 column stores it. The places are
- * marked "HELD (G17, Q254)": {@link #matchesFamily}, {@code ThingKeys.idKeys} and {@code ThingKeys.registryIds},
- * and {@link AbstractJdbcStorage}'s thing predicate.</p>
+ * <p>What was opened, and a block found by {@code item:}, are read by {@link LookupThings}, not by the stored keys
+ * (Owner 8:53 PM 12-24, points 7 and 8): the keys are written with each row and stay as they are. Still HELD (G17,
+ * Q254): {@code block:} IDs and {@code mod:} on container transfer rows, whose container's ID is not stored.</p>
  *
  * <p>A quoted name on a container transfer row's item and on a kill's weapon matches by the item's normal-name IDs
  * only: the item's custom name there is inside the stack metadata, which only the game's stack decoder reads.</p>
@@ -72,7 +73,8 @@ public record ThingFilters(
 
     /**
      * True when the stored row passes every given filter: the row's {@link ThingKeys} (the keys written with the
-     * row) against each filter's values, with the same glob. A row the read path would refuse to read, where a
+     * row) against each filter's values, with the same glob, or what {@link LookupThings} reads from the row itself.
+     * A row the read path would refuse to read, where a
      * filter needs the unreadable part, fails the lookup with the data-read failure {@code mapRow} raises (as
      * {@link LoggedNameFilter#matches} does), so a corrupt row never reads as "no match".
      *
@@ -84,6 +86,12 @@ public record ThingFilters(
      * fails on a row whose names alone cannot be read.</p>
      */
     boolean matchesRow(AuditPayloadCodec codec, String actionCode, String subject, String payload) {
+        return matchesRow(codec, actionCode, subject, payload, List.of());
+    }
+
+    /** As above, with the search's {@link AdvancedQuery#itemBlocks()}, which {@code item:} also finds. */
+    boolean matchesRow(AuditPayloadCodec codec, String actionCode, String subject, String payload,
+                       List<String> itemBlocks) {
         AuditAction action = actionCode == null ? null : AuditAction.fromStorageCode(actionCode).orElse(null);
         if (action == null) {
             throw EventTrailQueryException.dataReadFailure(
@@ -92,12 +100,14 @@ public record ThingFilters(
         ThingKeys keys = ThingKeys.of(codec, action, subject, payload);
         EventTrailQueryException undecided = null;
         try {
-            if (!blocks.isEmpty() && !matchesFamily(keys, ThingKeys.Family.BLOCK, blocks)) return false;
+            if (!blocks.isEmpty() && !LookupThings.blockMatches(action, subject, this)
+                    && !matchesFamily(keys, ThingKeys.Family.BLOCK, blocks)) return false;
         } catch (EventTrailQueryException unreadable) {
             undecided = unreadable;
         }
         try {
-            if (!items.isEmpty() && !matchesFamily(keys, ThingKeys.Family.ITEM, items)) return false;
+            if (!items.isEmpty() && !LookupThings.itemMatches(action, subject, this, itemBlocks)
+                    && !matchesFamily(keys, ThingKeys.Family.ITEM, items)) return false;
         } catch (EventTrailQueryException unreadable) {
             if (undecided == null) undecided = unreadable;
         }
@@ -107,7 +117,7 @@ public record ThingFilters(
             if (undecided == null) undecided = unreadable;
         }
         try {
-            if (!mods.isEmpty() && !matchesMods(keys)) return false;
+            if (!mods.isEmpty() && !LookupThings.modMatches(action, subject, this) && !matchesMods(keys)) return false;
         } catch (EventTrailQueryException unreadable) {
             if (undecided == null) undecided = unreadable;
         }
@@ -131,9 +141,9 @@ public record ThingFilters(
      *
      * <p>G17 (a), name half (lead D-380): on a container access or transfer row the block family has the
      * container's name keys only, so a quoted {@code block:} name matches the container's logged name (whole name,
-     * ignoring case; a renamed container also by its real and its custom name). HELD (G17, Q254): the ID half, a
-     * {@code block:} ID (or a name's normal-name IDs) against the container's registry ID, waits for the Q254
-     * column; until then an ID value never matches a container row. G19 (a): the item family of a kill or death row
+     * ignoring case; a renamed container also by its real and its custom name). The ID half on an access row is
+     * {@link LookupThings#blockMatches}; on a transfer row it is HELD (G17, Q254): the row does not store its
+     * container's ID. G19 (a): the item family of a kill or death row
      * is the weapon's stored item ID only; the entity family is the victim, the killer and the "via" entity.</p>
      */
     private static boolean matchesFamily(ThingKeys keys, ThingKeys.Family family, List<ThingFilter> values) {

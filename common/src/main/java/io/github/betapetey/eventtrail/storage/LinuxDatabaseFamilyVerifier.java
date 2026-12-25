@@ -25,6 +25,9 @@ import java.util.Set;
 final class LinuxDatabaseFamilyVerifier implements AutoCloseable {
     static final int AT_FDCWD = -100, AT_SYMLINK_NOFOLLOW = 0x100, AT_EMPTY_PATH = 0x1000;
     static final int O_PATH = 0x200000, O_CLOEXEC = 0x80000, O_NOFOLLOW = 0x20000, O_DIRECTORY = 0x10000;
+    // The running processor's own two: 64-bit ARM has other numbers (Linux, arch/arm64/include/uapi/asm/fcntl.h).
+    private static final int HOST_NOFOLLOW = "aarch64".equals(System.getProperty("os.arch")) ? 0x8000 : O_NOFOLLOW;
+    private static final int HOST_DIRECTORY = "aarch64".equals(System.getProperty("os.arch")) ? 0x4000 : O_DIRECTORY;
     static final int F_GETFD = 1, F_GETFL = 3, FD_CLOEXEC = 1;
     static final int STATX_TYPE = 1, STATX_NLINK = 4, STATX_INO = 0x100, STATX_MNT_ID = 0x1000;
     static final int REQUIRED_MASK = STATX_TYPE | STATX_NLINK | STATX_INO | STATX_MNT_ID;
@@ -64,7 +67,6 @@ final class LinuxDatabaseFamilyVerifier implements AutoCloseable {
     }
 
     @FunctionalInterface interface NativeProvider { NativeCalls load() throws IOException; }
-
     static LinuxDatabaseFamilyVerifier openWithProvider(Path resolvedDirectory, String databaseName,
                                                         NativeProvider provider) throws IOException {
         // Native's ABI constants themselves initialize JNA. Keep that first
@@ -85,7 +87,7 @@ final class LinuxDatabaseFamilyVerifier implements AutoCloseable {
         }
         String name = nativeName(resolvedDirectory.toString());
         nativeName(databaseName);
-        int fd = calls.openat(AT_FDCWD, name, O_PATH | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+        int fd = calls.openat(AT_FDCWD, name, O_PATH | O_CLOEXEC | HOST_NOFOLLOW | HOST_DIRECTORY);
         if (fd < 0) throw nativeFailure("open directory authority", calls.errno(), resolvedDirectory, FileRole.DIRECTORY);
         LinuxOwnedDescriptor descriptor = new LinuxOwnedDescriptor(fd, consumed -> {
             try {
@@ -100,7 +102,7 @@ final class LinuxDatabaseFamilyVerifier implements AutoCloseable {
             // Probe only a safe directory, before any existing family-file access.
             int flags = calls.fcntl(fd, F_GETFL);
             if (flags < 0) throw nativeFailure("read directory flags", calls.errno(), resolvedDirectory, FileRole.DIRECTORY);
-            if ((flags & (O_PATH | O_NOFOLLOW | O_DIRECTORY)) != (O_PATH | O_NOFOLLOW | O_DIRECTORY)) {
+            if ((flags & (O_PATH | HOST_NOFOLLOW | HOST_DIRECTORY)) != (O_PATH | HOST_NOFOLLOW | HOST_DIRECTORY)) {
                 throw unavailable(FileRole.DIRECTORY, "SQLite Linux O_PATH directory capability was not honored.", null);
             }
             int descriptorFlags = calls.fcntl(fd, F_GETFD);
@@ -131,7 +133,6 @@ final class LinuxDatabaseFamilyVerifier implements AutoCloseable {
     }
 
     Path directoryPath() { return directoryPath; }
-
     /** Stable physical binding only; mount/current-path authority is still verified separately. */
     synchronized PhysicalIdentity directoryIdentity() throws IOException {
         verifyDirectory();
@@ -176,7 +177,6 @@ final class LinuxDatabaseFamilyVerifier implements AutoCloseable {
     }
 
     @Override public synchronized void close() throws IOException { directory.close(); }
-
     private static Metadata read(NativeCalls calls, int fd, String name, int flags, Path diagnostic, FileRole role) throws IOException {
         try (Memory info = new Memory(STATX_BYTES)) {
             info.clear();

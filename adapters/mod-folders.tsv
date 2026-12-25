@@ -298,6 +298,7 @@ io.github.betapetey.eventtrail.mixin.create.CreateBeltDirectStoreMixin	create	cr
 io.github.betapetey.eventtrail.mixin.create.CreateBracketPutMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateBracketWrenchMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCarriageMotionMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateContraptionPauseMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateControlledMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCopycatMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateDepotDirectStoreMixin	create	create	mixin
@@ -308,6 +309,7 @@ io.github.betapetey.eventtrail.mixin.create.CreateMountedItemInteractionMixin	cr
 io.github.betapetey.eventtrail.mixin.create.CreateOrderPackagerMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateOrderRequestMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateOrientedMotionMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreatePulleyPauseMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateShopCheckoutMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateStorageCallSiteMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateStorageWrapperMixin	create	create	mixin
