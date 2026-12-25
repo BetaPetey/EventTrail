@@ -4713,7 +4713,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         try {
             mutation = beginMutation(MutationKind.AUDIT, writerShutdownDeadlineNanos);
             owner = dataSource;
-            connection = connection(owner);
+            connection = abortBeforeWriteOwnerEviction() ? connection(owner) : soundSqliteConnection(owner);
             mutation.enterNative();
             activeWriteConnection = connection;
             Connection writeConnection = connection;
@@ -4872,8 +4872,12 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                     // pg9592: the server ended the session itself, so no statement is sent on it; the unit is in
                     // doubt until R8's lookup on a fresh connection settles it. An incomplete snapshot keeps C2.
                     sessionEnded = true;
+                } else if (!abortBeforeWriteOwnerEviction() && !restartedTransaction(connection)) {
+                    // SQLite only, and only when it couldn't be mended: never lent again. The batch is still never sent
+                    // again (retrySafe stays false); a spool unit is settled by the re-read of its position, as before.
+                    discardUncertainWriteConnection(connection, uncertainDiscardFailure(primaryFailure, null));
                 }
-                // C2: as landed, no discard; the finally closes the connection.
+                // C2: otherwise as landed, no discard; the finally closes the connection.
             }
             boolean resolverCase = (identityPath || sessionEnded) && uncertainOutcome;
             boolean packetTransport = !commitStarted && probeTransport != null
@@ -4897,8 +4901,10 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 SQLException connectionLostBy = (retrySafe || resolverCase)
                         && rollbackFailure instanceof SQLException rollbackSql
                         && EventTrailDiagnostics.isConnectionOutage(rollbackSql) ? rollbackSql : null;
-                if (isConnectionFailure(sqlFailure) || connectionLostBy != null
-                        || (packetTransport && probeTransport.outage)) forgetCachedIds();
+                // SQLite only: as long as the switch to a transaction isn't confirmed, the new names of this attempt may
+                // stand in an older open transaction. They go with it, and SQLite gives their numbers to the next names.
+                if (!autoCommitOff && !abortBeforeWriteOwnerEviction() || isConnectionFailure(sqlFailure)
+                        || connectionLostBy != null || (packetTransport && probeTransport.outage)) forgetCachedIds();
                 // The pool's closed delegate describes the borrowed lease before finally closes it.
                 // It cannot establish transaction absence or change the resolver's decision.
                 boolean closedHikariLease = identityPath && !transactionStarted && !commitStarted && retrySafe
@@ -4967,6 +4973,75 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                 if (cleanupPrimary instanceof RuntimeException unchecked) throw unchecked;
                 if (cleanupPrimary instanceof Error error) throw error;
             }
+        }
+    }
+
+    /**
+     * SQLite only: a connection for a save, on which no transaction is open. An earlier use can leave one open while the
+     * driver says auto-commit (a search whose time limit runs out in its last step), or the other way round. Such a
+     * connection leaves the pool, and another one is borrowed in the same attempt, three at most, as many as the pool
+     * holds. Nothing has been sent by then, so after the third the attempt fails as one that is simply made again.
+     */
+    private Connection soundSqliteConnection(HikariDataSource owner) throws SQLException {
+        SQLException unsound = null;
+        for (int loan = 1; loan <= 3; loan++) {
+            Connection connection = connection(owner);
+            boolean sound = false;
+            try {
+                sound = soundForSave(connection);
+                if (sound) return connection;
+            } finally {
+                if (!sound) {
+                    unsound = new SQLTransientException("EventTrail was lent a SQLite connection that isn't between two "
+                            + "transactions", "ETTXO");
+                    // Once it has left the pool, a logical close could only fail.
+                    if (!discardUncertainWriteConnection(connection, unsound)) {
+                        try {
+                            connection.close();
+                        } catch (SQLException | RuntimeException closeFailure) {
+                            addSuppressedFailure(unsound, closeFailure);
+                        }
+                    }
+                }
+            }
+        }
+        throw unsound;
+    }
+
+    /**
+     * SQLite takes a BEGIN exactly when no transaction is open; neither statement touches the file or takes a lock.
+     * executeUpdate, not execute: only that hands the text straight to SQLite. After execute the driver would send a BEGIN
+     * and a COMMIT of its own, and those are what can leave a transaction open. The driver's auto-commit stays as it was.
+     */
+    boolean soundForSave(Connection connection) {
+        try (Statement statement = connection.createStatement()) {
+            if (!connection.getAutoCommit()) return false;
+            statement.executeUpdate("BEGIN");
+            statement.executeUpdate("ROLLBACK");
+            return true;
+        } catch (SQLException | RuntimeException refused) {
+            return false;
+        }
+    }
+
+    /**
+     * SQLite only, after a COMMIT that failed. With a full disk or a disk error SQLite has rolled back by itself, but the
+     * driver keeps auto-commit off with no transaction open. The pool's rollback would be refused, and the next save on
+     * that connection would store every row by itself. So SQLite and the driver are brought back in step: whatever is
+     * still open ends (after BUSY), and one new transaction without any lock begins, which the pool then rolls back as
+     * always. Only the BEGIN proves it: SQLite takes it exactly when no transaction is open. False: not proven.
+     */
+    private static boolean restartedTransaction(Connection connection) {
+        try (Statement statement = connection.createStatement()) {
+            try {
+                statement.execute("ROLLBACK");
+            } catch (SQLException nothingOpen) {
+                // Usual here. If it was refused for another reason, the BEGIN is refused, too.
+            }
+            statement.execute("BEGIN");
+            return true;
+        } catch (SQLException | RuntimeException refused) {
+            return false;
         }
     }
 
