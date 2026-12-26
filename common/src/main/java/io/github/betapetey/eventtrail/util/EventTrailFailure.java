@@ -6,17 +6,31 @@ import java.util.Objects;
 import java.util.Optional;
 
 /** Safe typed failure metadata. Raw exceptions remain causes only. */
-public record EventTrailFailure(Code code, Phase phase, Backend backend, FileRole role) {
+public record EventTrailFailure(Code code, Phase phase, Backend backend, FileRole role, String found) {
     private static final int MAX_CAUSE_DEPTH = 30;
+    private static final int MAX_FOUND_LENGTH = 200;
+    public static final String MOVE_ONLY_THE_SPOOL_FOLDER = "Stop the server and move only the spool folder to another"
+            + " place; EventTrail then makes a new one. Actions that were still waiting in the old one won't be written."
+            + " Leave everything else in the eventtrail folder where it is.";
 
     public EventTrailFailure {
         Objects.requireNonNull(code, "code");
         Objects.requireNonNull(phase, "phase");
         Objects.requireNonNull(backend, "backend");
         Objects.requireNonNull(role, "role");
+        if (found != null) {
+            found = EventTrailDiagnostics.sanitizeLogValue(found.replace('\u00a7', ' '), MAX_FOUND_LENGTH);
+        }
     }
 
-    public String explanation() { return code.explanation(); }
+    public EventTrailFailure(Code code, Phase phase, Backend backend, FileRole role) {
+        this(code, phase, backend, role, null);
+    }
+
+    /** The code's own text; {@code found}, made safe for one line, names what the server owner has to look for. */
+    public String explanation() {
+        return found == null ? code.explanation() : code.explanation() + " Found: " + found + ".";
+    }
     public String action() { return code.action(); }
 
     /** Finds typed metadata in the bounded ordinary cause chain, never suppressed failures. */
@@ -153,9 +167,18 @@ public record EventTrailFailure(Code code, Phase phase, Backend backend, FileRol
         SQLITE_IDENTITY_CHANGED(
                 "A previously verified SQLite directory or file changed identity.",
                 "Reconcile users and topology, preserve the data, and re-establish the qualified layout. Do not automatically bind to a replacement."),
+        SQLITE_UNEXPECTED_CONTENT(
+                "An EventTrail SQLite file holds something that EventTrail doesn't make, or something in it was changed. EventTrail doesn't use that file.",
+                "Nothing is recorded until this is solved. Stop the server. If you added what was found, remove it. If it says 'changed', or if you don't know it, move the world's eventtrail folder to another place; EventTrail then starts a new log."),
+        SPOOL_UNEXPECTED_CONTENT(
+                "The disk spool's file, spool/spool.db in the world's eventtrail folder, holds something that EventTrail doesn't make, or something in it was changed. EventTrail doesn't use that file.",
+                "Nothing is recorded until this is solved, with MySQL and PostgreSQL too. " + MOVE_ONLY_THE_SPOOL_FOLDER),
         STORAGE_QUIESCENCE_UNPROVEN(
                 "Prior native work or cleanup lacks acknowledgement.",
                 "Resolve controlled shutdown and prove the old work or process gone before approved recovery. No forced lease release or file deletion."),
+        SQLITE_UNEXPECTED_JOURNAL(
+                "A journal beside EventTrail's SQLite database isn't one that EventTrail leaves, or can't be read. EventTrail doesn't use that database.",
+                "Nothing is recorded until this is solved. Stop the server and move the world's whole eventtrail folder to another place; EventTrail then starts a new log. Don't delete or move single files in it, because the database can need them."),
         STORAGE_READ_ONLY(
                 "Intended writable storage is unavailable because it is read-only.",
                 "Restore writability without deleting protected history or silently switching backends; distinguish this from permissions and ownership."),

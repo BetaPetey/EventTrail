@@ -104,6 +104,7 @@ import net.minecraft.world.MenuProvider;
 import net.minecraft.world.Nameable;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.HasCustomInventoryScreen;
+import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -118,6 +119,8 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -285,6 +288,7 @@ public final class UniversalContainerTracker {
     /** Its screen is titled "Crafting", whatever table it is. All its rows carry the block's own name instead. */
     private static final String VISUAL_WORKBENCH_TABLE =
             "fuzs.visualworkbench.world.level.block.entity.CraftingTableBlockEntity";
+    private static final String GLASS_ITEM_FRAME = "org.violetmoon.quark.content.building.entity.GlassItemFrame";
     private static volatile MenuTransactionAdapterRegistry ADAPTERS =
             createAdapterRegistry(List.of());
 
@@ -880,8 +884,8 @@ public final class UniversalContainerTracker {
         if (existing != null && existing.digitalMinerBoundingUse && existing.menu == menu
                 && player.containerMenu == menu) return;
         SESSIONS.remove(id);
-        RecentTarget remembered = framingTableClick(player, menu, consumeRecentTarget(
-                RECENT_TARGETS, id, player.level().dimension(), System.currentTimeMillis()));
+        RecentTarget remembered = framingTableClick(player, menu, glassFrameClick(player, consumeRecentTarget(
+                RECENT_TARGETS, id, player.level().dimension(), System.currentTimeMillis())));
         MachineScreen machine = machineScreenOpened(player, menu);
         RecentTarget clicked = remembered == null ? reopenedConduit(player, menu) : remembered;
 
@@ -6519,6 +6523,53 @@ public final class UniversalContainerTracker {
         return FramingTableScreen.besideClickedHalf(player.level().getBlockState(clicked.pos), clicked.pos)
                 .map(owner -> new RecentTarget(clicked.dimension, owner, clicked.label, clicked.whenMs))
                 .filter(owner -> ownedProofPasses(player, menu, owner)).orElse(clicked);
+    }
+
+    /**
+     * A click on Quark's Glass Item Frame that holds an item is a use of the block behind it. While that very use opens a
+     * double chest, the click counts at the half behind the frame, as one on the chest itself does. Any other click stays
+     * as it is.
+     */
+    private static RecentTarget glassFrameClick(ServerPlayer player, RecentTarget clicked) {
+        if (clicked == null || clicked.entityInteraction == null
+                || !(clicked.entityInteraction.entity() instanceof ItemFrame frame)
+                || !GLASS_ITEM_FRAME.equals(frame.getClass().getName())) return clicked;
+        try {
+            Level level = player.level();
+            if (frame.level() != level || CommandPresence.inCommand()) return clicked;
+            BlockPos behind = frame.getPos().relative(frame.getDirection().getOpposite());
+            ChestType half = level.getBlockState(behind)
+                    .getOptionalValue(BlockStateProperties.CHEST_TYPE).orElse(ChestType.SINGLE);
+            if (half == ChestType.SINGLE) return clicked;
+            if (!openedByGlassFrame(true)) {
+                // A listener's own screen inside the frame's click: the click stays for the screen the frame opens next.
+                if (openedByGlassFrame(false)) RECENT_TARGETS.putIfAbsent(player.getUUID(), clicked);
+                return clicked;
+            }
+            String blockId = canonicalBlockId(player, behind);
+            if (blockId == null) return clicked;
+            long tick = currentTick(player);
+            InputTick input = INPUT_TICKS.get(player.getUUID());
+            return new RecentTarget(clicked.dimension, behind, physicalContainerLabel(player, behind, null),
+                    clicked.whenMs, tick, blockId, false, true, null,
+                    input != null && input.tick() == tick ? input : null);
+        } catch (RuntimeException | LinkageError unreadable) {
+            LOGGER.debug("Could not resolve the block behind a Glass Item Frame");
+            return clicked;
+        }
+    }
+
+    /**
+     * Whether a screen is opening inside a Glass Item Frame's own click; {@code itself}: with no event listener or script
+     * in between, so that the frame is what opens it.
+     */
+    private static boolean openedByGlassFrame(boolean itself) {
+        return OPENER.walk(stack -> stack
+                .dropWhile(frame -> !frame.getMethodName().equals("openMenu")
+                        || !Player.class.isAssignableFrom(frame.getDeclaringClass()))
+                .takeWhile(frame -> !itself || !DirectStoreActions.isListener(frame.getClassName()))
+                .anyMatch(frame -> frame.getMethodName().equals("interact")
+                        && GLASS_ITEM_FRAME.equals(frame.getClassName())));
     }
 
     private static MenuAdapterContext framedChestOpenContext(

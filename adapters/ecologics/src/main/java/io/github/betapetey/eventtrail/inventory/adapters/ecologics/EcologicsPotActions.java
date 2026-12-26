@@ -109,6 +109,7 @@ public final class EcologicsPotActions {
                     BackingContextKind.WORLD_BLOCK, dimension + "|" + position.getX() + ","
                             + position.getY() + "," + position.getZ() + "|ecologics");
             EventTrailManager manager = EventTrailManager.getInstance();
+            boolean[] proven = new boolean[1]; // asked once, for the batch and for the gap
             boolean recorded = ActionRecordBatch.collect(manager::tryLogAll, batch -> {
                 var evidence = new InventoryTransactionEvidence(packet.when, packet.player.getUUID(),
                         packet.player.getGameProfile().getName(), false, deposit.id(), 1L,
@@ -116,9 +117,10 @@ public final class EcologicsPotActions {
                         deposit.item().getCount(), target, PROVIDER, EvidenceKind.AUTHORITATIVE_MOD_OPERATION,
                         InventorySlotRole.STORAGE);
                 var records = InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite());
-                if (packet.valid && packet.sameMode()) batch.addAll(records);
+                proven[0] = packet.valid && packet.sameMode();
+                if (proven[0]) batch.addAll(records);
             });
-            owed = recorded && !packet.valid; // the batch stayed empty
+            owed = !proven[0]; // the batch stayed empty
             if (!recorded) {
                 actionNotRecorded("adapter:EcologicsPotActions.finishPacket",
                         new IllegalStateException("Ecologics Pot deposit batch was refused"));

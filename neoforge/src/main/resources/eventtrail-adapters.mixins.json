@@ -108,6 +108,7 @@
     "create.CreateBracketPutMixin",
     "create.CreateBracketWrenchMixin",
     "create.CreateCopycatMixin",
+    "create.CreateClickedHolderMixin",
     "create.CreateToolboxEquipMixin",
     "create.CreateToolboxDisposeMixin",
     "create.CreateToolboxDeliveryMixin",

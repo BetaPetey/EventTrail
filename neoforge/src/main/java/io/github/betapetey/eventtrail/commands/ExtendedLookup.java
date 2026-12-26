@@ -40,6 +40,7 @@ import io.github.betapetey.eventtrail.core.ExplosionPartLossCounter;
 import io.github.betapetey.eventtrail.core.RecordingSnapshot;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessMetrics;
 import io.github.betapetey.eventtrail.inventory.access.ContainerAccessRuntimeDiagnostics;
+import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
 import io.github.betapetey.eventtrail.inventory.optional.IntegrationStatusDisplay;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
 import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
@@ -205,6 +206,7 @@ public final class ExtendedLookup {
         lines.addAll(lines.size() - 1, windBurstStatusLines(ExplosionRemovalAudit.windBurstRemovedBlocks()));
         lines.addAll(lines.size() - 1, overrideProofStatusLines(ItemClickOverrideProof.recordingFailures()));
         lines.addAll(lines.size() - 1, withheldLocationStatusLines(AuditBlockLocations.withheldCounts()));
+        lines.addAll(lines.size() - 1, moddedPlacesStatusLines(OwnedBackingProof.placesTaken()));
         lines.forEach(output);
         return recording.recordingAvailable() ? 1 : 0;
     }
@@ -308,6 +310,27 @@ public final class ExtendedLookup {
         if (losses == null || losses.isEmpty()) return List.of();
         return List.of("§6Explosions stored in parts since this process started: " + losses.describe()
                 + "; lookups show those explosions INCOMPLETE.");
+    }
+
+    /**
+     * The places for the inventories of modded blocks: one line for each kind with a place taken, saying how many
+     * there are, or plainly that all are taken and what is missing then ({@link OwnedBackingProof#placesTaken()}).
+     */
+    static List<String> moddedPlacesStatusLines(OwnedBackingProof.PlacesTaken places) {
+        if (places == null) return List.of();
+        List<String> lines = new ArrayList<>(2);
+        addPlacesLine(lines, "modded containers and machines", places.stores(), places.limit());
+        addPlacesLine(lines, "Create's Postboxes and Frogports", places.packagePorts(), places.limit());
+        return List.copyOf(lines);
+    }
+
+    private static void addPlacesLine(List<String> lines, String kind, int taken, int limit) {
+        if (taken <= 0) return;
+        lines.add(taken >= limit
+                ? "§6Places for " + kind + ": all " + limit + " taken. Items moved in one that has no place yet can"
+                        + " have no entry until some of the others unload."
+                : "§7Places for " + kind + ": §f" + taken + " of " + limit + " taken §8(usually two or more for each"
+                        + " one that a player has opened and that is still loaded)");
     }
 
     static int renderCachedMaintenanceStatus(Consumer<String> output, long now,

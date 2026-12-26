@@ -35,11 +35,22 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
+import java.util.function.LongSupplier;
 
 /** Bounded, server-thread-only evidence that a slot exposes an owner's own item cells. */
 public final class OwnedBackingProof {
     static final int MAX_FIELDS = 32;
-    static final int MAX_REGISTERED = 1024;
+    /**
+     * Places for stores and their cell lists. A store takes up to two, at XNet's Controller three: 5,000 stores fit.
+     * A place whose block is still there is never given to another store: without it, a store that two blocks
+     * share would look like the second block's own. A store that finds no place is not proven.
+     */
+    static final int MAX_REGISTERED = 16_384;
+    /**
+     * A full list is searched for places of blocks that are gone once in this time at most, because a search takes
+     * milliseconds of the server's tick. Until the next one, a store that finds no place is not proven.
+     */
+    static final long SEARCH_PAUSE_MILLIS = 5_000;
     private static final int MAX_OWNERS_PER_STORE = 8;
     private static final int MAX_WRAPPER_DEPTH = 8;
     private static final int MAX_CELLS = MenuInventoryLimits.MAX_DEVICE_CUSTODY_CELLS;
@@ -55,6 +66,12 @@ public final class OwnedBackingProof {
     static final String BALM_CONTAINER = "net.blay09.mods.balm.api.container.";
     private static final Logger LOGGER = LogManager.getLogger(OwnedBackingProof.class);
     private static RateLimitedDiagnosticGate sharedWarning = new RateLimitedDiagnosticGate(60_000);
+    private static RateLimitedDiagnosticGate limitWarning = new RateLimitedDiagnosticGate(60_000);
+    private static final long STARTED = System.nanoTime();
+    /** Real time, which a change of the server's clock doesn't move. A test sets its own, until {@link #clear}. */
+    static LongSupplier realMillis = OwnedBackingProof::millisSinceStart;
+    private static RateLimitedDiagnosticGate storeSearch = new RateLimitedDiagnosticGate(SEARCH_PAUSE_MILLIS);
+    private static RateLimitedDiagnosticGate portSearch = new RateLimitedDiagnosticGate(SEARCH_PAUSE_MILLIS);
     private static final Map<StoreReference, Registration> REGISTRY = new HashMap<>();
     private static final Map<StoreReference, Registration> PACKAGE_PORT_REGISTRY = new HashMap<>();
     static final int PACKAGE_PORT_CELLS = 18;
@@ -259,6 +276,10 @@ public final class OwnedBackingProof {
         REGISTRY.clear();
         PACKAGE_PORT_REGISTRY.clear();
         sharedWarning = new RateLimitedDiagnosticGate(60_000);
+        limitWarning = new RateLimitedDiagnosticGate(60_000);
+        realMillis = OwnedBackingProof::millisSinceStart;
+        storeSearch = new RateLimitedDiagnosticGate(SEARCH_PAUSE_MILLIS);
+        portSearch = new RateLimitedDiagnosticGate(SEARCH_PAUSE_MILLIS);
         while (COLLECTED_STORES.poll() != null) {
             // Discard registrations from the previous server.
         }
@@ -1004,8 +1025,17 @@ public final class OwnedBackingProof {
             otherRegistry.remove(lookup);
         }
         if (registry.size() >= MAX_REGISTERED) {
-            registry.values().removeIf(Registration::expired);
-            if (registry.size() >= MAX_REGISTERED) throw new Rejected(Refusal.LIMIT);
+            var search = registry == REGISTRY ? storeSearch : portSearch;
+            if (search.acquire(realMillis.getAsLong()).isPresent()) {
+                registry.values().removeIf(Registration::expired);
+            }
+            if (registry.size() >= MAX_REGISTERED) {
+                limitWarning.acquire().ifPresent(permit -> LOGGER.warn(
+                        "All {} places for the inventories of modded blocks are taken; items moved in the block at {}"
+                                + " can have no entry until some of those blocks unload ({} warnings suppressed)",
+                        MAX_REGISTERED, owner.getBlockPos(), permit.suppressedSinceLastEmission()));
+                throw new Rejected(Refusal.LIMIT);
+            }
         }
         registry.put(new StoreReference(store, COLLECTED_STORES), new Registration(owner));
         return true;
@@ -1035,7 +1065,30 @@ public final class OwnedBackingProof {
         throw new Rejected(Refusal.SHARED_LEAF);
     }
 
+    private static long millisSinceStart() { return (System.nanoTime() - STARTED) / 1_000_000L; }
+
     static int registeredCount() { return REGISTRY.size(); }
+
+    /** The places that no other store can have now, for stores and for Create's package ports, and the limit. */
+    public record PlacesTaken(int stores, int packagePorts, int limit) {}
+
+    /**
+     * For the status command, on the server thread. It only counts; a place is freed only when one is needed. Null when a
+     * block can't be looked up.
+     */
+    public static PlacesTaken placesTaken() {
+        try {
+            return new PlacesTaken(taken(REGISTRY), taken(PACKAGE_PORT_REGISTRY), MAX_REGISTERED);
+        } catch (RuntimeException | LinkageError unreadable) {
+            return null;
+        }
+    }
+
+    /** Not those of a store that is gone, or whose blocks are. A store that too many blocks share keeps its place. */
+    private static int taken(Map<StoreReference, Registration> registry) {
+        return (int) registry.entrySet().stream()
+                .filter(entry -> entry.getKey().get() != null && !entry.getValue().expired()).count();
+    }
 
     private static Result refused(Refusal refusal) { return new Result(List.of(), refusal); }
 

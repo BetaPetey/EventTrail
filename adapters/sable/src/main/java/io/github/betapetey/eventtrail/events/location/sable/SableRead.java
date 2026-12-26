@@ -22,7 +22,7 @@ import java.util.function.Consumer;
  * for that. Anything missing, unreadable or different is "not read".
  */
 public final class SableRead {
-    /** The same bytes in Sable 2.0.5 and 2.0.6. */
+    /** Sable 2.0.5 and 2.0.6 have the same bytes. 2.0.7 has another ServerLevelPlot: only what it writes to disk differs. */
     static final Map<String, String> CLASSES = new LinkedHashMap<>();
     static {
         CLASSES.put("api/sublevel/SubLevelContainer", "b80934d4a48fe234dfc59d5fec78d511628e6c0ab9152e8359440cf454684ad5");
@@ -30,7 +30,8 @@ public final class SableRead {
         CLASSES.put("sublevel/SubLevel", "160aa58d14ae277470fc6b6afe85a6fc2a57899f97a2e37d9433d8522bbdf677");
         CLASSES.put("sublevel/ServerSubLevel", "033eff21106f748c94b4dc51426a450398392a2e896a9ba7095a7ce4270b9119");
         CLASSES.put("sublevel/plot/LevelPlot", "a9c45a8d468ab91af1bd15f8696dbc66a89c1af7b0ceedec2b8f34484aafe310");
-        CLASSES.put("sublevel/plot/ServerLevelPlot", "974465a85e34c975abb64a2aef842d759283b7dc027407a41edf12f33b3b6643");
+        CLASSES.put("sublevel/plot/ServerLevelPlot", "974465a85e34c975abb64a2aef842d759283b7dc027407a41edf12f33b3b6643"
+                + ", 7cc5fbad8fa621c4f6df35731e9da7e2ac865e1a98c392d1c47135b9dd7073ad");
     }
 
     /** The bytes of a file in Sable's jar; null when it has none. */
@@ -58,7 +59,7 @@ public final class SableRead {
                 byte[] bytes = source.bytes("dev/ryanhcode/sable/" + at + ".class");
                 if (bytes == null) return at + " is missing";
                 String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-                if (!hash.equals(read.getValue())) return at + " is not the one that was read";
+                if (!read.getValue().contains(hash)) return at + " is not the one that was read";
             }
             at = "Pose3d";
             return pose.getAsBoolean() ? null : at + " gives another place";

@@ -36,6 +36,10 @@ public class SQLiteStorage extends AbstractJdbcStorage {
     private static final LinkOption[] NO_FOLLOW = {LinkOption.NOFOLLOW_LINKS};
     private static final int SCHEMA_LOCK_RETRY_ATTEMPTS = 20;
     private static final long SCHEMA_LOCK_RETRY_DELAY_MILLIS = 50L;
+    /**
+     * Every object that EventTrail's file may hold, for the check at the start and for shrinking. The texts to it are
+     * the ones that make the tables ({@link #ownDefinitions}).
+     */
     private static final java.util.Set<String> RECLAMATION_OBJECTS = java.util.Set.of(
             "table:logs:logs", "table:eventtrail_schema_version:eventtrail_schema_version",
             "table:sqlite_sequence:sqlite_sequence", "table:sqlite_stat1:sqlite_stat1", "table:sqlite_stat4:sqlite_stat4",
@@ -67,6 +71,8 @@ public class SQLiteStorage extends AbstractJdbcStorage {
     private volatile SQLiteReclamationController reclamationController;
     private volatile boolean reclamationInitializationFailed;
     private volatile EventTrailConfig.SQLiteSynchronousMode synchronousMode;
+    /** What the file held at this start, read once by the first connection. */
+    private volatile List<SQLiteContentCheck.Row> contentAtStart;
     private volatile SQLiteFileOwnership fileOwnership;
     private volatile SQLiteMutationCoordinator mutations;
     private volatile StorageMaintenanceSnapshot maintenanceObservation =
@@ -267,6 +273,11 @@ public class SQLiteStorage extends AbstractJdbcStorage {
         SQLiteFileOwnership owner = SQLiteFileOwnership.acquire(dbFile);
         fileOwnership = owner;
         mutations = new SQLiteMutationCoordinator(owner, coordinateMutations, this::storageOperationsQuiescent);
+        String named = SQLiteContentCheck.unexpectedJournal(dbFile);
+        if (named != null) {
+            throw SQLiteContentCheck.refusal(EventTrailFailure.Code.SQLITE_UNEXPECTED_JOURNAL,
+                    dbFile.getFileName() + "-journal", named, EventTrailFailure.Phase.STORAGE_INITIALIZATION);
+        }
     }
 
     @Override protected void afterSchemaInitialization() {
@@ -488,11 +499,60 @@ public class SQLiteStorage extends AbstractJdbcStorage {
         // verification, not that getter, establishes the effective setting.
         restoreBusyTimeout(connection);
         try (Statement st = connection.createStatement()) {
+            SQLiteContentCheck.restrictSchema(st);
+            // requireOwnContent judges the answer, so the pool doesn't try again.
+            if (contentAtStart == null) contentAtStart = SQLiteContentCheck.read(st);
             st.execute("PRAGMA busy_timeout=5000");
             st.execute("PRAGMA synchronous=" + synchronousMode.name());
             st.execute("PRAGMA temp_store=MEMORY");
         }
         verifyConnectionSettings(connection);
+    }
+
+    /** The file has to be exactly as EventTrail makes it. */
+    private void requireOwnContent(Connection connection) throws SQLException {
+        List<SQLiteContentCheck.Row> rows = contentAtStart;
+        if (rows == null) {
+            try (Statement statement = connection.createStatement()) { rows = SQLiteContentCheck.read(statement); }
+            contentAtStart = rows;
+        }
+        String found = SQLiteContentCheck.otherKind(rows);
+        if (found == null) {
+            String older = olderFormat(rows);
+            if (older != null) throw new SQLException(older);
+            found = SQLiteContentCheck.unexpected(rows, RECLAMATION_OBJECTS, ownDefinitions());
+        }
+        if (found == null) return;
+        throw new SQLException("EventTrail does not use its SQLite file: it holds something that EventTrail does not make",
+                SQLiteContentCheck.refusal(EventTrailFailure.Code.SQLITE_UNEXPECTED_CONTENT,
+                        String.valueOf(dbFile.getFileName()), found, EventTrailFailure.Phase.SCHEMA_INITIALIZATION));
+    }
+
+    /** The texts that make this file's objects. Changing a table there changes what the check expects, too. */
+    private List<String> ownDefinitions() {
+        List<String> made = new java.util.ArrayList<>(List.of(schemaVersionTableSql(), createLogTableSql(),
+                createThingNameTableSql(), createThingKeyTableSql()));
+        for (LogList list : activeLists()) made.add(createListTableSql(list));
+        for (IndexSpec index : REQUIRED_INDEXES) {
+            made.add(createIndexSql(index.name(), tableName(), String.join(", ", index.columns())));
+        }
+        for (IndexSpec index : thingKeyIndexes()) {
+            made.add(createIndexSql(index.name(), thingKeyTableName(), String.join(", ", index.columns())));
+        }
+        return made;
+    }
+
+    /** The message for a database of an older format, or null. It isn't used either; it only says so in its own words. */
+    private String olderFormat(List<SQLiteContentCheck.Row> rows) {
+        boolean version = false;
+        boolean names = false;
+        boolean textRows = false;
+        for (SQLiteContentCheck.Row row : rows) {
+            version |= row.name().equals(SCHEMA_VERSION_TABLE);
+            names |= row.name().equals(thingNameTableName());
+            textRows |= row.name().equals(tableName()) && row.text() != null && row.text().contains("player_name");
+        }
+        return !version || !textRows ? null : names ? EARLIER_LAYOUT_MESSAGE : OLD_FORMAT_MESSAGE;
     }
 
     private static void restoreBusyTimeout(Connection connection) throws SQLException {
@@ -627,6 +687,7 @@ public class SQLiteStorage extends AbstractJdbcStorage {
 
     @Override
     protected void prepareSchemaConnection(Connection connection) throws SQLException {
+        requireOwnContent(connection);
         prepareNewFileReclamation(connection);
         for (int attempt = 1; attempt <= SCHEMA_LOCK_RETRY_ATTEMPTS; attempt++) {
             try (Statement st = connection.createStatement()) {

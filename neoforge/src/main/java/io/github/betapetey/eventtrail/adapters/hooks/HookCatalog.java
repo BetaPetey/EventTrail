@@ -529,6 +529,8 @@ public final class HookCatalog {
         one(rows, AdapterKey.CREATE_CONTRAPTION_PAUSE,
                 "create.CreateContraptionPauseMixin",
                 "create.CreatePulleyPauseMixin");
+        // Create: a click on a block that no store rule can read.
+        one(rows, AdapterKey.CREATE_CLICKS, "create.CreateClickedHolderMixin");
         Map<String, Entry> byClass = new LinkedHashMap<>();
         for (Entry row : rows) {
             if (byClass.put(row.hookClass(), row) != null) {

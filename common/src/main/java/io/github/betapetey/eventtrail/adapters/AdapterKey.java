@@ -207,7 +207,10 @@ public enum AdapterKey {
     SOPHISTICATED_BACKPACK_PICKUPS(Kind.BRIDGE, "sophisticatedbackpacks", "Sophisticated Backpacks pickups"),
     /** Create sets a moving structure's blocks back, or takes them up, inside a player's action: they aren't
      * the player's. Its own key, so a changed Create class turns off only this, never Create's other logging. */
-    CREATE_CONTRAPTION_PAUSE(Kind.BRIDGE, "create", "Create moving structures");
+    CREATE_CONTRAPTION_PAUSE(Kind.BRIDGE, "create", "Create moving structures"),
+    /** Clicks that move an item in or out of a Create block no store rule can read. Its own key: a Create that lacks
+     * something these hooks use turns off only them, never what {@link #CREATE} logs. */
+    CREATE_CLICKS(Kind.BRIDGE, "create", "Create clicked blocks");
 
     /** What kind of EventTrail code the key switches. */
     public enum Kind {

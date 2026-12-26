@@ -33,10 +33,12 @@ import net.neoforged.neoforge.items.IItemHandler;
 import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -55,7 +57,8 @@ public final class CreateLogisticsActions {
     private static final ThreadLocal<Packet> CURRENT = new ThreadLocal<>();
     /**
      * False once this Create has shown that its requests can't be read: until the restart an order then counts what the store
-     * lost, as 1.0.0-alpha did. Its own switch, so that this never turns off anything else of {@link AdapterKey#CREATE}.
+     * lost, where that is sure ({@link #byLoss}). Its own switch, so that this never turns off anything else of
+     * {@link AdapterKey#CREATE}.
      */
     private static volatile boolean requestsReadable = true;
 
@@ -174,8 +177,8 @@ public final class CreateLogisticsActions {
         requestsReadable = false;
         LogManager.getLogger(EventTrailIds.MOD_ID).warn("This version of Create, or a mod that changes it, keeps EventTrail"
                 + " from reading what an order packed"
-                + " ({}). Orders are recorded by what the store has less. Where one stock holds several forms of a material, such as"
-                + " ingots and nuggets, ordering two of them at once can show wrong numbers.",
+                + " ({}). Orders are recorded by what the store has less. Where that can't tell the ordered items apart, such as"
+                + " ingots and nuggets out of one Compacting Drawer, the order has no entry there and counts as a recording gap.",
                 EventTrailDiagnostics.sanitizeLogValue(missing.getMessage(), 200));
     }
 
@@ -200,11 +203,15 @@ public final class CreateLogisticsActions {
             long[] after = counts(packager.handler(), order.kinds);
             long[] lost = new long[after.length];
             for (int kind = 0; kind < after.length; kind++) lost[kind] = Math.max(0L, pass.before()[kind] - after[kind]);
-            long[] packed = packed(order, lost);
+            long[] packed = packed(order, pass, lost);
             var address = new Address(packager.level(), packager.position());
             var total = order.withdrawals.computeIfAbsent(address,
                     ignored -> new Withdrawal(pass.store(), new long[after.length], new long[after.length]));
             if (total.store() != pass.store()) return;
+            if (packed == null) {
+                order.unclear.add(address);
+                return;
+            }
             for (int kind = 0; kind < after.length; kind++) {
                 total.packed()[kind] += packed[kind];
                 total.lost()[kind] += lost[kind];
@@ -214,9 +221,9 @@ public final class CreateLogisticsActions {
         }
     }
 
-    /** What this pass packed of each kind, by Create's own requests; {@code lost} when those can't be read. */
-    private static long[] packed(Order order, long[] lost) {
-        if (!requestsReadable) return lost;
+    /** What this pass packed of each kind, by Create's own requests; {@link #byLoss} when those can't be read. */
+    private static long[] packed(Order order, Pass pass, long[] lost) {
+        if (!requestsReadable) return byLoss(pass, lost);
         try {
             long[] result = new long[order.kinds.size()];
             // No lambda: its hidden method would name Create's class in this class's own signatures.
@@ -232,8 +239,27 @@ public final class CreateLogisticsActions {
             return result;
         } catch (LinkageError missing) {
             unreadable(missing);
-            return lost;
+            return byLoss(pass, lost);
         }
+    }
+
+    /** What the store lost; null if it showed several of the ordered kinds, and they may all come out of one stock. */
+    private static long[] byLoss(Pass pass, long[] lost) {
+        int shown = 0;
+        boolean moved = false;
+        for (int kind = 0; kind < lost.length; kind++) {
+            if (pass.before()[kind] > 0) shown++;
+            if (lost[kind] > 0) moved = true;
+        }
+        return !moved || shown < 2 || separateSlots(pass) ? lost : null;
+    }
+
+    /** The game's or Create's own store behind NeoForge's or Create's own handler: each slot holds its own items. */
+    private static boolean separateSlots(Pass pass) {
+        String store = pass.store().owner().getClass().getName();
+        String handler = pass.packager().handler().getClass().getName();
+        return (store.startsWith("net.minecraft.") || store.startsWith("com.simibubi.create."))
+                && (handler.startsWith("net.neoforged.neoforge.items.") || handler.startsWith("com.simibubi.create."));
     }
 
     private static List<ItemStack> distinctKinds(List<ItemStack> requested) {
@@ -298,13 +324,19 @@ public final class CreateLogisticsActions {
     /**
      * One withdrawal per store and kind. {@code whole}: null instead of leaving out a store that cannot be named.
      * A kind of which the store shows less gone than was packed is one gap; a store that shows nothing gone (a Creative
-     * Crate) stays silent.
+     * Crate) stays silent. Stores where nobody can say what was packed have no withdrawal, and are one gap for the order.
      */
     private static List<InventoryTransactionEvidence> evidence(Order order, boolean whole) {
         ServerPlayer player = order.player;
         var rows = new ArrayList<InventoryTransactionEvidence>();
         long sequence = 0;
-        for (Withdrawal withdrawal : order.withdrawals.values()) {
+        boolean unclear = false;
+        for (var entry : order.withdrawals.entrySet()) {
+            if (order.unclear.contains(entry.getKey())) {
+                unclear = true;
+                continue;
+            }
+            Withdrawal withdrawal = entry.getValue();
             ContainerTarget target = withdrawal.store().binding().currentTarget().orElse(null);
             if (target == null) {
                 if (whole) return null;
@@ -327,6 +359,10 @@ public final class CreateLogisticsActions {
                         EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE));
             }
         }
+        if (unclear && ContainerTransactionRecordingPolicy.enabled(DIRECTION)) {
+            RecordingGaps.drop(AdapterKey.CREATE, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
+                    "stock order: several forms from one stock");
+        }
         return rows;
     }
 
@@ -348,6 +384,8 @@ public final class CreateLogisticsActions {
         final long when;
         final Map<Address, Store> stores = new LinkedHashMap<>();
         final Map<Address, Withdrawal> withdrawals = new LinkedHashMap<>();
+        /** Packagers of which a pass couldn't be told ({@link #byLoss}): their other passes alone would be too few. */
+        final Set<Address> unclear = new HashSet<>();
         /** The measured pass's requests, each with its amount before the pass. By identity: Create changes them. */
         final Map<PackagingRequest, Integer> open = new IdentityHashMap<>();
         boolean measuring;

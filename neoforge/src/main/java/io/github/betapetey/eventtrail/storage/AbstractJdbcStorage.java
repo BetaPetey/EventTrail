@@ -830,7 +830,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * Every list (DB size A): present, with its columns, primary key, unique key, byte-exact text collation and ids
      * that are never reused.
      */
-    private void validateListTables(Connection connection) throws SQLException {
+    void validateListTables(Connection connection) throws SQLException {
         for (LogList list : activeLists()) {
             TableIdentity table = findTable(connection, listTableName(list));
             if (table == null) throw new SQLException(MISSING_LIST_TABLE_MESSAGE);
@@ -1828,7 +1828,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         }
     }
 
-    private void validateSchemaVersionTable(Connection connection) throws SQLException {
+    void validateSchemaVersionTable(Connection connection) throws SQLException {
         TableIdentity table = findTable(connection, SCHEMA_VERSION_TABLE);
         if (table == null) {
             throw new SQLException("EventTrail database schema-version table is missing.");
@@ -1940,7 +1940,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
      * Any difference is an incomplete database, refused with {@link #MISSING_KEY_TABLE_MESSAGE} or a column
      * message; it is never repaired.
      */
-    private void validateThingKeyTable(Connection connection) throws SQLException {
+    void validateThingKeyTable(Connection connection) throws SQLException {
         TableIdentity names = findTable(connection, thingNameTableName());
         if (names == null) throw new SQLException(MISSING_KEY_TABLE_MESSAGE);
         Map<String, SchemaColumn> nameColumns = readSchemaColumns(connection, names);
@@ -3147,7 +3147,13 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
     /** Status lines of design-02 11.2 (plain text); empty without a spool. */
     public final List<String> spoolStatusLines() {
         DiskSpool diskSpool = spool;
-        return diskSpool == null ? List.of() : DiskSpool.statusLines(diskSpool.stats(), diskSpool.settings());
+        if (diskSpool == null) return List.of();
+        List<String> lines = DiskSpool.statusLines(diskSpool.stats(), diskSpool.settings());
+        String refused = diskSpool.lateRefusal();
+        if (refused == null) return lines;
+        List<String> all = new java.util.ArrayList<>(lines);
+        all.add(Math.min(1, all.size()), refused);
+        return List.copyOf(all);
     }
 
     /** Actions waiting on disk or in staging (the "Audit logging: Backlogged" line, design-01 11); 0 without a spool. */
@@ -3292,6 +3298,8 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
         spool = created;
         DiskSpool.OpenOutcome outcome = created.awaitOpen(DiskSpool.OPEN_WAIT_MILLIS);
         spoolOpenOutcome = outcome;
+        Throwable refusedAtOpen = created.takeRefusal();
+        if (refusedAtOpen != null) throw unexpectedSpoolContent(refusedAtOpen);
         if (outcome.disabled()) {
             created.disabledWaiting = Math.max(0L, outcome.disabledWaiting());
             if (outcome.disabledWaiting() > 0) {
@@ -3341,7 +3349,15 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
             throw fatal;
         } catch (Throwable failure) {
             created.turnOff(failure instanceof SpoolFile.SpoolOff off ? off.reason : "unexpected-failure", failure);
+            Throwable refusal = created.takeRefusal();
+            if (refusal != null) throw unexpectedSpoolContent(refusal);
         }
+    }
+
+    /** The disk spool's file isn't as EventTrail makes it: recording stays off for this start. */
+    private static SQLException unexpectedSpoolContent(Throwable refusal) {
+        return new SQLException("EventTrail does not use its disk spool's file: it holds something that EventTrail"
+                + " does not make", refusal);
     }
 
     @FunctionalInterface
@@ -3833,6 +3849,7 @@ public abstract class AbstractJdbcStorage implements AdvancedLogStorage {
                         }
                     } catch (Exception failure) {
                         diskSpool.turnOff("unexpected-failure", failure);
+                        diskSpool.tellLateRefusal();
                     }
                 }
                 return false;

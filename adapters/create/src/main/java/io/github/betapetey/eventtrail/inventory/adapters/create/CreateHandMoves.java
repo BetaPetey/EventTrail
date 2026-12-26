@@ -10,6 +10,7 @@ import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
 import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.events.platform.ReceivingStore;
+import io.github.betapetey.eventtrail.events.platform.UnprovenOwner;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -51,7 +52,8 @@ final class CreateHandMoves {
     static Click atBlock(Level level, BlockPos clicked, Player player, String provider) {
         try {
             if (!(level instanceof ServerLevel server) || !(player instanceof ServerPlayer real)
-                    || real.level() != server || !CreateOpeningScope.human(real)) return null;
+                    || real.level() != server || !CreateOpeningScope.human(real)
+                    || UnprovenOwner.names(real)) return null; // a shot of theirs that they did not fire is ticking
             BlockPos pos = clicked.immutable();
             BlockEntity owner = server.getBlockEntity(pos);
             if (owner == null) return null;

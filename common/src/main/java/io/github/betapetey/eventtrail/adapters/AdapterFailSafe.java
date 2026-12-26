@@ -692,7 +692,9 @@ public final class AdapterFailSafe {
                     : state.detail() + " is missing";
             return OptionalIntegrationCompatibility.LOG_MARKER + " " + name(state.key())
                     + ": EventTrail's adapter is off until the server restarts because " + because
-                    + " (at " + state.site() + "). Its actions are not recorded; no generic fallback is used for them.";
+                    + " (at " + state.site() + "). " + (state.key() == AdapterKey.CREATE_CLICKS
+                            ? "The general rules still apply to those clicks."
+                            : "Its actions are not recorded; no generic fallback is used for them.");
         }
 
         private static String firstSkipMessage(SkipKey key, Throwable failure) {

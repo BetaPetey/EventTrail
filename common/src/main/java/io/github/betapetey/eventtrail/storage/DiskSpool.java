@@ -2,6 +2,7 @@ package io.github.betapetey.eventtrail.storage;
 
 import io.github.betapetey.eventtrail.audit.SchemaV1Row;
 import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
+import io.github.betapetey.eventtrail.util.EventTrailFailure;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -23,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
@@ -405,6 +407,10 @@ final class DiskSpool {
     private SpoolFile file;  // spool thread (and writer reads) under spoolLock
     private volatile State state = State.STARTING;
     private volatile String offReason;
+    /** Why the file's content was refused, until somebody has told it ({@link #takeRefusal}). */
+    private final AtomicReference<Throwable> untoldRefusal = new AtomicReference<>();
+    /** The refusal for the status, when it came after the start had gone on; otherwise null. */
+    private volatile String lateRefusal;
     private volatile String damagedReason;
     private final Object damageLock = new Object();
     private volatile String replayStoppedReason;
@@ -543,6 +549,7 @@ final class DiskSpool {
     SpoolFile.Binding binding() { return binding; }
     State state() { return state; }
     String offReason() { return offReason; }
+    String lateRefusal() { return lateRefusal; }
     String damagedReason() { return damagedReason; }
     String replayStoppedReason() { return replayStoppedReason; }
     boolean replayPaused() { return replayPaused; }
@@ -614,6 +621,7 @@ final class DiskSpool {
             // init gave up waiting (design-02 5.1 step 2): this thread closes and releases, never init.
             closeFileQuietly(false);
             if (state != State.OFF) turnOff("open-timeout", null);
+            tellLateRefusal();
             return;
         }
         if (!outcome.usable()) return;
@@ -652,6 +660,7 @@ final class DiskSpool {
         try {
             opened = SpoolFile.open(spoolDirectory, binding, settings.capBytes(), settings.factory());
         } catch (SpoolFile.SpoolOff off) {
+            noteRefusal(off);
             turnOff(off.reason, off.getCause());
             return offOutcome(off.reason);
         }
@@ -692,6 +701,7 @@ final class DiskSpool {
                     moved.addAll(fresh.movedNow());
                     current = fresh.file();
                 } catch (SpoolFile.SpoolOff off) {
+                    noteRefusal(off);
                     turnOff(off.reason, off.getCause());
                     return offOutcome(off.reason);
                 }
@@ -718,7 +728,13 @@ final class DiskSpool {
                     List.of(), false);
         } catch (SpoolFile.SpoolOff off) {
             LOGGER.warn("EventTrail disk spool is disabled in the configuration; spool/spool.db could not be read "
-                    + "({}). It is left untouched.", off.reason);
+                    + "({}). It is left untouched. If actions from an earlier run wait in it, they are not written.",
+                    off.reason);
+            if (SpoolFile.UNEXPECTED_CONTENT.equals(off.reason)) {
+                noteRefusal(off);
+                return new OpenOutcome(off.reason, true, -1, null, false, false, false, List.of(), List.of(), List.of(),
+                        false);
+            }
             return new OpenOutcome(null, true, -1, null, false, false, false, List.of(), List.of(), List.of(), false);
         }
     }
@@ -828,7 +844,11 @@ final class DiskSpool {
             install(next.file());
             return new HoldOutcome(next.file().meta(), restored);
         } catch (SpoolFile.SpoolOff off) {
+            noteRefusal(off);
+            // Off already: whoever asked for this step stopped waiting for it, so nobody else tells it.
+            boolean nobodyWaits = state == State.OFF;
             turnOff(off.reason, off.getCause());
+            if (nobodyWaits) tellLateRefusal();
             throw off;
         } finally {
             spoolLock.unlock();
@@ -1787,6 +1807,31 @@ final class DiskSpool {
         LOGGER.warn("EventTrail disk spool is off for this run ({}); actions the database writer cannot take are "
                 + "refused and counted as before.{}", reason, cause == null ? ""
                 : " (" + EventTrailDiagnostics.safeFailureSummary(cause) + ")");
+    }
+
+    private void noteRefusal(SpoolFile.SpoolOff off) {
+        if (SpoolFile.UNEXPECTED_CONTENT.equals(off.reason)) untoldRefusal.set(off.getCause());
+    }
+
+    /**
+     * Gives the refusal to exactly one caller, or null. A start that stops waiting says so first and asks here then; the
+     * spool thread notes the refusal first and then looks whether anybody waits. So one of the two always tells it.
+     */
+    Throwable takeRefusal() {
+        return untoldRefusal.getAndSet(null);
+    }
+
+    /** The start went on without this file, so recording stays on; the log and the status say what was found. */
+    void tellLateRefusal() {
+        Throwable refusal = takeRefusal();
+        if (refusal == null) return;
+        offReason = SpoolFile.UNEXPECTED_CONTENT;
+        if (state != State.CLOSED) state = State.OFF;
+        lateRefusal = "Recording goes on, but without the disk spool. "
+                + EventTrailFailure.find(refusal).map(EventTrailFailure::explanation).orElse(SpoolFile.UNEXPECTED_CONTENT)
+                + " " + EventTrailFailure.MOVE_ONLY_THE_SPOOL_FOLDER
+                + " Until then, a later start may record nothing at all.";
+        LOGGER.error("EventTrail disk spool: {}", lateRefusal);
     }
 
     // ---- close (design-02 5.2) ------------------------------------------------------------------------------

@@ -65,6 +65,7 @@ io.github.betapetey.eventtrail.inventory.adapters.cobblemon.CobblemonLecternFoss
 io.github.betapetey.eventtrail.inventory.adapters.corpse.CorpseGraveSpec	corpse	corpse	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateBlockTargets	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateBracketActions	create	create	support
+io.github.betapetey.eventtrail.inventory.adapters.create.CreateClickedHolderActions	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateCopycatActions	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateDirectStoreReader	create	create	support
 io.github.betapetey.eventtrail.inventory.adapters.create.CreateEnderMountedAnchor	create+enderstorage	create,enderstorage	support
@@ -298,6 +299,7 @@ io.github.betapetey.eventtrail.mixin.create.CreateBeltDirectStoreMixin	create	cr
 io.github.betapetey.eventtrail.mixin.create.CreateBracketPutMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateBracketWrenchMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCarriageMotionMixin	create	create	mixin
+io.github.betapetey.eventtrail.mixin.create.CreateClickedHolderMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateContraptionPauseMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateControlledMotionMixin	create	create	mixin
 io.github.betapetey.eventtrail.mixin.create.CreateCopycatMixin	create	create	mixin

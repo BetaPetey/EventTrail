@@ -2,7 +2,7 @@ package io.github.betapetey.eventtrail.core;
 
 import io.github.betapetey.eventtrail.util.EventTrailFailure;
 
-/** Fixed presentation text from enum-only facts; never accepts exception text or paths. */
+/** Fixed texts and enum names, and what {@link EventTrailFailure#found} names; never exception text or paths. */
 public final class RecordingAnnouncements {
     private RecordingAnnouncements() {}
 

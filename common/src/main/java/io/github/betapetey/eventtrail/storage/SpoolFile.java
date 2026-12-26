@@ -59,6 +59,8 @@ final class SpoolFile {
      * {@link DiskSpool.Settings#deleteKeptAfterRetention()} so both branches are unit-tested.
      */
     static final boolean DELETE_KEPT_AFTER_RETENTION = true;
+    /** The file isn't as EventTrail makes it, so it isn't used. */
+    static final String UNEXPECTED_CONTENT = "unexpected-content";
     static final int SQLITE_CORRUPT = 11;
     static final int SQLITE_FULL = 13;
     static final int SQLITE_NOTADB = 26;
@@ -200,6 +202,11 @@ final class SpoolFile {
             String reason = marker ? null : headerReason(file.databasePath);
             Meta readable = null;
             if (reason == null) {
+                String named = SQLiteContentCheck.unexpectedJournal(file.databasePath);
+                if (named != null) {
+                    file.releaseQuietly();
+                    throw unexpectedContent(named, "-journal");
+                }
                 try {
                     file.connection = connect(factory, file.databasePath);
                 } catch (SpoolOff off) {
@@ -209,6 +216,10 @@ final class SpoolFile {
             }
             if (reason == null) try {
                 Identity identity = file.probeIdentity();
+                if (identity.unexpected != null) {
+                    file.closeAndRelease(false);
+                    throw unexpectedContent(identity.unexpected);
+                }
                 if (identity.fresh && !marker) {
                     try {
                         file.createFresh(binding);
@@ -237,7 +248,8 @@ final class SpoolFile {
                     return new Opened(file, false, notClean, notClean && !closedUnmarked && !walExisted,
                             List.copyOf(moved), closedUnmarked);
                 }
-                if (readable == null && marker) readable = file.tryReadMeta();
+                // Only a file that is in order in every way tells how many actions wait; any other is set aside without it.
+                if (readable == null && marker && !identity.fresh && identity.reason == null) readable = file.tryReadMeta();
             } catch (SQLException failure) {
                 int code = primaryCode(failure);
                 if (code == SQLITE_NOTADB) {
@@ -261,9 +273,61 @@ final class SpoolFile {
         throw new SpoolOff("set-aside-move-failed", null);
     }
 
+    // ---- the file's own tables ------------------------------------------------------------------------------
+
+    private static final String META_TABLE_SQL = """
+            CREATE TABLE spool_meta (
+              one INTEGER PRIMARY KEY CHECK (one = 1),
+              spool_id BLOB NOT NULL CHECK (length(spool_id) = 16),
+              backend INTEGER NOT NULL CHECK (backend IN (1, 2, 3)),
+              server_id TEXT NOT NULL,
+              created_millis INTEGER NOT NULL,
+              position_created INTEGER NOT NULL CHECK (position_created IN (0, 1)),
+              high_water INTEGER NOT NULL,
+              replayed_through INTEGER NOT NULL,
+              waiting_frames INTEGER NOT NULL, waiting_rows INTEGER NOT NULL, waiting_bytes INTEGER NOT NULL,
+              unreadable_frames INTEGER NOT NULL, unreadable_rows INTEGER NOT NULL,
+              unreadable_bytes INTEGER NOT NULL,
+              clean INTEGER NOT NULL CHECK (clean IN (0, 1, 2)))""";
+    private static final String FRAME_TABLE_SQL = """
+            CREATE TABLE spool_frame (
+              seq INTEGER PRIMARY KEY,
+              appended_at INTEGER NOT NULL,
+              row_count INTEGER NOT NULL CHECK (row_count BETWEEN 1 AND 1024),
+              min_row_ts INTEGER NOT NULL,
+              payload BLOB NOT NULL,
+              crc32c INTEGER NOT NULL,
+              unreadable INTEGER NOT NULL DEFAULT 0 CHECK (unreadable IN (0, 1)))""";
+    /** EventTrail's two tables, and SQLite's own statistics, which an admin's ANALYZE leaves. */
+    private static final Set<String> OBJECTS = Set.of("table:spool_meta:spool_meta", "table:spool_frame:spool_frame",
+            "table:sqlite_stat1:sqlite_stat1", "table:sqlite_stat4:sqlite_stat4");
+
+    /** What isn't as EventTrail makes it, or null. A file of another version has its own answer. */
+    private static String unexpectedContent(Statement st) throws SQLException {
+        SQLiteContentCheck.restrictSchema(st);
+        List<SQLiteContentCheck.Row> rows = SQLiteContentCheck.read(st);
+        String found = SQLiteContentCheck.otherKind(rows);
+        if (found != null) return found;
+        if (!saysDiskSpool(st)) return null;
+        return SQLiteContentCheck.unexpected(rows, OBJECTS, List.of(META_TABLE_SQL, FRAME_TABLE_SQL));
+    }
+
+    private static boolean saysDiskSpool(Statement st) throws SQLException {
+        return scalar(st, "PRAGMA application_id") == APPLICATION_ID && scalar(st, "PRAGMA user_version") == USER_VERSION;
+    }
+
+    private static SpoolOff unexpectedContent(String found) { return unexpectedContent(found, ""); }
+
+    private static SpoolOff unexpectedContent(String found, String suffix) {
+        return new SpoolOff(UNEXPECTED_CONTENT, SQLiteContentCheck.refusal(EventTrailFailure.Code.SPOOL_UNEXPECTED_CONTENT,
+                DiskSpool.DIRECTORY + "/" + FILE_NAME + suffix, found, EventTrailFailure.Phase.STORAGE_INITIALIZATION));
+    }
+
     // ---- open helpers ---------------------------------------------------------------------------------------
 
-    private record Identity(boolean fresh, String reason) {}
+    private record Identity(boolean fresh, String reason, String unexpected) {
+        private Identity(boolean fresh, String reason) { this(fresh, reason, null); }
+    }
 
     /** A read-back that does not match its setting (design-02 3.3: spool off, reason settings-readback). */
     static final class ReadbackMismatch extends SQLException {
@@ -308,12 +372,14 @@ final class SpoolFile {
         Path database = spoolDirectory.resolve(FILE_NAME);
         String reason = headerReason(database);
         if (reason != null) throw new SpoolOff(reason, null);
+        String named = SQLiteContentCheck.unexpectedJournal(database);
+        if (named != null) throw unexpectedContent(named, "-journal");
         boolean walExists = existsNoFollow(spoolDirectory.resolve(FILE_NAME + "-wal"));
         SQLiteFileOwnership owner = acquireLease(database);
         try (Connection c = connectUrl(factory, "jdbc:sqlite:" + database.toAbsolutePath().toUri()
                 + "?mode=ro&immutable=1");
              Statement st = c.createStatement();
-             ResultSet rs = st.executeQuery("SELECT waiting_frames, clean FROM spool_meta WHERE one = 1")) {
+             ResultSet rs = peekMeta(st)) {
             if (!rs.next()) throw new SpoolOff("meta-invalid", null);
             long waiting = rs.getLong(1);
             boolean clean = rs.getInt(2) == 1;
@@ -325,6 +391,14 @@ final class SpoolFile {
             try { owner.releaseOnlyAfterQuiescent(); }
             catch (IOException | RuntimeException ignored) { /* poisoned, kept */ }
         }
+    }
+
+    private static ResultSet peekMeta(Statement st) throws SQLException, SpoolOff {
+        String found = unexpectedContent(st);
+        if (found != null) throw unexpectedContent(found);
+        // Not a disk spool of this version.
+        if (!saysDiskSpool(st)) throw new SpoolOff("unknown-format", null);
+        return st.executeQuery("SELECT waiting_frames, clean FROM spool_meta WHERE one = 1");
     }
 
     private static Connection connect(ConnectionFactory factory, Path database) throws SpoolOff {
@@ -402,6 +476,8 @@ final class SpoolFile {
         try (Statement st = connection.createStatement()) {
             st.execute("PRAGMA locking_mode=EXCLUSIVE");
             requireText(st, "PRAGMA locking_mode", "exclusive", "locking_mode");
+            String unexpected = unexpectedContent(st);
+            if (unexpected != null) return new Identity(false, UNEXPECTED_CONTENT, unexpected);
             long applicationId = scalar(st, "PRAGMA application_id");
             long userVersion = scalar(st, "PRAGMA user_version");
             long objects = scalar(st, "SELECT count(*) FROM sqlite_master");
@@ -458,29 +534,8 @@ final class SpoolFile {
         long now = System.currentTimeMillis();
         begin();
         try (Statement st = connection.createStatement()) {
-            st.execute("""
-                    CREATE TABLE spool_meta (
-                      one INTEGER PRIMARY KEY CHECK (one = 1),
-                      spool_id BLOB NOT NULL CHECK (length(spool_id) = 16),
-                      backend INTEGER NOT NULL CHECK (backend IN (1, 2, 3)),
-                      server_id TEXT NOT NULL,
-                      created_millis INTEGER NOT NULL,
-                      position_created INTEGER NOT NULL CHECK (position_created IN (0, 1)),
-                      high_water INTEGER NOT NULL,
-                      replayed_through INTEGER NOT NULL,
-                      waiting_frames INTEGER NOT NULL, waiting_rows INTEGER NOT NULL, waiting_bytes INTEGER NOT NULL,
-                      unreadable_frames INTEGER NOT NULL, unreadable_rows INTEGER NOT NULL,
-                      unreadable_bytes INTEGER NOT NULL,
-                      clean INTEGER NOT NULL CHECK (clean IN (0, 1, 2)))""");
-            st.execute("""
-                    CREATE TABLE spool_frame (
-                      seq INTEGER PRIMARY KEY,
-                      appended_at INTEGER NOT NULL,
-                      row_count INTEGER NOT NULL CHECK (row_count BETWEEN 1 AND 1024),
-                      min_row_ts INTEGER NOT NULL,
-                      payload BLOB NOT NULL,
-                      crc32c INTEGER NOT NULL,
-                      unreadable INTEGER NOT NULL DEFAULT 0 CHECK (unreadable IN (0, 1)))""");
+            st.execute(META_TABLE_SQL);
+            st.execute(FRAME_TABLE_SQL);
             try (PreparedStatement insert = connection.prepareStatement(
                     "INSERT INTO spool_meta VALUES (1, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)")) {
                 insert.setBytes(1, id);

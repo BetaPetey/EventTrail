@@ -42,6 +42,16 @@ import java.util.concurrent.ConcurrentHashMap;
 final class SQLiteFileOwnership {
     private static final LinkOption[] NO_FOLLOW = {LinkOption.NOFOLLOW_LINKS};
     private static final Object ACQUISITION = new Object();
+    /**
+     * The byte of the sidecar that only one owner can lock, far behind the end of that always empty file. Windows
+     * lets nobody else read a byte that is locked exclusively, so a world backup failed while this was byte 0.
+     */
+    static final long LEASE_POSITION = 0x40000000L;
+    /**
+     * The byte that 1.0.0-alpha locks exclusively. A shared lock on it refuses that version and is refused by it,
+     * and everybody can still read the file.
+     */
+    static final long ALPHA_LEASE_POSITION = 0L;
     // A bounded local-filesystem support profile, not a claim of Unix runtime
     // qualification. WAL's shared-memory protocol does not support network filesystems.
     private static final Set<String> LOCAL_UNIX_TYPES =
@@ -82,6 +92,7 @@ final class SQLiteFileOwnership {
     private Pin sidecarPin;
     private FileChannel channel;
     private FileLock lock;
+    private FileLock alphaLock;
     private Identity identity;
     private boolean createdDatabase;
     private boolean released;
@@ -148,11 +159,16 @@ final class SQLiteFileOwnership {
                 }
                 owner.identity = owner.sidecarPin.identity();
                 if (OWNERS.putIfAbsent(owner.identity, owner) != null) throw alreadyOwned();
-                owner.channel = FileChannel.open(owner.sidecarPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+                // READ too: a shared lock needs a channel that can read.
+                owner.channel = FileChannel.open(owner.sidecarPath, StandardOpenOption.READ, StandardOpenOption.WRITE,
+                        LinkOption.NOFOLLOW_LINKS);
                 owner.sidecarPin.verify(owner.sidecarPath);
-                try { owner.lock = owner.channel.tryLock(0L, 1L, false); }
+                try {
+                    owner.lock = owner.channel.tryLock(LEASE_POSITION, 1L, false);
+                    if (owner.lock != null) owner.alphaLock = owner.channel.tryLock(ALPHA_LEASE_POSITION, 1L, true);
+                }
                 catch (OverlappingFileLockException conflict) { throw ownerConflict(vanishing); }
-                if (owner.lock == null) throw ownerConflict(vanishing);
+                if (owner.lock == null || owner.alphaLock == null) throw ownerConflict(vanishing);
                 observation.beforeLeaseRevalidation();
                 // A cooperating creator may have changed the family since preflight.
                 // Recheck under the same lease before allowing a fresh database.
@@ -538,7 +554,7 @@ final class SQLiteFileOwnership {
                     EventTrailFailure.Backend.SQLITE, FileRole.UNKNOWN));
             throw new EventTrailFailure.FailureIOException(safe, poison);
         }
-        if (released || lock == null || !lock.isValid()
+        if (released || lock == null || !lock.isValid() || alphaLock == null || !alphaLock.isValid()
                 || OWNERS.get(identity) != this) {
             throw new IOException("SQLite database ownership is not proven; new database work is denied.");
         }
@@ -585,7 +601,7 @@ final class SQLiteFileOwnership {
         if (databasePin != null) { databasePin.close(); databasePin = null; }
         if (sidecarPin != null) { sidecarPin.close(); sidecarPin = null; }
         directory.close();
-        if (channel != null) { channel.close(); channel = null; lock = null; }
+        if (channel != null) { channel.close(); channel = null; lock = null; alphaLock = null; }
     }
 
     private void verifyDirectory() throws IOException {
