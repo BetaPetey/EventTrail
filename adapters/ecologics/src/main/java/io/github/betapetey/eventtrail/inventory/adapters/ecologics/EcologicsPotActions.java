@@ -2,12 +2,14 @@ package io.github.betapetey.eventtrail.inventory.adapters.ecologics;
 
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -45,7 +47,7 @@ public final class EcologicsPotActions {
     private static final String POT_BLOCK = "samebutdifferent.ecologics.block.PotBlock";
     private static final String POT_ENTITY = "samebutdifferent.ecologics.block.entity.PotBlockEntity";
     private static final int POT_SLOTS = 9;
-    /** The classes whose block positions this adapter records itself; GF-DIRECTSTORE, when it lands, refuses these positions. */
+    /** The classes whose blocks this adapter records itself; finishInteraction claims the block of each move. */
     public static final Set<String> OWNED_CLASS_NAMES = Set.of(
             POT_BLOCK, POT_ENTITY);
 
@@ -85,11 +87,18 @@ public final class EcologicsPotActions {
 
     public static void finishPacket(Packet packet, boolean completed) {
         if (packet == null) return;
+        // The claimed put still has no entry, and nothing else has counted it.
+        boolean owed = false;
         try {
-            if (PACKET.get() != packet || !completed || !packet.valid || INTERACTION.get() != null
-                    || packet.deposit == null || !packet.sameMode() || !enabled(packet.player)
-                    || packet.player.serverLevel() != packet.level || !packet.hasOriginalPot()
-                    || !ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT)) return;
+            owed = PACKET.get() == packet && packet.deposit != null
+                    && ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT);
+            if (!owed || !completed || !packet.valid || INTERACTION.get() != null || !packet.sameMode()
+                    || !eligible(packet.player) || packet.player.serverLevel() != packet.level
+                    || !packet.hasOriginalPot()) return;
+            if (!EventTrailManager.getInstance().admitCapture()) {
+                owed = false; // counted there
+                return;
+            }
 
             Deposit deposit = packet.deposit;
             var location = deposit.frame().currentLocation().orElse(null);
@@ -109,15 +118,19 @@ public final class EcologicsPotActions {
                 var records = InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite());
                 if (packet.valid && packet.sameMode()) batch.addAll(records);
             });
+            owed = recorded && !packet.valid; // the batch stayed empty
             if (!recorded) {
                 actionNotRecorded("adapter:EcologicsPotActions.finishPacket",
                         new IllegalStateException("Ecologics Pot deposit batch was refused"));
             }
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            owed = false; // counted there
             actionNotRecorded("adapter:EcologicsPotActions.finishPacket", failure);
         } finally {
             packet.valid = false;
             if (PACKET.get() == packet) PACKET.remove();
+            if (owed) RecordingGaps.drop(AdapterKey.ECOLOGICS, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
+                    "Ecologics Pot click that was not one finished put");
         }
     }
 
@@ -243,6 +256,8 @@ public final class EcologicsPotActions {
                     || !interaction.valid || !packet.valid) return;
             // Publish at packet return so a second Pot move or a failed packet discards the deposit.
             packet.deposit = interaction.deposit;
+            // From here on this adapter speaks for the click: the general direct-store rule closes before it.
+            DirectStoreClaims.claimForAction(packet.level, packet.pos);
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             packet.valid = false;
             actionNotRecorded("adapter:EcologicsPotActions.finishInteraction", failure);

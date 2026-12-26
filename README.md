@@ -48,7 +48,7 @@ client it stays off and does nothing. Other Minecraft versions and loaders are f
 
 1. Stop the server and back up the world (and your database, if EventTrail will use MySQL or PostgreSQL).
 2. Put the EventTrail jar in the dedicated server's `mods` folder. Use only the main jar, named
-   `EventTrail-neoforge-1.21.1-<version>.jar`, for example `EventTrail-neoforge-1.21.1-1.0.0-alpha.jar`; do not
+   `EventTrail-neoforge-1.21.1-<version>.jar`, for example `EventTrail-neoforge-1.21.1-1.0.1-alpha.jar`; do not
    install development helper or test jars. EventTrail works only
    on a dedicated server: in a game's own `mods` folder, for single-player or LAN, it stays off.
 3. Start the server once. EventTrail creates its configuration file, `config/eventtrail-server.properties`, and, with
@@ -555,7 +555,7 @@ Linux and macOS:
 ./gradlew build
 ```
 
-The first build downloads Gradle, NeoForge and the Minecraft development files, so it needs internet access and takes several minutes. The mod jar is written to `neoforge/build/libs/` as `EventTrail-neoforge-1.21.1-<mod version>.jar` (for 1.0.0-alpha, `EventTrail-neoforge-1.21.1-1.0.0-alpha.jar`), and that folder holds only this jar.
+The first build downloads Gradle, NeoForge and the Minecraft development files, so it needs internet access and takes several minutes. The mod jar is written to `neoforge/build/libs/` as `EventTrail-neoforge-1.21.1-<mod version>.jar` (for 1.0.1-alpha, `EventTrail-neoforge-1.21.1-1.0.1-alpha.jar`), and that folder holds only this jar.
 
 ## Running a development server
 

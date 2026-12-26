@@ -3,6 +3,7 @@ package io.github.betapetey.eventtrail.inventory.adapters.cobblemon;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.adapters.MissingAdapterMemberException;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
@@ -10,6 +11,7 @@ import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
 import io.github.betapetey.eventtrail.events.platform.CommandEntryCount;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
+import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator.Snapshot;
 import io.github.betapetey.eventtrail.inventory.action.PhysicalInventoryActionCorrelator.Transfer;
@@ -97,6 +99,9 @@ public final class CobblemonLecternFossilActions {
                     frame, System.currentTimeMillis(), id, snapshot(device, inventory), player.isCreative(),
                     handStack.copy(), CommandEntryCount.count(), spillsBefore);
             PACKET.set(packet);
+            // The general direct-store rule sees the analyzer's fossils too, and closes before this packet does.
+            if (device.kind() == Kind.FOSSIL) packet.claim = DirectStoreClaims.claim(level, device.rowPos());
+            packet.holder = device.holder();
             return packet;
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             failed("adapter:CobblemonLecternFossilActions.beginPacket", failure);
@@ -106,13 +111,19 @@ public final class CobblemonLecternFossilActions {
 
     public static void finishPacket(Packet packet, boolean normalReturn) {
         if (packet == null) return;
+        // Whether a move of the claimed machine's fossils still has no entry, and nothing else has counted it.
+        boolean open = packet.claim != null;
         try {
             ServerPlayer player = packet.player;
             ServerLevel level = packet.level;
-            if (PACKET.get() != packet || !normalReturn || !packet.valid || !enabled(player)
+            if (PACKET.get() != packet || !normalReturn || !packet.valid || !eligible(player)
                     || player.serverLevel() != level || player.getInventory() != packet.inventory
                     || !ordinary(packet.inventory) || player.containerMenu != player.inventoryMenu
                     || !level.hasChunkAt(packet.pos) || player.isCreative() != packet.creative) return;
+            if (!EventTrailManager.getInstance().admitCapture()) {
+                open = false; // counted there
+                return;
+            }
 
             // The lectern swaps its block entity. Resolve both sides from the world, without retaining the old entity.
             Device device = device(level, packet.pos, player.getItemInHand(packet.hand), packet.lecternTake());
@@ -140,12 +151,44 @@ public final class CobblemonLecternFossilActions {
                     batch.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite()));
                 }
             });
+            open = false; // written, or refused and counted by the storage
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            open = false; // counted there
             actionNotRecorded(failure);
         } finally {
             packet.valid = false;
             if (PACKET.get() == packet) PACKET.remove();
+            if (packet.claim != null) packet.claim.close();
+            if (open && fossilsMoved(packet)) {
+                RecordingGaps.drop(AdapterKey.COBBLEMON, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
+                        "Fossil machine click that was not one finished move");
+            }
         }
+    }
+
+    /** Whether the machine holds other fossils than when the click began, or is gone, or another one stands there. */
+    private static boolean fossilsMoved(Packet packet) {
+        Map<InventoryItemIdentity, Long> now = null;
+        try {
+            Device device = packet.level.hasChunkAt(packet.rowPos)
+                    ? device(packet.level, packet.rowPos, ItemStack.EMPTY, false) : null;
+            if (device != null && device.holder() == packet.holder) now = device.totals();
+        } catch (RuntimeException | LinkageError | StackOverflowError unreadable) {
+            // Nobody can say: it counts as moved.
+        }
+        Map<InventoryItemIdentity, Long> before = packet.before.device();
+        if (now == null) {
+            return ContainerTransactionRecordingPolicy.enabled(TransactionDirection.DEPOSIT)
+                    || !before.isEmpty() && ContainerTransactionRecordingPolicy.enabled(TransactionDirection.WITHDRAWAL);
+        }
+        Set<InventoryItemIdentity> items = new HashSet<>(before.keySet());
+        items.addAll(now.keySet());
+        for (InventoryItemIdentity item : items) {
+            long change = now.getOrDefault(item, 0L) - before.getOrDefault(item, 0L);
+            if (change != 0 && ContainerTransactionRecordingPolicy.enabled(
+                    change > 0 ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL)) return true;
+        }
+        return false;
     }
 
     /**
@@ -251,7 +294,7 @@ public final class CobblemonLecternFossilActions {
             for (Object stack : stacks) {
                 addStack(totals, ((ItemStack) stack).copy());
             }
-            return new Device(Kind.FOSSIL, entity, controller.immutable(), totals);
+            return new Device(Kind.FOSSIL, structure, controller.immutable(), totals);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError | StackOverflowError failure) {
             failed("adapter:CobblemonLecternFossilActions.device", failure);
             return null;
@@ -304,10 +347,6 @@ public final class CobblemonLecternFossilActions {
                 && player.serverLevel().getEntity(player.getUUID()) == player;
     }
 
-    private static boolean enabled(ServerPlayer player) {
-        return eligible(player) && EventTrailManager.getInstance().admitCapture();
-    }
-
     private static boolean ordinary(Inventory inventory) {
         return inventory.getClass() == Inventory.class && inventory.getContainerSize() == 41;
     }
@@ -354,7 +393,8 @@ public final class CobblemonLecternFossilActions {
 
     private enum Kind { LECTERN, FOSSIL }
 
-    private record Device(Kind kind, BlockEntity entity, BlockPos rowPos, Map<InventoryItemIdentity, Long> totals) {}
+    /** {@code holder}: the lectern's block entity, or the fossil machine itself, which all its blocks share. */
+    private record Device(Kind kind, Object holder, BlockPos rowPos, Map<InventoryItemIdentity, Long> totals) {}
 
     public static final class Packet {
         private final ServerPlayer player;
@@ -376,6 +416,10 @@ public final class CobblemonLecternFossilActions {
         private final long commandCount;
         /** Item entities already at the lectern when a take began; empty for every other click. */
         private final Set<UUID> spillsBefore;
+        /** The fossil machine's analyzer, claimed from the general direct-store rule; null at a lectern. */
+        private DirectStoreClaims.Claim claim;
+        /** {@link Device#holder} when the click began. */
+        private Object holder;
         private boolean valid = true;
 
         private Packet(ServerPlayer player, ServerLevel level, Inventory inventory, BlockPos pos, InteractionHand hand,

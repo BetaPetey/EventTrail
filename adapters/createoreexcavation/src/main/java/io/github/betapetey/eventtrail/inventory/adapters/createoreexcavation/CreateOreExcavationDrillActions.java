@@ -2,11 +2,13 @@ package io.github.betapetey.eventtrail.inventory.adapters.createoreexcavation;
 
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditLocation;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
 import io.github.betapetey.eventtrail.events.EventTrailEventHandler;
 import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.DirectStoreClaims;
 import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
@@ -36,7 +38,7 @@ import java.util.function.Supplier;
 
 /** Records a single verified drill bit move after its player packet returns normally. */
 public final class CreateOreExcavationDrillActions {
-    /** The classes whose block positions this adapter records itself; GF-DIRECTSTORE, when it lands, refuses these positions. */
+    /** The classes whose blocks this adapter records itself; finishInteraction claims the block of each move. */
     public static final Set<String> OWNED_CLASS_NAMES = Set.of(
             "com.tom.createores.block.entity.ExcavatingBlockEntity",
             "com.tom.createores.block.entity.ExcavatingBlockEntityImpl",
@@ -72,12 +74,19 @@ public final class CreateOreExcavationDrillActions {
 
     public static void finishPacket(Packet packet, boolean completed) {
         if (packet == null) return;
+        // The claimed move still has no entry, and nothing else has counted it.
+        boolean owed = false;
         try {
             Interaction action = packet.finished;
-            if (PACKET.get() != packet || !completed || !packet.valid || INTERACTION.get() != null
-                    || action == null || !enabled(packet.player) || packet.player.serverLevel() != packet.level
-                    || packet.mode != packet.player.gameMode.getGameModeForPlayer()
-                    || !ContainerTransactionRecordingPolicy.enabled(action.move.direction())) return;
+            owed = PACKET.get() == packet && action != null
+                    && ContainerTransactionRecordingPolicy.enabled(action.move.direction());
+            if (!owed || !completed || !packet.valid || INTERACTION.get() != null || !eligible(packet.player)
+                    || packet.player.serverLevel() != packet.level
+                    || packet.mode != packet.player.gameMode.getGameModeForPlayer()) return;
+            if (!EventTrailManager.getInstance().admitCapture()) {
+                owed = false; // counted there
+                return;
+            }
             AuditLocation location = action.frame.currentLocation().orElse(null);
             if (location == null || !packet.valid) return;
 
@@ -94,14 +103,18 @@ public final class CreateOreExcavationDrillActions {
                         EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
                 batch.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite()));
             });
+            owed = false;
             if (!recorded) {
                 actionNotRecorded(new IllegalStateException("Audit storage declined the drill bit move"));
             }
         } catch (Throwable failure) {
+            owed = false; // counted there
             actionNotRecorded(failure);
         } finally {
             packet.valid = false;
             if (PACKET.get() == packet) PACKET.remove();
+            if (owed) RecordingGaps.drop(AdapterKey.CREATE_ORE_EXCAVATION, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
+                    "Drill bit click that was not one finished move");
         }
     }
 
@@ -132,7 +145,7 @@ public final class CreateOreExcavationDrillActions {
             long id = NEXT_INTERACTION.incrementAndGet();
             if (id <= 0) return null;
 
-            Interaction action = new Interaction(packet, frame, System.currentTimeMillis(), id, label);
+            Interaction action = new Interaction(packet, pos, frame, System.currentTimeMillis(), id, label);
             INTERACTION.set(action);
             return action;
         } catch (Throwable failure) {
@@ -228,15 +241,13 @@ public final class CreateOreExcavationDrillActions {
                     && PACKET.get() == packet && packet.valid) {
                 // Commit only when the enclosing packet also returns normally.
                 packet.finished = action;
+                // From here on this adapter speaks for the click: the general direct-store rule closes before it.
+                DirectStoreClaims.claimForAction(packet.level, action.pos);
             }
         } finally {
             action.valid = false;
             if (INTERACTION.get() == action) INTERACTION.remove();
         }
-    }
-
-    private static boolean enabled(ServerPlayer player) {
-        return eligible(player) && EventTrailManager.getInstance().admitCapture();
     }
 
     private static boolean eligible(ServerPlayer player) {
@@ -280,6 +291,7 @@ public final class CreateOreExcavationDrillActions {
 
     private static final class Interaction {
         private final Packet packet;
+        private final BlockPos pos;
         private final AuditBlockLocations.Frame frame;
         private final long when;
         private final long id;
@@ -287,8 +299,10 @@ public final class CreateOreExcavationDrillActions {
         private boolean valid = true;
         private Move move;
 
-        private Interaction(Packet packet, AuditBlockLocations.Frame frame, long when, long id, String label) {
+        private Interaction(Packet packet, BlockPos pos, AuditBlockLocations.Frame frame, long when, long id,
+                            String label) {
             this.packet = packet;
+            this.pos = pos;
             this.frame = frame;
             this.when = when;
             this.id = id;

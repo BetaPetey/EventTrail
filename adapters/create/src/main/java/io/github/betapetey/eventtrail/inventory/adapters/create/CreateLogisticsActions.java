@@ -2,9 +2,12 @@ package io.github.betapetey.eventtrail.inventory.adapters.create;
 
 import com.simibubi.create.content.logistics.packager.PackagerBlockEntity;
 import com.simibubi.create.content.logistics.packager.PackagerItemHandler;
+import com.simibubi.create.content.logistics.packager.PackagingRequest;
 import com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts;
+import io.github.betapetey.eventtrail.EventTrailIds;
 import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
 import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.AuditRecord;
 import io.github.betapetey.eventtrail.core.EventTrailManager;
@@ -20,14 +23,17 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormali
 import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import io.github.betapetey.eventtrail.util.DisplayNameResolver;
+import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.items.IItemHandler;
+import org.apache.logging.log4j.LogManager;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,12 +41,23 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
-/** Records stock withdrawals during the synchronous lifetime of a Create order packet. */
+/**
+ * Records stock withdrawals during the synchronous lifetime of a Create order packet.
+ *
+ * <p>The amount is what the Packager packed: Create lowers its own requests by exactly that. What the store shows less
+ * of has to cover it. The store alone can't say it: where several forms of one material share one stock (a Compacting
+ * Drawer), taking one Iron Ingot also shows 9 Iron Nuggets less.</p>
+ */
 public final class CreateLogisticsActions {
     private static final String PROVIDER = "create-stock-order";
     private static final TransactionDirection DIRECTION = TransactionDirection.WITHDRAWAL;
     private static final AtomicLong NEXT_ID = new AtomicLong();
     private static final ThreadLocal<Packet> CURRENT = new ThreadLocal<>();
+    /**
+     * False once this Create has shown that its requests can't be read: until the restart an order then counts what the store
+     * lost, as 1.0.0-alpha did. Its own switch, so that this never turns off anything else of {@link AdapterKey#CREATE}.
+     */
+    private static volatile boolean requestsReadable = true;
 
     private CreateLogisticsActions() {}
 
@@ -116,6 +133,8 @@ public final class CreateLogisticsActions {
         if (unowned || order.measuring) {
             if (unowned && order.measuring) {
                 order.interrupted = true;
+            } else if (order.measuring) {
+                remember(order, requests);
             }
             original.run();
             return;
@@ -123,7 +142,9 @@ public final class CreateLogisticsActions {
 
         order.measuring = true;
         order.interrupted = false;
+        order.open.clear();
         try {
+            remember(order, requests);
             Pass pass = beginPass(order, locate);
             original.run();
             if (pass != null && !order.interrupted) finishPass(order, pass);
@@ -131,6 +152,31 @@ public final class CreateLogisticsActions {
             order.measuring = false;
             order.interrupted = false;
         }
+    }
+
+    /** Keeps each request with the amount still open: Create lowers it by what it packs, and drops it from its list. */
+    private static void remember(Order order, List<?> requests) {
+        if (!requestsReadable) return;
+        try {
+            for (Object entry : requests) {
+                PackagingRequest request = (PackagingRequest) entry;
+                order.open.putIfAbsent(request, request.getCount());
+            }
+        } catch (LinkageError | ClassCastException missing) {
+            unreadable(missing);
+        } catch (RuntimeException | StackOverflowError failure) {
+            order.interrupted = true;
+            failed("requests", failure);
+        }
+    }
+
+    private static void unreadable(Throwable missing) {
+        requestsReadable = false;
+        LogManager.getLogger(EventTrailIds.MOD_ID).warn("This version of Create, or a mod that changes it, keeps EventTrail"
+                + " from reading what an order packed"
+                + " ({}). Orders are recorded by what the store has less. Where one stock holds several forms of a material, such as"
+                + " ingots and nuggets, ordering two of them at once can show wrong numbers.",
+                EventTrailDiagnostics.sanitizeLogValue(missing.getMessage(), 200));
     }
 
     private static Pass beginPass(Order order, Supplier<Packager> locate) {
@@ -152,15 +198,41 @@ public final class CreateLogisticsActions {
             if (CommandPresence.inCommand()) return;
             Packager packager = pass.packager();
             long[] after = counts(packager.handler(), order.kinds);
+            long[] lost = new long[after.length];
+            for (int kind = 0; kind < after.length; kind++) lost[kind] = Math.max(0L, pass.before()[kind] - after[kind]);
+            long[] packed = packed(order, lost);
             var address = new Address(packager.level(), packager.position());
             var total = order.withdrawals.computeIfAbsent(address,
-                    ignored -> new Withdrawal(pass.store(), new long[after.length]));
+                    ignored -> new Withdrawal(pass.store(), new long[after.length], new long[after.length]));
             if (total.store() != pass.store()) return;
             for (int kind = 0; kind < after.length; kind++) {
-                total.amounts()[kind] += Math.max(0L, pass.before()[kind] - after[kind]);
+                total.packed()[kind] += packed[kind];
+                total.lost()[kind] += lost[kind];
             }
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             failed("readAfter", failure);
+        }
+    }
+
+    /** What this pass packed of each kind, by Create's own requests; {@code lost} when those can't be read. */
+    private static long[] packed(Order order, long[] lost) {
+        if (!requestsReadable) return lost;
+        try {
+            long[] result = new long[order.kinds.size()];
+            // No lambda: its hidden method would name Create's class in this class's own signatures.
+            for (var open : order.open.entrySet()) {
+                PackagingRequest request = open.getKey();
+                for (int kind = 0; kind < result.length; kind++) {
+                    if (ItemStack.isSameItemSameComponents(request.item(), order.kinds.get(kind))) {
+                        result[kind] += Math.max(0, open.getValue() - request.getCount());
+                        break;
+                    }
+                }
+            }
+            return result;
+        } catch (LinkageError missing) {
+            unreadable(missing);
+            return lost;
         }
     }
 
@@ -223,7 +295,11 @@ public final class CreateLogisticsActions {
         }
     }
 
-    /** One withdrawal per store and kind. {@code whole}: null instead of leaving out a store that cannot be named. */
+    /**
+     * One withdrawal per store and kind. {@code whole}: null instead of leaving out a store that cannot be named.
+     * A kind of which the store shows less gone than was packed is one gap; a store that shows nothing gone (a Creative
+     * Crate) stays silent.
+     */
     private static List<InventoryTransactionEvidence> evidence(Order order, boolean whole) {
         ServerPlayer player = order.player;
         var rows = new ArrayList<InventoryTransactionEvidence>();
@@ -235,8 +311,16 @@ public final class CreateLogisticsActions {
                 continue;
             }
             for (int kind = 0; kind < order.kinds.size(); kind++) {
-                long amount = withdrawal.amounts()[kind];
-                if (amount <= 0) continue;
+                long amount = withdrawal.packed()[kind];
+                long lost = withdrawal.lost()[kind];
+                if (amount <= 0 || lost <= 0) continue;
+                if (amount > lost) {
+                    if (ContainerTransactionRecordingPolicy.enabled(DIRECTION)) {
+                        RecordingGaps.drop(AdapterKey.CREATE, RecordingGaps.Gap.ACTION_NOT_ATTRIBUTABLE,
+                                "stock order: store lost less than packed");
+                    }
+                    continue;
+                }
                 rows.add(new InventoryTransactionEvidence(order.when, player.getUUID(),
                         player.getGameProfile().getName(), false, order.id, ++sequence, DIRECTION,
                         InventoryItemIdentity.of(order.kinds.get(kind)), amount, target, PROVIDER,
@@ -255,7 +339,7 @@ public final class CreateLogisticsActions {
     private record Address(ServerLevel level, BlockPos pos) {}
     private record Store(BlockEntity owner, PhysicalContainerLocationBinding binding) {}
     private record Pass(Packager packager, Store store, long[] before) {}
-    private record Withdrawal(Store store, long[] amounts) {}
+    private record Withdrawal(Store store, long[] packed, long[] lost) {}
 
     private static final class Order {
         final ServerPlayer player;
@@ -264,6 +348,8 @@ public final class CreateLogisticsActions {
         final long when;
         final Map<Address, Store> stores = new LinkedHashMap<>();
         final Map<Address, Withdrawal> withdrawals = new LinkedHashMap<>();
+        /** The measured pass's requests, each with its amount before the pass. By identity: Create changes them. */
+        final Map<PackagingRequest, Integer> open = new IdentityHashMap<>();
         boolean measuring;
         boolean interrupted;
 
