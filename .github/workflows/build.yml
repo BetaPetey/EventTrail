@@ -1,0 +1,372 @@
+# Builds the release jar from a fresh checkout with the README's command, on every push and pull request (any
+# branch). Read-only repository access, no secrets, and every action pinned by its full commit sha.
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    outputs:
+      jar-sha256: ${{ steps.jar.outputs.sha256 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate the Gradle wrapper jar against Gradle's published checksums
+        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Check the wrapper jar is the Gradle 9.2.1 wrapper
+        run: |
+          echo "423cb469ccc0ecc31f0e4e1c309976198ccb734cdcbb7029d4bda0f18f57e8d9  gradle/wrapper/gradle-wrapper.jar" | sha256sum --check --strict
+
+      # The exact Temurin build of the release gate's JDK, from Adoptium's own GitHub release at a fixed address.
+      # Nothing is unpacked or run unless the file has the sha256 written here. JAVA_HOME, JAVA_HOME_21_X64 and PATH
+      # then name this JDK for every later step. Gradle's settings name one service that finds other JDKs,
+      # api.foojay.io; the last two lines send that name to the runner itself, so Gradle cannot download a JDK, and
+      # print where the name leads.
+      - name: Set up JDK 21
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=jdk::$1"; exit 1; }
+          file="$RUNNER_TEMP/jdk-21.tar.gz"
+          jdk="$RUNNER_TEMP/jdk-21"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors --output "$file" \
+            "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jdk_x64_linux_hotspot_21.0.12.1_1.tar.gz" \
+            || fail "the JDK could not be downloaded"
+          echo "ce79869e1307ed8ee1e2baa86a412b1eb5b75d10a01006d788a6f968bcfaee94  $file" | sha256sum --check --strict \
+            || fail "the downloaded JDK does not have the reviewed sha256"
+          mkdir "$jdk"
+          tar -xzf "$file" -C "$jdk" --strip-components=1
+          "$jdk/bin/java" -version
+          echo "JAVA_HOME=$jdk" >> "$GITHUB_ENV"
+          echo "JAVA_HOME_21_X64=$jdk" >> "$GITHUB_ENV"
+          echo "$jdk/bin" >> "$GITHUB_PATH"
+          printf '\n127.0.0.1 api.foojay.io\n::1 api.foojay.io\n' | sudo tee -a /etc/hosts
+          getent ahosts api.foojay.io
+
+      - name: Require dependency verification
+        run: |
+          test -f gradle/verification-metadata.xml
+          grep -Eq '^[[:space:]]*<verify-metadata>true</verify-metadata>[[:space:]]*$' gradle/verification-metadata.xml
+          if grep -q 'org.gradle.dependency.verification' gradle.properties; then
+            echo "gradle.properties must not set the dependency verification mode"
+            exit 1
+          fi
+
+      # Gradle's downloaded dependencies only (caches/modules-2, without its lock and gc files): no build outputs, no
+      # wrapper, no settings. The key is the runner OS and the hash of every file that decides what is downloaded. When
+      # no entry has that exact key, restore-keys restores the newest earlier entry with the same prefix (v1 and the
+      # runner OS), so the build downloads only new or changed files; files it no longer uses come along unused. Strict
+      # dependency verification still checks the hash of every dependency file the build uses, whichever entry it came
+      # from. Pull request runs only restore; a push run without an exact hit (a partial restore is not a hit) saves a
+      # new entry under the exact key at the end, after the build and the jar upload pass. A run restores nothing only
+      # when no gradle-deps-v1 entry is left in the scopes it can read (its own branch, a pull request's base branch,
+      # the default branch). To start clean, delete the gradle-deps entries and change v1 to v2 in both the key and
+      # restore-keys.
+      - name: Restore the Gradle dependency cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+          key: gradle-deps-v1-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', '**/*.gradle', '**/*.gradle.kts', 'gradle.properties', 'gradle/*.versions.toml', 'gradle/verification-metadata.xml') }}
+          restore-keys: |
+            gradle-deps-v1-${{ runner.os }}-
+
+      # The restore unpacks whatever the cache entry holds, so check what it left: ~/.gradle may hold only caches and
+      # caches/modules-2, only plain files and folders (no symlinks), and no user gradle.properties or init.d. Then the
+      # same verification-mode check as "Require dependency verification", again after the restore.
+      - name: Check the Gradle home holds only the dependency cache
+        run: |
+          set -euo pipefail
+          g="$HOME/.gradle"
+          fail() { echo "::error title=gradle-home::$1"; exit 1; }
+          if [ -L "$g" ]; then fail "~/.gradle is a symlink"; fi
+          if [ -e "$g/gradle.properties" ] || [ -L "$g/gradle.properties" ]; then fail "~/.gradle/gradle.properties exists"; fi
+          if [ -e "$g/init.d" ] || [ -L "$g/init.d" ]; then fail "~/.gradle/init.d exists"; fi
+          if [ -e "$g" ]; then
+            if [ ! -d "$g" ]; then fail "~/.gradle is not a folder"; fi
+            odd="$(find "$g" ! -type f ! -type d -print -quit)"
+            if [ -n "$odd" ]; then fail "not a plain file or folder (a symlink or special file): $odd"; fi
+            extra="$(find "$g" -mindepth 1 -maxdepth 1 ! -path "$g/caches" -print -quit)"
+            if [ -n "$extra" ]; then fail "unexpected entry in ~/.gradle: $extra"; fi
+            if [ -e "$g/caches" ]; then
+              if [ ! -d "$g/caches" ]; then fail "~/.gradle/caches is not a folder"; fi
+              extra="$(find "$g/caches" -mindepth 1 -maxdepth 1 ! -path "$g/caches/modules-2" -print -quit)"
+              if [ -n "$extra" ]; then fail "unexpected entry in ~/.gradle/caches: $extra"; fi
+              if [ -e "$g/caches/modules-2" ] && [ ! -d "$g/caches/modules-2" ]; then fail "modules-2 is not a folder"; fi
+            fi
+          fi
+          test -f gradle/verification-metadata.xml
+          grep -Eq '^[[:space:]]*<verify-metadata>true</verify-metadata>[[:space:]]*$' gradle/verification-metadata.xml
+          if grep -q 'org.gradle.dependency.verification' gradle.properties; then
+            echo "gradle.properties must not set the dependency verification mode"
+            exit 1
+          fi
+
+      # Retried only for a repository's HTTP 429 (Too Many Requests): when an attempt fails with Gradle's single-failure
+      # report ("FAILURE: Build failed with an exception.") and Gradle's "Received status code 429" appears after that
+      # header, the step waits 120 s and runs the same command again, at most 3 attempts in all. A second cause inside
+      # that same failure report is retried with the 429 (a lasting one fails again on the next attempt). Any other
+      # failure, a 429 only before the header or alongside a second failure ("Build completed with N failures"), or a
+      # 429 on the third attempt fails the step at once with that attempt's exit code. Each attempt's full output stays
+      # in this log.
+      - name: Build (the README command)
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            log="$RUNNER_TEMP/gradle-build-attempt-$attempt.log"
+            echo "Build attempt $attempt of 3: ./gradlew build"
+            status=0
+            ./gradlew build 2>&1 | tee "$log" || status=$?
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && awk '$0 == "FAILURE: Build failed with an exception." { f = 1 } f && index($0, "Received status code 429") { found = 1 } END { exit !found }' "$log"; then
+              echo "::warning title=gradle-429::build attempt $attempt of 3 failed on HTTP 429 (Too Many Requests) from a repository; waiting 120 s before attempt $((attempt + 1))"
+              sleep 120
+              continue
+            fi
+            exit "$status"
+          done
+          exit 1
+
+      # The results are notice annotations, so they can be read through the check run's annotations. The jar's
+      # sha256; then its entries by the release gate's entry rule: each entry name with the sha256 of its bytes (times
+      # and attributes ignored, a repeated name fails), one "name sha256" line per entry in sorted name order, and the
+      # sha256 of those UTF-8 lines; then the entry hash list by folder ("folder/ count sha256" of that folder's
+      # lines), which shows where the entries differ when the jar's bytes are not reproduced. The full per-entry
+      # list ("sha256  name" per entry) is always printed to this step's log as plain lines, with workflow commands
+      # stopped around it, since the workflow cannot know whether the build reproduced.
+      - name: Print the jar's sha256 and entry hashes
+        id: jar
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(neoforge/build/libs/*)
+          jars=(neoforge/build/libs/*.jar)
+          if [ "${#files[@]}" -ne 1 ] || [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error title=one-jar::expected one file in neoforge/build/libs, a jar; found ${#files[@]} files, ${#jars[@]} jars"
+            ls -la neoforge/build/libs || true
+            exit 1
+          fi
+          root=(build/libs/*)
+          if [ "${#root[@]}" -ne 0 ]; then
+            echo "::error title=one-jar::expected no file in build/libs (the root project builds no jar); found ${#root[@]} files"
+            ls -la build/libs || true
+            exit 1
+          fi
+          jar="${jars[0]}"
+          list="$RUNNER_TEMP/jar-entries.txt"
+          notes="$RUNNER_TEMP/jar-entry-folders.txt"
+          log="$RUNNER_TEMP/jar-entry-list.txt"
+          sha="$(sha256sum "$jar" | cut -d ' ' -f 1)"
+          entries="$(python3 -I -c '
+          import hashlib, posixpath, sys, zipfile
+          out = {}
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for info in z.infolist():
+                  if info.filename in out:
+                      raise SystemExit("repeated entry name in the jar")
+                  out[info.filename] = hashlib.sha256(z.read(info)).hexdigest()
+          names = sorted(out)
+          lines = ["%s %s\n" % (name, out[name]) for name in names]
+          text = "".join(lines)
+          with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as handle:
+              handle.write(text)
+          folders = {}
+          for name, line in zip(names, lines):
+              folders.setdefault(posixpath.dirname(name.rstrip("/")) + "/", []).append(line)
+          rows = ["%s %d %s" % (f, len(folders[f]), hashlib.sha256("".join(folders[f]).encode("utf-8")).hexdigest())
+                  for f in sorted(folders)]
+          chunks = [[]]
+          for row in rows:
+              if chunks[-1] and len("\n".join(chunks[-1] + [row])) > 3000:
+                  chunks.append([])
+              chunks[-1].append(row)
+          with open(sys.argv[3], "w", encoding="utf-8", newline="\n") as handle:
+              for i, chunk in enumerate(chunks, 1):
+                  message = "\n".join(chunk).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  handle.write("::notice title=jar-entry-folders-%d-of-%d::%s\n" % (i, len(chunks), message))
+          with open(sys.argv[4], "w", encoding="utf-8", newline="\n") as handle:
+              handle.write("".join("%s  %s\n" % (out[name], name) for name in names))
+          print(hashlib.sha256(text.encode("utf-8")).hexdigest())
+          ' "$jar" "$list" "$notes" "$log")"
+          count="$(wc -l < "$list")"
+          java -version
+          echo "commit $GITHUB_SHA"
+          echo "::notice title=jar-sha256::$(basename "$jar") $sha"
+          echo "::notice title=jar-entries-sha256::$entries ($count entries)"
+          cat "$notes"
+          stop="stop-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "jar entries, $count lines of sha256 and name:"
+          echo "::stop-commands::$stop"
+          cat "$log"
+          echo "::$stop::"
+          {
+            echo "commit $GITHUB_SHA"
+            echo
+            echo "jar $(basename "$jar")"
+            echo
+            echo "sha256 $sha"
+            echo
+            echo "entries-sha256 $entries ($count entries; the hash list by folder is in this step's notices, the per-entry list in its log)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "path=$jar" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the jar
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.jar.outputs.path }}
+          archive: false
+          if-no-files-found: error
+
+      # Last, so only a run whose build and jar upload both passed can save; never on a pull request.
+      - name: Save the Gradle dependency cache
+        if: github.event_name == 'push' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+  # The first job's jar on a real ARM machine: a whole NeoForge server with SQLite. A test player places and breaks
+  # blocks and fills a chest; EventTrail has to find these entries again after a restart. The job starts only when the
+  # first one has ended well. It has the same read-only access and no secret. It stores nothing: no file of its own and
+  # none of Minecraft's goes into an artifact or a cache; its result is its log.
+  # A failure here leaves the job red and the run green: a release waits for the first job and the jar comparison, not
+  # for this one. So its last line has to be read after each run. The steps' own limits (19 minutes) end it well before
+  # the job's: a step out of time has failed, but a whole job out of time may count as cancelled, and so would the run.
+  arm:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The first job's step with the ARM file, its sha256, the ARM name of the variable, a time limit and this job's words.
+      - name: Set up JDK 21
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=arm-server::THE TEST DIDN'T RUN, this says nothing about EventTrail: $1"; exit 1; }
+          file="$RUNNER_TEMP/jdk-21.tar.gz"
+          jdk="$RUNNER_TEMP/jdk-21"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors --output "$file" \
+            "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.12.1_1.tar.gz" \
+            || fail "the JDK could not be downloaded"
+          echo "23e37e026f12f3e706f18938ff611db3032d075b09d0879a25d06718c773e223  $file" | sha256sum --check --strict \
+            || fail "the downloaded JDK does not have the reviewed sha256"
+          mkdir "$jdk"
+          tar -xzf "$file" -C "$jdk" --strip-components=1
+          "$jdk/bin/java" -version
+          echo "JAVA_HOME=$jdk" >> "$GITHUB_ENV"
+          echo "JAVA_HOME_21_ARM64=$jdk" >> "$GITHUB_ENV"
+          echo "$jdk/bin" >> "$GITHUB_PATH"
+          printf '\n127.0.0.1 api.foojay.io\n::1 api.foojay.io\n' | sudo tee -a /etc/hosts
+          getent ahosts api.foojay.io
+
+      # The first job's jar is the only file this run has stored. A jar is a zip file too, so it must not be unpacked.
+      - name: Fetch the first job's jar (if this step is red, the test didn't run)
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: first-job
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Fetch NeoForge's server installer
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=arm-server::THE TEST DIDN'T RUN, this says nothing about EventTrail: $1"; exit 1; }
+          file="$RUNNER_TEMP/neoforge-installer.jar"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 60 --retry 1 --retry-all-errors --output "$file" \
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.265/neoforge-21.1.265-installer.jar" \
+            || fail "NeoForge's installer could not be downloaded"
+          echo "a547ccc30a80a675d1c61d04b55d10c45c39a86971e09731482c50a24399d1a2  $file" | sha256sum --check --strict \
+            || fail "NeoForge's installer does not have the reviewed sha256"
+
+      # Green only with the script's own OK line for this jar, on an ARM Java, with SQLite at both starts. Anything else
+      # ends in one line that says whose fault it is: EVENTTRAIL FAILED, THE TEST DIDN'T RUN, or NOT CLEAR whose fault.
+      - name: Run the server twice and find the entries again
+        timeout-minutes: 11
+        env:
+          EULA: 'true' # agrees to Mojang's terms (aka.ms/MinecraftEULA); without this line no server starts
+          JAR_SHA256: ${{ needs.build.outputs.jar-sha256 }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error title=arm-server::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          other="THE TEST DIDN'T RUN, this says nothing about EventTrail:"
+          [ "${EULA:-}" = true ] || fail "$other nobody agreed to Mojang's terms"
+          cd "$GITHUB_WORKSPACE/neoforge/src/linux-check" || fail "$other its folder is missing"
+          sha256sum --check --strict <<'SUMS' || fail "$other a helper file is not the reviewed one"
+          c994b4971554a3b51c2bbd95b00fc230d4f3845cfb6e894f44c12614a88a37c4  LinuxCheckMod.java
+          2c654df271f482b19d53ce4c17718f09a4c14684f9f29b36b89b8bc560817007  linux-run.sh
+          380d9b3abcce11df4dcce43aa33a720a0de3e7c9fcfacb405743d1fc4705a6ed  neoforge.mods.toml
+          SUMS
+          [[ "$JAR_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "$other the first job gave no sha256 of its jar"
+          mapfile -t files < <(find "$GITHUB_WORKSPACE/first-job" -type f)
+          [ "${#files[@]}" -eq 1 ] || fail "$other expected one file from the first job, found ${#files[@]}"
+          [[ "${files[0]##*/}" == EventTrail-neoforge-1.21.1-*.jar ]] || fail "$other the first job's file is not a jar of ours"
+          echo "$JAR_SHA256  ${files[0]}" | sha256sum --check --strict \
+            || fail "$other the file is not the jar that the first job built"
+          export JAR="${files[0]}" NEO=21.1.265 INSTALLER="$RUNNER_TEMP/neoforge-installer.jar"
+          export INSTALLER_SHA256=a547ccc30a80a675d1c61d04b55d10c45c39a86971e09731482c50a24399d1a2
+          export WORK="$RUNNER_TEMP/server-work" OUT="$RUNNER_TEMP/server-out"
+          code=0
+          timeout --kill-after=20 600 bash linux-run.sh || code=$?
+          result="$OUT/RESULT.txt"
+          verdict="$(tail -n 1 "$result" || true)"
+          case "$code $verdict" in
+            "0 LINUX RUN OK: 7 of 7 entries found again after the restart"*"(aarch64, "*", jar $JAR_SHA256)")
+              if ! grep -Eq '^Java: .*; os\.arch aarch64;' "$result"; then
+                why="$other it was not an ARM Java"
+              elif [ "$(grep -Ec '^Start [12]: EventTrail runtime is READY using SQLite ' "$result")" != 2 ]; then
+                why="EVENTTRAIL FAILED on ARM: it did not say READY using SQLite at both starts"
+              else
+                echo "::notice title=arm-server::$verdict"
+                echo "$verdict" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi ;;
+            "1 LINUX RUN FAILED: "*) why="EVENTTRAIL FAILED on ARM: ${verdict#LINUX RUN FAILED: }" ;;
+            "2 LINUX RUN NOT DONE: server "?" didn't finish its start"*) why="NOT CLEAR whose fault, read the log: ${verdict#LINUX RUN NOT DONE: }" ;;
+            "2 LINUX RUN NOT DONE: the lookup "* | "2 LINUX RUN NOT DONE: Alex's actions "* \
+              | "2 LINUX RUN NOT DONE: ETCHECK ACT FAILED"* | "2 LINUX RUN NOT DONE: the shrink "*)
+              why="NOT CLEAR whose fault, read the log: ${verdict#LINUX RUN NOT DONE: }" ;;
+            "2 LINUX RUN NOT DONE: "*) why="$other ${verdict#LINUX RUN NOT DONE: }" ;;
+            "124 "* | "137 "*) why="NOT CLEAR whose fault, read the log: its 10 minutes were over" ;;
+            *) why="$other no verdict that fits (code $code)" ;;
+          esac
+          stop="stop-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::stop-commands::$stop"
+          for file in "$OUT"/*.txt; do
+            if [ -f "$file" ]; then echo "== the end of ${file##*/}"; tail -n 80 "$file"; fi
+          done
+          echo "::$stop::"
+          fail "$why"

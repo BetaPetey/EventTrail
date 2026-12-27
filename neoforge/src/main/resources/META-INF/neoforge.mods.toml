@@ -1,0 +1,100 @@
+modLoader="javafml"
+loaderVersion="${loader_version_range}"
+license="${mod_license}"
+
+[[mods]]
+modId="${mod_id}"
+version="${mod_version}"
+displayName="${mod_name}"
+authors="${mod_authors}"
+description='''
+Server-side audit, logging, and investigation for Minecraft 1.21.1 NeoForge.
+Records world and player activity with inspect and structured lookup tools and
+supports SQLite, MySQL, and PostgreSQL storage. EventTrail does not perform
+world rollback or restoration.
+${mod_third_party_notice}
+'''
+
+[[mixins]]
+config="eventtrail.mixins.json"
+
+[[mixins]]
+config="eventtrail-adapters.mixins.json"
+
+[[dependencies.${mod_id}]]
+modId="neoforge"
+type="required"
+versionRange="[21.1.221,21.2)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="minecraft"
+type="required"
+versionRange="${minecraft_version_range}"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="sqlite_jdbc"
+type="incompatible"
+versionRange="[0,)"
+reason="Both mods bring their own copy of the SQLite library, and the game cannot start with two. Remove SQLite JDBC or EventTrail."
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="grieflogger"
+type="incompatible"
+versionRange="[0,9.1.0)"
+reason="Both mods bring their own copy of the SQLite and MySQL libraries, and the game cannot start with two. Update GriefLogger to 9.1.0 or newer, or remove one of the two."
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="whitelistsync2"
+type="incompatible"
+versionRange="[2.8.3,)"
+reason="Both mods bring their own copy of the SQLite library, and the game cannot start with two. Remove Whitelist Sync 2 or EventTrail."
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="neologin"
+type="incompatible"
+versionRange="[1.1.2,)"
+reason="Both mods bring their own copy of the SQLite library, and the game cannot start with two. Remove NeoLogin or EventTrail."
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="mysql_jdbc"
+type="incompatible"
+versionRange="[0,)"
+reason="Both mods bring their own copy of the MySQL library, and the game cannot start with two. Remove MySQL JDBC or EventTrail."
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="mysql_driver"
+type="incompatible"
+versionRange="[0,)"
+reason="Both mods bring their own copy of the MySQL library, and the game cannot start with two. Remove MySQL JDBC Driver or EventTrail."
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="postgresql_jdbc"
+type="incompatible"
+versionRange="[0,)"
+reason="Both mods bring their own copy of the PostgreSQL library, and the game cannot start with two. Remove PostgreSQL JDBC or EventTrail."
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="postgresql_driver"
+type="incompatible"
+versionRange="[0,)"
+reason="Both mods bring their own copy of the PostgreSQL library, and the game cannot start with two. Remove PostgreSQL JDBC Driver or EventTrail."
+ordering="NONE"
+side="BOTH"

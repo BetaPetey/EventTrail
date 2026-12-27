@@ -1,0 +1,2309 @@
+package io.github.betapetey.eventtrail.commands;
+
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.context.CommandContext;
+import io.github.betapetey.eventtrail.EventTrailConfig;
+import io.github.betapetey.eventtrail.EventTrailIds;
+import io.github.betapetey.eventtrail.audit.ActionKind;
+import io.github.betapetey.eventtrail.audit.TrailEntry;
+import io.github.betapetey.eventtrail.commands.investigation.PageState;
+import io.github.betapetey.eventtrail.commands.investigation.PageWindow;
+import io.github.betapetey.eventtrail.commands.investigation.PlayerInvestigationRegistry.RequestTransition;
+import io.github.betapetey.eventtrail.commands.presentation.AuditActionPresentationCatalog;
+import io.github.betapetey.eventtrail.commands.presentation.AuditEntryPresenter;
+import io.github.betapetey.eventtrail.commands.presentation.AuditResultsComponentRenderer;
+import io.github.betapetey.eventtrail.commands.presentation.DisplayTimeFormatter;
+import io.github.betapetey.eventtrail.commands.presentation.ExplosionVerdicts;
+import io.github.betapetey.eventtrail.commands.presentation.LookupResultsView;
+import io.github.betapetey.eventtrail.commands.presentation.LookupSummaryView;
+import io.github.betapetey.eventtrail.commands.presentation.EntryAge;
+import io.github.betapetey.eventtrail.adapters.AdapterFailSafe;
+import io.github.betapetey.eventtrail.adapters.AdapterFamilyMisses;
+import io.github.betapetey.eventtrail.adapters.AdapterKey;
+import io.github.betapetey.eventtrail.adapters.ContainerLabelFallbacks;
+import io.github.betapetey.eventtrail.adapters.ItemsNotTrackedOpens;
+import io.github.betapetey.eventtrail.adapters.RecordingGaps;
+import io.github.betapetey.eventtrail.commands.presentation.StatusFrame;
+import io.github.betapetey.eventtrail.events.ItemClickOverrideProof;
+import io.github.betapetey.eventtrail.events.gadgets.GadgetAuditRuntime;
+import io.github.betapetey.eventtrail.events.location.AuditBlockLocations;
+import io.github.betapetey.eventtrail.events.platform.CommandCreditGuard;
+import io.github.betapetey.eventtrail.events.platform.ExplosionRemovalAudit;
+import io.github.betapetey.eventtrail.events.platform.NeoForgePlayerProvenance;
+import io.github.betapetey.eventtrail.events.platform.OwnActionCreditGuard;
+import io.github.betapetey.eventtrail.core.RecordingGate;
+import io.github.betapetey.eventtrail.core.EventTrailMaintenance;
+import io.github.betapetey.eventtrail.core.ExplosionPartLossCounter;
+import io.github.betapetey.eventtrail.core.RecordingSnapshot;
+import io.github.betapetey.eventtrail.inventory.access.ContainerAccessMetrics;
+import io.github.betapetey.eventtrail.inventory.access.ContainerAccessRuntimeDiagnostics;
+import io.github.betapetey.eventtrail.inventory.core.OwnedBackingProof;
+import io.github.betapetey.eventtrail.inventory.optional.InstalledMods;
+import io.github.betapetey.eventtrail.inventory.optional.IntegrationStatusDisplay;
+import io.github.betapetey.eventtrail.inventory.optional.OptionalIntegrationCompatibility;
+import io.github.betapetey.eventtrail.inventory.optional.OptionalMenuAdapterLoader;
+import io.github.betapetey.eventtrail.permissions.EventTrailPermissions;
+import io.github.betapetey.eventtrail.storage.AbstractJdbcStorage;
+import io.github.betapetey.eventtrail.storage.ActionSelection;
+import io.github.betapetey.eventtrail.storage.AdvancedLogStorage;
+import io.github.betapetey.eventtrail.storage.AdvancedQuery;
+import io.github.betapetey.eventtrail.storage.AdvancedQueryResult;
+import io.github.betapetey.eventtrail.storage.EventTrailQueryException;
+import io.github.betapetey.eventtrail.storage.EntryStore;
+import io.github.betapetey.eventtrail.storage.SqliteLibrary;
+import io.github.betapetey.eventtrail.storage.StorageMaintenanceSnapshot;
+import io.github.betapetey.eventtrail.storage.StorageTransportSecurity;
+import io.github.betapetey.eventtrail.storage.ThingFilter;
+import io.github.betapetey.eventtrail.storage.ThingFilters;
+import io.github.betapetey.eventtrail.storage.WordGaps;
+import io.github.betapetey.eventtrail.util.DisplayNameResolver;
+import io.github.betapetey.eventtrail.util.EventTrailDiagnostics;
+import net.minecraft.ChatFormatting;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.Block;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.IntSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+import java.time.Clock;
+import java.time.ZoneId;
+import java.util.function.ToIntBiFunction;
+
+/** Structured lookup, status, pagination, and private result-navigation support. */
+public final class ExtendedLookup {
+    private static final Logger LOGGER = LogManager.getLogger(EventTrailIds.MOD_ID);
+    static final int DEFAULT_PER_PAGE = 5;
+    static final int MAX_PER_PAGE = 50;
+    static final int MAX_LOOKUP_INPUT_LENGTH = 1024;
+    static final int MAX_LOOKUP_TOKENS = 32;
+    static final int MAX_LOOKUP_FILTERS = 8;
+    static final int MAX_FILTER_VALUE_LENGTH = 160;
+    static final int MAX_RESOLVED_FILTER_VALUES = 128;
+    private static final long MILLIS_PER_DAY = java.util.concurrent.TimeUnit.DAYS.toMillis(1L);
+    private static final long TELEPORT_LINK_TTL_MS = 5L * 60L * 1000L;
+    private static final int MAX_TELEPORT_LINKS_PER_PLAYER = MAX_PER_PAGE;
+    private static final double TELEPORT_COMPLETION_TOLERANCE = 1.0E-3D;
+
+    private static final String LOOKUP_PERMISSION = "command.eventtrail.lookup";
+    private static final String PAGE_PERMISSION = "command.eventtrail.page";
+    private static final String STATUS_PERMISSION = EventTrailPermissions.STATUS_PERMISSION;
+    static final String WORLD_PERMISSION = "command.eventtrail.lookup.world";
+    static final String GLOBAL_PERMISSION = "command.eventtrail.lookup.global";
+    private static final String EXTENDED_PERMISSION = "command.eventtrail.lookup.extended";
+    private static final String TELEPORT_PERMISSION = "command.eventtrail.teleport";
+    static final String INTERNAL_TELEPORT_PREFIX = "__eventtrail_tp:";
+    static final String MORE_IN_THE_MAINTENANCE_STATUS = "§7Details: /eventtrail maintenance status";
+    /** So that the clean-up above them stays in the 100 lines that a game client keeps. */
+    private static final int MOST_COMPATIBILITY_DETAILS = 10;
+    private static final List<ActionWord> ALL_ACTION_WORDS = ActionWord.all();
+    private static final List<String> ACTIVE_ACTION_SUGGESTIONS = ALL_ACTION_WORDS.stream()
+            .map(action -> "action:" + action.word())
+            .toList();
+    private static final Set<String> SUPPORTED_LOOKUP_FILTERS = Set.of(
+            "player", "action", "block", "item", "entity", "mod", "per-page");
+    /** The one-line refusal of the removed name: filter (Owner 11-22 5:12 AM, item 10). */
+    static final String NAME_FILTER_REMOVED = "name: was removed. Use block:, item: or entity: with the name in"
+            + " quotes, for example item:\"Lucky Pick\".";
+    private static final AuditActionPresentationCatalog ACTION_PRESENTATIONS =
+            new AuditActionPresentationCatalog();
+    private static final AuditEntryPresenter ENTRY_PRESENTER = new AuditEntryPresenter(
+            new EntryAge(Clock.systemUTC()), ACTION_PRESENTATIONS);
+    private static final AuditResultsComponentRenderer RESULTS_RENDERER =
+            new AuditResultsComponentRenderer();
+    // Teleport links are server-thread-owned and deliberately separate from page-session state.
+    private static final ConcurrentHashMap<UUID, ConcurrentHashMap<String, TeleportLink>> TELEPORT_LINKS =
+            new ConcurrentHashMap<>();
+
+    private ExtendedLookup() {}
+
+    /** Attaches the lookup, the status and the pages beside the status to EventTrail's canonical root builder. */
+    static void attach(LiteralArgumentBuilder<CommandSourceStack> root) {
+        LiteralArgumentBuilder<CommandSourceStack> lookup = Commands.literal("lookup")
+                .requires(src -> EventTrailPermissions.hasExactPermission(src, LOOKUP_PERMISSION))
+                .executes(ExtendedLookup::showLookupUsage);
+
+        lookup.then(Commands.argument("query", StringArgumentType.greedyString())
+                .suggests(LookupSuggestions::suggest)
+                .executes(LookupStart::run));
+
+        LiteralArgumentBuilder<CommandSourceStack> status = Commands.literal("status")
+                .requires(src -> EventTrailPermissions.hasExactPermission(src, STATUS_PERMISSION))
+                .executes(ExtendedLookup::showStatus);
+
+        root.then(lookup);
+        root.then(status);
+        root.then(Commands.literal("mods")
+                .requires(src -> EventTrailPermissions.hasExactPermission(src, STATUS_PERMISSION))
+                .executes(ExtendedLookup::showMods));
+        root.then(Commands.literal("maintenance")
+                .requires(src -> EventTrailPermissions.hasExactPermission(src, STATUS_PERMISSION))
+                .then(Commands.literal("status")
+                        .requires(src -> EventTrailPermissions.hasExactPermission(src, STATUS_PERMISSION))
+                        .executes(ExtendedLookup::showMaintenanceStatus)));
+    }
+
+    private static int showLookupUsage(CommandContext<CommandSourceStack> ctx) {
+        CommandSourceStack source = ctx.getSource();
+        source.sendFailure(Component.literal(LookupReader.NO_SCOPE));
+        return 0;
+    }
+
+    /** Read-only synchronous view of the lifecycle-owned background health snapshot. */
+    private static int showStatus(CommandContext<CommandSourceStack> ctx) {
+        CommandSourceStack source = ctx.getSource();
+        if (!EventTrailPermissions.hasExactPermission(source, STATUS_PERMISSION)) return 0;
+        return renderCachedStatus(text -> sendStatusLine(source, text), System.currentTimeMillis());
+    }
+
+    private static int showMods(CommandContext<CommandSourceStack> ctx) {
+        CommandSourceStack source = ctx.getSource();
+        if (!EventTrailPermissions.hasExactPermission(source, STATUS_PERMISSION)) return 0;
+        ModsPage.lines(installedMods()).forEach(text -> sendStatusLine(source, text));
+        return 1;
+    }
+
+    private static List<InstalledMods.Mod> installedMods() {
+        return InstalledMods.in(OptionalMenuAdapterLoader.compatibilitySnapshot(), AuditBlockLocations.providerUnavailable());
+    }
+
+    /** First the clean-up, then everything that would make the status too long. */
+    private static int showMaintenanceStatus(CommandContext<CommandSourceStack> ctx) {
+        CommandSourceStack source = ctx.getSource();
+        if (!EventTrailPermissions.hasExactPermission(source, STATUS_PERMISSION)) return 0;
+        long now = System.currentTimeMillis();
+        int shown = renderCachedMaintenanceStatus(text -> sendStatusLine(source, text), now,
+                RecordingGate.get().storage(), EventTrailConfig.RETENTION_DAYS.get());
+        renderStatusDetails(text -> sendStatusLine(source, text), now, RecordingGate.get().recordingSnapshot());
+        return shown;
+    }
+
+    static int renderCachedStatus(Consumer<String> output, long now) {
+        return renderCachedStatus(output, now, RecordingGate.get().recordingSnapshot());
+    }
+
+    /** Deterministic rendering seam; production supplies the coordinator's authoritative cached value. */
+    static int renderCachedStatus(Consumer<String> output, long now, RecordingSnapshot recording) {
+        EventTrailStatusMonitor.HealthSnapshot snapshot = EventTrailStatusMonitor.snapshot();
+        AbstractJdbcStorage.WriteBufferStats writeStats = currentWriteBufferStats();
+        List<String> lines = new ArrayList<>(withSpoolStatusLines(recordingStatusLines(recording, snapshot, writeStats, now),
+                shortSpoolStatusLines(currentSpoolStatusLines())));
+        lines.addAll(lines.size() - 1, sqliteLibraryStatusLines(SqliteLibrary.warning()));
+        lines.addAll(lines.size() - 1, recordingGapStatusLines(RecordingGaps.counts()));
+        lines.addAll(lines.size() - 1, fullPlacesStatusLines(OwnedBackingProof.placesTaken()));
+        lines.addAll(lines.size() - 1, alsoNotLoggedStatusLines());
+        lines.add(lines.size() - 1, MORE_IN_THE_MAINTENANCE_STATUS);
+        lines.forEach(output);
+        return recording.recordingAvailable() ? 1 : 0;
+    }
+
+    /** The second half of {@code /eventtrail maintenance status}: what the status leaves out, each line with all its words. */
+    static void renderStatusDetails(Consumer<String> output, long now, RecordingSnapshot recording) {
+        List<String> lines = new ArrayList<>(withSpoolStatusLines(recordingDetailLines(recording,
+                EventTrailStatusMonitor.snapshot(), currentWriteBufferStats(), RecordingGate.get().notReadyRefusedRows(),
+                RecordingGate.get().skippedCaptureAttempts(), now), currentSpoolStatusLines()));
+        lines.addAll(lines.size() - 1, explosionPartStatusLines(
+                RecordingGate.get().explosionPartLosses().snapshot()));
+        lines.addAll(lines.size() - 1, unlistedPlayerStatusLines(NeoForgePlayerProvenance.unlistedPlayerRefusals()));
+        lines.addAll(lines.size() - 1, buildingGadgetUnrecordedStatusLines(
+                GadgetAuditRuntime.unrecordedBuildingGadgetChanges()));
+        lines.addAll(lines.size() - 1, recordingGapStatusLines(RecordingGaps.counts()));
+        lines.addAll(lines.size() - 1, windBurstStatusLines(ExplosionRemovalAudit.windBurstRemovedBlocks()));
+        lines.addAll(lines.size() - 1, overrideProofStatusLines(ItemClickOverrideProof.recordingFailures()));
+        lines.addAll(lines.size() - 1, withheldLocationStatusLines(AuditBlockLocations.withheldCounts()));
+        lines.addAll(lines.size() - 1, moddedPlacesStatusLines(OwnedBackingProof.placesTaken()));
+        lines.forEach(output);
+    }
+
+    private static long sum(Collection<Long> counts) {
+        return counts.stream().mapToLong(Long::longValue).sum();
+    }
+
+    private static List<String> alsoNotLoggedStatusLines() {
+        return alsoNotLoggedStatusLines(RecordingGate.get().notReadyRefusedRows(),
+                RecordingGate.get().explosionPartLosses().snapshot(), GadgetAuditRuntime.unrecordedBuildingGadgetChanges(),
+                ItemClickOverrideProof.recordingFailures(), sum(AdapterFailSafe.accessRefusals().values()),
+                AdapterFamilyMisses.counts().values().stream().mapToLong(screens -> screens.refused() + screens.unresolved()).sum(),
+                sum(AuditBlockLocations.withheldCounts().values()),
+                Arrays.stream(AdapterKey.values()).mapToLong(AdapterFailSafe::skippedActions).sum(),
+                RecordingGate.get().skippedCaptureAttempts());
+    }
+
+    /**
+     * Entries that are missing, counted in one line. {@link #renderStatusDetails} says what each count means. Things that
+     * are never logged, such as blocks removed by a wind charge, aren't counted here.
+     *
+     * @param withMods the actions that EventTrail's parts for mods left out. An upper bound: some of them can also be in one
+     *                 of the other numbers, or in the line about container actions, and nothing says which
+     * @param skipped  an upper bound: it's counted before it's known whether there would have been an entry
+     */
+    static List<String> alsoNotLoggedStatusLines(long refusedWhileNotReady, ExplosionPartLossCounter.Snapshot explosions,
+                                                 long gadgetBlocks, long itemClicks, long openedOrClosed, long screens,
+                                                 long unclearPlaces, long withMods, long skipped) {
+        List<String> counted = new ArrayList<>();
+        if (refusedWhileNotReady > 0L) counted.add(refusedWhileNotReady + " refused while EventTrail wasn't ready");
+        if (explosions != null && !explosions.isEmpty()) {
+            counted.add((explosions.blockRows() + explosions.budgetRows()) + " blocks of large explosions");
+        }
+        if (gadgetBlocks > 0L) counted.add(gadgetBlocks + " block changes by Building Gadgets");
+        if (itemClicks > 0L) counted.add(itemClicks + " item clicks");
+        if (openedOrClosed > 0L) counted.add(openedOrClosed + " opened or closed containers");
+        if (screens > 0L) counted.add("items moved in " + screens + " screens");
+        if (unclearPlaces > 0L) counted.add("actions at places that weren't clear (" + unclearPlaces + " times)");
+        if (withMods > 0L) {
+            counted.add("up to " + withMods + " other action" + (withMods == 1L ? "" : "s") + " with mods (/eventtrail mods says which)");
+        }
+        // Always the last one, because of its own comma.
+        if (skipped > 0L) counted.add("up to " + skipped + " more skipped, for example while EventTrail wasn't ready");
+        return counted.isEmpty() ? List.of() : List.of("§6Also not logged: " + String.join(", ", counted) + ".");
+    }
+
+    /** The lines of {@link #moddedPlacesStatusLines} that are a warning. */
+    static List<String> fullPlacesStatusLines(OwnedBackingProof.PlacesTaken places) {
+        return moddedPlacesStatusLines(places).stream().filter(line -> line.startsWith("§6")).toList();
+    }
+
+    /** The spool's own state, every warning, and what waits for an admin. What's left out only counts. */
+    static List<String> shortSpoolStatusLines(List<String> spoolLines) {
+        List<String> kept = new ArrayList<>();
+        for (String line : spoolLines) {
+            if (kept.isEmpty() || !isSpoolDetail(line)) kept.add(line);
+        }
+        return kept;
+    }
+
+    private static boolean isSpoolDetail(String line) {
+        return line.startsWith("§7Spooled / written from the spool since startup: ")
+                || line.startsWith("§7Admitted past the spool: ")
+                || line.startsWith("§7Memory for actions waiting to be written to disk: ")
+                        && !line.contains(": FULL (") && !line.contains(" lowered from ");
+    }
+
+    /**
+     * GADGET-DELAYED: one status line with the Building Gadgets effect blocks whose own final write changed the block
+     * while no row was handed to storage for it, or whose placeholder was removed before it finished after the gadget
+     * had taken away a real block, since this process started, when there were any. It rises once per block, and only
+     * while Building Gadgets recording is on (its hooks do not observe while the key is OFF or its family is stopped).
+     */
+    static List<String> buildingGadgetUnrecordedStatusLines(long changes) {
+        if (changes <= 0) return List.of();
+        return List.of("§6Building Gadgets block changes without a row since this process started (counted while "
+                + "Building Gadgets recording is on): " + changes + " (placed, replaced or removed blocks a gadget "
+                + "finished, or removed before it finished, that EventTrail could not tie to the use that ordered them: "
+                + "for example after their chunk was unloaded or the server restarted, past a size, time or count "
+                + "limit, in a mode EventTrail does not record, for a use it did not admit, after a recording-settings "
+                + "change, while EventTrail was not ready, or after an EventTrail error). No row credits anyone with "
+                + "them.");
+    }
+
+    /**
+     * GF-FAKEPLAYER-ID (B51): one status line with the player checks refused since this process started because the
+     * player was not a FakePlayer but was not proven to be the server's own player object for its UUID, when there
+     * were any (review-01 M2). The count rises once per check, so one action can add several. No row credits such a
+     * player with an action, but rows that show it only as an automated player (a real player's kill of it, or the
+     * death of a real player it caused) are still written.
+     */
+    static List<String> unlistedPlayerStatusLines(long refused) {
+        if (refused <= 0) return List.of();
+        return List.of("§6Player checks refused since this process started because the player was not proven to be the "
+                + "server's own player object (for example a mod's bot that is not a NeoForge fake player; NeoForge "
+                + "fake players, such as Create's deployer, are not counted): " + refused
+                + " (one action can add several). No row credited them with those actions; rows that show them only as "
+                + "an automated player, such as a real player's kill of them or a death they caused, are still written.");
+    }
+
+    /**
+     * GF-WARNINGS (B45/B46/B48): one status line naming each kind of container action EventTrail did not record since
+     * server start, with its count, when there were any. Each kind also wrote rate-limited warnings. No row was
+     * written for any of them.
+     */
+    static List<String> recordingGapStatusLines(Map<RecordingGaps.Gap, Long> gaps) {
+        if (gaps == null || gaps.isEmpty()) return List.of();
+        StringBuilder named = new StringBuilder();
+        gaps.forEach((gap, count) -> {
+            if (gap == null || count == null || count <= 0L) return;
+            if (!named.isEmpty()) named.append(", ");
+            named.append(gap.code()).append(": ").append(count);
+        });
+        if (named.isEmpty()) return List.of();
+        return List.of("§6Container actions not recorded since server start (no row was written for them): " + named);
+    }
+
+    /**
+     * GF-WARNINGS r3 (review-01 NIT-1): one status line naming each cause of the physical audit locations withheld
+     * since this process started ({@link AuditBlockLocations#withheldCounts()}, never reset at a server start or
+     * stop), with its count, when there were any. Each cause also wrote rate-limited warnings. No row was written for
+     * the evidence they withheld.
+     */
+    static List<String> withheldLocationStatusLines(Map<AuditBlockLocations.Cause, Long> withheld) {
+        if (withheld == null || withheld.isEmpty()) return List.of();
+        StringBuilder named = new StringBuilder();
+        withheld.forEach((cause, count) -> {
+            if (cause == null || count == null || count <= 0L) return;
+            if (!named.isEmpty()) named.append(", ");
+            named.append(cause.text()).append(": ").append(count);
+        });
+        if (named.isEmpty()) return List.of();
+        // r4 (review-02 NIT-3): these are lookups, and one action can make several, so the line says lookups.
+        return List.of("§6Physical audit location lookups withheld since this process started (one action can make"
+                + " several; no row was written for them): " + named);
+    }
+
+    /**
+     * GF-EXPLOSIONSESSION review-01 MINOR-4: one status line with the blocks removed by wind bursts (wind charges)
+     * since this process started, when there were any. Those removals are counted, not recorded as rows.
+     */
+    static List<String> windBurstStatusLines(long removed) {
+        if (removed <= 0L) return List.of();
+        return List.of("§6Blocks removed by wind bursts since this process started (counted, not recorded as rows): "
+                + removed);
+    }
+
+    /**
+     * GF-WARNINGS r2 (GF-NESTED review m-3): one status line with the item-click override steps that could not be
+     * recorded since server start ({@link ItemClickOverrideProof#recordingFailures()}), when there were any. Each such
+     * click had no proof, so the nested second pass could not run for it; each also wrote a rate-limited WARN.
+     */
+    static List<String> overrideProofStatusLines(long failures) {
+        if (failures <= 0L) return List.of();
+        return List.of("§6Item-click override steps not recorded since server start (the nested second pass could not"
+                + " run for those clicks): " + failures);
+    }
+
+    /**
+     * Explosion split (condition 4): one status line with the parts of explosions stored in parts that were not
+     * stored since this process started, when there were any (the same figure as the coordinator's stop line).
+     */
+    static List<String> explosionPartStatusLines(ExplosionPartLossCounter.Snapshot losses) {
+        if (losses == null || losses.isEmpty()) return List.of();
+        return List.of("§6Explosions stored in parts since this process started: " + losses.describe()
+                + "; lookups show those explosions INCOMPLETE.");
+    }
+
+    /**
+     * The places for the inventories of modded blocks: one line for each kind with a place taken, saying how many
+     * there are, or plainly that all are taken and what is missing then ({@link OwnedBackingProof#placesTaken()}).
+     */
+    static List<String> moddedPlacesStatusLines(OwnedBackingProof.PlacesTaken places) {
+        if (places == null) return List.of();
+        List<String> lines = new ArrayList<>(2);
+        addPlacesLine(lines, "modded containers and machines", places.stores(), places.limit());
+        addPlacesLine(lines, "Create's Postboxes and Frogports", places.packagePorts(), places.limit());
+        return List.copyOf(lines);
+    }
+
+    private static void addPlacesLine(List<String> lines, String kind, int taken, int limit) {
+        if (taken <= 0) return;
+        lines.add(taken >= limit
+                ? "§6Places for " + kind + ": all " + limit + " taken. Items moved in one that has no place yet can"
+                        + " have no entry until some of the others unload."
+                : "§7Places for " + kind + ": §f" + taken + " of " + limit + " taken §8(usually two or more for each"
+                        + " one that a player has opened and that is still loaded)");
+    }
+
+    /** One line if another mod's older SQLite library is in use, with the words of the server log. */
+    static List<String> sqliteLibraryStatusLines(Optional<String> warning) {
+        return warning.map(words -> List.of("§6" + words)).orElse(List.of());
+    }
+
+    static int renderCachedMaintenanceStatus(Consumer<String> output, long now,
+                                             EntryStore storage, int configuredDays) {
+        maintenanceStatusLines(storage, configuredDays, now, true).forEach(output);
+        return 1;
+    }
+
+    private static List<String> maintenanceStatusLines(EntryStore storage,
+                                                       int configuredDays, long now, boolean detail) {
+        var snapshot = storage == null
+                ? StorageMaintenanceSnapshot.unavailable(StorageMaintenanceSnapshot.Backend.UNKNOWN, 0L)
+                : storage.maintenanceSnapshot();
+        if (snapshot == null) snapshot = StorageMaintenanceSnapshot.unavailable(StorageMaintenanceSnapshot.Backend.UNKNOWN, 0L);
+        return MaintenanceStatusFormatter.lines(
+                EventTrailMaintenance.retentionSnapshot(storage, configuredDays),
+                snapshot, now, detail, EventTrailConfig.reclaimEnabled());
+    }
+
+    static List<String> recordingStatusLines(
+            RecordingSnapshot recording, EventTrailStatusMonitor.HealthSnapshot connectivity,
+            AbstractJdbcStorage.WriteBufferStats stats, long now) {
+        return recordingStatusLines(recording, connectivity, stats, now, ZoneId.systemDefault());
+    }
+
+    /**
+     * What an admin needs at a glance, and every warning. While nothing is wrong, all of it fits into an open chat; what
+     * would make it longer is in {@link #recordingDetailLines}. The shown times use {@link DisplayTimeFormatter} in
+     * {@code zone} (Owner Q241 A).
+     */
+    static List<String> recordingStatusLines(
+            RecordingSnapshot recording, EventTrailStatusMonitor.HealthSnapshot connectivity,
+            AbstractJdbcStorage.WriteBufferStats stats, long now, ZoneId zone) {
+        List<String> lines = new ArrayList<>();
+        switch (recording.state()) {
+            case DISABLED -> {
+                lines.add("§cAUDIT LOGGING DISABLED");
+                var failure = recording.currentFailure();
+                if (failure != null) {
+                    lines.add("§7Code: §f" + failure.code());
+                    lines.add("§7Reason: §f" + failure.explanation());
+                    lines.add("§7Action: §f" + failure.action());
+                }
+                lines.add("§7Disabled since: §f" + DisplayTimeFormatter.format(recording.disabledSinceMillis(), zone)
+                        + " §8(" + formatStatusAge(Math.max(0L, now - recording.disabledSinceMillis())) + ")");
+                lines.add("§cEvents occurring while disabled are not recorded and will not be backfilled.");
+            }
+            case RECORDING -> lines.add("§7Recording: §aAvailable for new events");
+            case BUFFERING -> lines.add("§7Recording: §eDEGRADED / BUFFERING; accepted entries are volatile");
+            case STARTING -> lines.add("§7Recording: §eSTARTING; availability is not yet confirmed");
+            case STOPPING -> lines.add("§7Recording: §7STOPPING; new event capture is stopped");
+            case STOPPED -> lines.add("§7Recording: §7STOPPED");
+        }
+        if (recording.originalFailure() != null
+                && !recording.originalFailure().equals(recording.currentFailure())) {
+            lines.add("§7Initiating cause: §f" + recording.originalFailure().code());
+        }
+        for (var cleanup : recording.cleanupFailures()) {
+            lines.add("§7Separate cleanup fact: §f" + cleanup.code() + " §8(" + cleanup.phase()
+                    + ", " + cleanup.role() + ")");
+        }
+        lines.add(recording.historyReady()
+                ? "§7History: §aAvailable for investigation; connectivity is separate"
+                : "§7History: §eUnavailable");
+        lines.add("§7Storage: §f" + recording.backend().displayName());
+        boolean stale = connectivity.isStale(now);
+        boolean confirmed = connectivity.state() == EventTrailStatusMonitor.HealthState.HEALTHY && !stale;
+        lines.add(connectivityStatusLine(connectivity, now));
+        switch (connectivity.state()) {
+            case HEALTHY -> lines.add(stale
+                    ? "§7Database: §eLast check connected"
+                    : "§7Database: §aConnected");
+            case PENDING -> lines.add("§7Database health: §ePending (not yet checked)");
+            case UNHEALTHY -> {
+                var failure = connectivity.failure() == null
+                        ? StorageFailureCategory.INTERNAL_ERROR : connectivity.failure();
+                lines.add(failure == StorageFailureCategory.HEALTH_CHECK_UNAVAILABLE
+                        ? "§7Database health: §eUnknown"
+                        : "§7Database: §cUnavailable");
+                lines.add("§7Connectivity reason: §c" + failure.userReason);
+            }
+            case STOPPED -> lines.add("§7Database health: §eUnknown; health worker is stopped");
+        }
+        if (!confirmed) lines.add(connectivityObservationLine(connectivity, now));
+        lines.addAll(transportSecurityStatusLines(connectivity.transportSecurity(), confirmed));
+        String backend = recording.backend().displayName();
+        if (("MySQL".equals(backend) || "PostgreSQL".equals(backend))
+                && connectivity.serverId() != null && !connectivity.serverId().isBlank()) {
+            lines.add("§7Server ID: §f" + sanitizeStatusValue(connectivity.serverId()));
+        }
+        lines.addAll(writeAccountingLines(stats, false));
+        lines.add(ModsPage.statusLine(installedMods()));
+        return List.copyOf(StatusFrame.around(lines));
+    }
+
+    static List<String> recordingDetailLines(
+            RecordingSnapshot recording, EventTrailStatusMonitor.HealthSnapshot connectivity,
+            AbstractJdbcStorage.WriteBufferStats stats, long notReadyRefusedRows, long skippedCaptureAttempts,
+            long now) {
+        return recordingDetailLines(recording, connectivity, stats, notReadyRefusedRows, skippedCaptureAttempts, now,
+                ZoneId.systemDefault());
+    }
+
+    /**
+     * What {@link #recordingStatusLines} leaves out. {@code notReadyRefusedRows}: the coordinator's rows refused while not
+     * READY (af-1 F6); {@code skippedCaptureAttempts}: the coordinator's capture attempts skipped at a capture gate
+     * (af-2, Owner decision R-M1/R-m6 b). A negative value omits its line.
+     */
+    static List<String> recordingDetailLines(
+            RecordingSnapshot recording, EventTrailStatusMonitor.HealthSnapshot connectivity,
+            AbstractJdbcStorage.WriteBufferStats stats, long notReadyRefusedRows, long skippedCaptureAttempts,
+            long now, ZoneId zone) {
+        List<String> lines = new ArrayList<>();
+        if (recording.recordingAvailable()) {
+            lines.add("§7Accepted entries may still be volatile until commit-confirmed.");
+        }
+        if (recording.lastRecoveryMillis() > 0L) {
+            lines.add("§7Last verified recording recovery: §f"
+                    + DisplayTimeFormatter.format(recording.lastRecoveryMillis(), zone));
+        }
+        lines.add(connectivityStatusLine(connectivity, now));
+        lines.add(connectivityObservationLine(connectivity, now));
+        lines.addAll(writeAccountingLines(stats, true));
+        if (notReadyRefusedRows >= 0L) {
+            lines.add("§7Refused while EventTrail was not ready: §f" + notReadyRefusedRows
+                    + " §8(since this process started; before start-up completed, after a failed start, or after a"
+                    + " stop began)");
+        }
+        if (skippedCaptureAttempts >= 0L) {
+            lines.add("§7Skipped capture attempts while EventTrail was not ready: §f" + skippedCaptureAttempts
+                    + " §8(an upper bound, not rows; since this process started; container access also while the"
+                    + " database writer was stopped or the write buffer was nearly full; includes open container"
+                    + " sessions and in-flight actions dropped at a stop)");
+        }
+        lines.addAll(compatibilityDetailLines(OptionalMenuAdapterLoader.compatibilitySnapshot()));
+        lines.addAll(ModsPage.explanations(installedMods()));
+        lines.addAll(containerAccessStatusLines(
+                EventTrailConfig.RECORD_CONTAINER_ACCESS.get(),
+                ContainerAccessRuntimeDiagnostics.metrics()));
+        lines.addAll(itemsNotTrackedStatusLines(ItemsNotTrackedOpens.counts()));
+        lines.addAll(adapterMissStatusLines(AdapterFamilyMisses.counts()));
+        lines.addAll(commandCreditStatusLines(CommandCreditGuard.counts()));
+        lines.addAll(ownActionCreditStatusLines(OwnActionCreditGuard.counts()));
+        lines.addAll(ContainerLabelFallbacks.statusLines());
+        return List.copyOf(StatusFrame.around(StatusFrame.DETAILS, lines));
+    }
+
+    private static String connectivityStatusLine(EventTrailStatusMonitor.HealthSnapshot connectivity, long now) {
+        return "§7Connectivity status: §f" + connectivity.state()
+                + (connectivity.isStale(now) ? " §e(stale observation)" : "");
+    }
+
+    private static String connectivityObservationLine(EventTrailStatusMonitor.HealthSnapshot connectivity, long now) {
+        return "§7Connectivity observation: §f" + formatStatusAge(connectivity.ageMillis(now)) + " old";
+    }
+
+    /** {@code all}: also how many writes were accepted and confirmed, and what a discard means while there's none. */
+    private static List<String> writeAccountingLines(AbstractJdbcStorage.WriteBufferStats stats, boolean all) {
+        if (stats == null) return List.of("§7Write accounting: §eUnavailable; not inferred as zero");
+        List<String> lines = new ArrayList<>();
+        if (all) {
+            lines.add("§7Accepted writes: §f" + stats.accepted());
+            lines.add("§7Commit-confirmed writes: §f" + stats.written());
+        }
+        lines.add("§7Pending writes (volatile): §f" + stats.pending()
+                + " §8(" + stats.pendingPayloadBytes() + " estimated payload bytes)");
+        // R8 C1: in-doubt rows stay inside permanentFailed but are never counted as discarded or lost.
+        long discarded = stats.discardedNotInDoubt() + stats.shutdownLost();
+        lines.add("§7Discarded without commit confirmation: §f" + discarded);
+        if (stats.inDoubtWrites() > 0L) {
+            lines.add("§7In doubt (may already be stored, never written twice): §e" + stats.inDoubtWrites());
+        }
+        if (stats.parkedWrites() > 0) {
+            lines.add("§7Waiting for a stored-or-absent check after an unconfirmed save: §e" + stats.parkedWrites());
+        }
+        lines.add("§7Dropped before admission (not stored): §f" + (stats.rejectedFull() + stats.rejectedPayload()
+                + stats.rejectedOversized() + stats.rejectedClosed()));
+        if (all || discarded > 0L) {
+            lines.add("§7Uncertain outcomes may still have database rows; discard is not proof of absence.");
+        }
+        return lines;
+    }
+
+    static List<String> statusLines(EventTrailStatusMonitor.HealthSnapshot snapshot, long now) {
+        return statusLines(snapshot, now, null);
+    }
+
+    static List<String> statusLines(
+            EventTrailStatusMonitor.HealthSnapshot snapshot,
+            long now,
+            AbstractJdbcStorage.WriteBufferStats writeStats) {
+        List<String> lines = new ArrayList<>();
+        boolean stale = snapshot.isStale(now);
+        boolean writeImpaired = writeStats != null && writeStats.impaired();
+
+        if (snapshot.state() == EventTrailStatusMonitor.HealthState.HEALTHY
+                && !stale && !writeImpaired) {
+            lines.add("§7Overall: §aHEALTHY");
+        } else if (snapshot.state() == EventTrailStatusMonitor.HealthState.HEALTHY
+                && !stale) {
+            lines.add("§7Overall: §eDEGRADED");
+        } else if (snapshot.state() == EventTrailStatusMonitor.HealthState.PENDING) {
+            lines.add("§7Overall: §ePENDING");
+        } else if (snapshot.state() == EventTrailStatusMonitor.HealthState.HEALTHY) {
+            lines.add("§7Overall: §eSTALE");
+        } else {
+            lines.add("§7Overall: §cUNHEALTHY" + (stale ? " §e(stale observation)" : ""));
+        }
+
+        lines.add(snapshot.coreReady() ? "§7Core: §aReady" : "§7Core: §cNot ready");
+        lines.add("§7Storage: §f" + stableBackendLabel(snapshot.backend()));
+        lines.addAll(transportSecurityStatusLines(
+                snapshot.transportSecurity(),
+                snapshot.state() == EventTrailStatusMonitor.HealthState.HEALTHY && !stale));
+
+        switch (snapshot.state()) {
+            case PENDING -> {
+                lines.add("§7Database health: §ePending (not yet checked)");
+                lines.add("§7Logging / lookups: §eAvailable; health not yet confirmed");
+                if (writeStats != null) {
+                    lines.addAll(writeBufferStatusLines(writeStats, currentSpoolWaitingActions()));
+                }
+                lines.add("§7Observation: §ePending for " + formatStatusAge(snapshot.ageMillis(now)));
+            }
+            case HEALTHY -> {
+                lines.add(stale
+                        ? "§7Database: §eLast check connected §8(" + snapshot.latencyMs() + "ms§8)"
+                        : "§7Database: §aConnected §8(" + snapshot.latencyMs() + "ms§8)");
+                if (stale) {
+                    lines.add("§7Logging / lookups: §eCurrent health unknown");
+                    if (writeStats != null) {
+                        lines.addAll(writeBufferStatusLines(writeStats, currentSpoolWaitingActions()));
+                    }
+                } else if (writeStats != null) {
+                    lines.add("§7Lookups: §aReady");
+                    lines.addAll(writeBufferStatusLines(writeStats, currentSpoolWaitingActions()));
+                } else {
+                    lines.add("§7Logging / lookups: §aReady");
+                }
+                lines.add("§7Observation: " + (stale ? "§eStale" : "§7Current")
+                        + " §8(" + formatStatusAge(snapshot.ageMillis(now)) + " old§8)");
+            }
+            case UNHEALTHY, STOPPED -> {
+                StorageFailureCategory failure = snapshot.failure() == null
+                        ? StorageFailureCategory.INTERNAL_ERROR
+                        : snapshot.failure();
+                if (failure == StorageFailureCategory.HEALTH_CHECK_UNAVAILABLE) {
+                    lines.add("§7Database health: §eUnknown §8(" + snapshot.latencyMs() + "ms§8)");
+                    lines.add("§7Reason: §e" + failure.userReason);
+                    lines.add(snapshot.coreReady()
+                            ? "§7Logging / lookups: §eCurrent health not confirmed"
+                            : "§7Logging / lookups: §cUnavailable");
+                } else {
+                    lines.add("§7Database: §cUnavailable §8(" + snapshot.latencyMs() + "ms§8)");
+                    lines.add("§7Reason: §c" + failure.userReason);
+                    lines.add(snapshot.coreReady()
+                            ? "§7Logging / lookups: §cImpacted until storage recovers"
+                            : "§7Logging / lookups: §cUnavailable");
+                }
+                if (writeStats != null) {
+                    lines.addAll(writeBufferStatusLines(writeStats, currentSpoolWaitingActions()));
+                }
+                lines.add("§7Observation: " + (stale ? "§eStale" : "§7Current")
+                        + " §8(" + formatStatusAge(snapshot.ageMillis(now)) + " old§8)");
+            }
+        }
+
+        String stableBackend = stableBackendLabel(snapshot.backend());
+        boolean externalBackend = "MySQL".equals(stableBackend) || "PostgreSQL".equals(stableBackend);
+        if (snapshot.serverId() != null && !snapshot.serverId().isBlank() && externalBackend) {
+            lines.add("§7Server ID: §f" + sanitizeStatusValue(snapshot.serverId()));
+        }
+        lines.addAll(compatibilityStatusLines(
+                OptionalMenuAdapterLoader.compatibilitySnapshot()));
+        lines.addAll(containerAccessStatusLines(
+                EventTrailConfig.RECORD_CONTAINER_ACCESS.get(),
+                ContainerAccessRuntimeDiagnostics.metrics()));
+        lines.addAll(itemsNotTrackedStatusLines(ItemsNotTrackedOpens.counts()));
+        lines.addAll(adapterMissStatusLines(AdapterFamilyMisses.counts()));
+        lines.addAll(commandCreditStatusLines(CommandCreditGuard.counts()));
+        lines.addAll(ownActionCreditStatusLines(OwnActionCreditGuard.counts()));
+        return List.copyOf(StatusFrame.around(lines));
+    }
+
+    private static AbstractJdbcStorage.WriteBufferStats currentWriteBufferStats() {
+        Object storage = RecordingGate.get().storage();
+        return storage instanceof AbstractJdbcStorage jdbcStorage
+                ? jdbcStorage.getWriteBufferStats()
+                : null;
+    }
+
+    /** writer-spool design-02 11.2: the disk spool's status lines, placed after "Pending writes (volatile)". */
+    static List<String> currentSpoolStatusLines() {
+        Object storage = RecordingGate.get().storage();
+        if (!(storage instanceof AbstractJdbcStorage jdbcStorage)) return List.of();
+        List<String> lines = new ArrayList<>();
+        for (String line : jdbcStorage.spoolStatusLines()) lines.add("§7" + line);
+        return lines;
+    }
+
+    /** Inserts {@code spoolLines} right after the "Pending writes (volatile)" line (or nowhere when it is absent). */
+    static List<String> withSpoolStatusLines(List<String> lines, List<String> spoolLines) {
+        if (spoolLines.isEmpty()) return lines;
+        List<String> merged = new ArrayList<>(lines);
+        for (int i = 0; i < merged.size(); i++) {
+            if (merged.get(i).startsWith("§7Pending writes (volatile):")) {
+                merged.addAll(i + 1, spoolLines);
+                return merged;
+            }
+        }
+        return lines;
+    }
+
+    private static long currentSpoolWaitingActions() {
+        Object storage = RecordingGate.get().storage();
+        return storage instanceof AbstractJdbcStorage jdbcStorage ? jdbcStorage.spoolWaitingActions() : 0L;
+    }
+
+    static List<String> writeBufferStatusLines(AbstractJdbcStorage.WriteBufferStats stats) {
+        return writeBufferStatusLines(stats, 0L);
+    }
+
+    /** {@code spoolWaitingActions}: actions waiting on disk (design-01 11: "Backlogged; N actions waiting on disk"). */
+    static List<String> writeBufferStatusLines(AbstractJdbcStorage.WriteBufferStats stats, long spoolWaitingActions) {
+        if (stats == null) return List.of();
+        List<String> lines = new ArrayList<>(3);
+        if (!stats.writerAlive()) {
+            lines.add("§7Audit logging: §cIMPAIRED; database writer is not running");
+        } else if (!stats.acceptingWrites()) {
+            lines.add("§7Audit logging: §cIMPAIRED; database writer is not accepting new records");
+        } else if (stats.retrying()) {
+            lines.add("§7Audit logging: §eBacklogged; retrying database writes");
+        } else if (stats.saturated()) {
+            // R-11 (r9): an impaired writer is never hidden behind the backlog headline.
+            lines.add("§7Audit logging: §cIMPAIRED; write buffer is saturated");
+        } else if (stats.lostOrRejected() > 0L) {
+            lines.add("§7Audit logging: §eActive; prior rejection/discard recorded"
+                    + (spoolWaitingActions > 0L ? "; " + spoolWaitingActions + " actions waiting on disk" : ""));
+        } else if (spoolWaitingActions > 0L) {
+            lines.add("§7Audit logging: §eBacklogged; " + spoolWaitingActions + " actions waiting on disk");
+        } else {
+            lines.add("§7Audit logging: §aActive");
+        }
+        lines.add("§7Pending writes: §f" + stats.pending());
+        if (stats.lostOrRejected() > 0L) {
+            lines.add("§7Rejected/discarded writes since startup: §c" + stats.lostOrRejected());
+            lines.add("§7Discarded means not commit-confirmed; uncertain writes may still have database rows");
+        }
+        // R8 C1: in doubt is never counted as rejected or discarded (lostOrRejected subtracts it).
+        if (stats.inDoubtWrites() > 0L) {
+            lines.add("§7In doubt since startup (may already be stored, never written twice): §e"
+                    + stats.inDoubtWrites());
+        }
+        if (stats.parkedWrites() > 0) {
+            lines.add("§7Waiting for a stored-or-absent check: §e" + stats.parkedWrites());
+        }
+        return List.copyOf(lines);
+    }
+
+    private static String formatStatusAge(long ageMillis) {
+        if (ageMillis < 1_000L) return "under 1s";
+        return Math.max(1L, ageMillis / 1_000L) + "s";
+    }
+
+    static List<String> statusLines(
+            String backend, String serverId, StorageStatus result, boolean coreReady) {
+        return statusLines(backend, serverId, result, coreReady, StorageTransportSecurity.unknown());
+    }
+
+    static List<String> statusLines(
+            String backend,
+            String serverId,
+            StorageStatus result,
+            boolean coreReady,
+            StorageTransportSecurity transportSecurity) {
+        List<String> lines = new ArrayList<>();
+        lines.add(result.healthy ? "§7Overall: §aHEALTHY" : "§7Overall: §cUNHEALTHY");
+        lines.add(coreReady ? "§7Core: §aReady" : "§7Core: §cNot ready");
+        lines.add("§7Storage: §f" + stableBackendLabel(backend));
+        lines.addAll(transportSecurityStatusLines(transportSecurity, result.healthy));
+
+        if (result.healthy) {
+            lines.add("§7Database: §aConnected §8(" + result.latencyMs + "ms§8)");
+            lines.add("§7Logging / lookups: §aReady");
+        } else {
+            StorageFailureCategory failure = result.failure == null
+                    ? StorageFailureCategory.INTERNAL_ERROR
+                    : result.failure;
+            if (failure == StorageFailureCategory.HEALTH_CHECK_UNAVAILABLE) {
+                lines.add("§7Database health: §eUnknown §8(" + result.latencyMs + "ms§8)");
+                lines.add("§7Reason: §e" + failure.userReason);
+                lines.add(coreReady
+                        ? "§7Logging / lookups: §eCurrent health not confirmed"
+                        : "§7Logging / lookups: §cUnavailable");
+            } else {
+                lines.add("§7Database: §cUnavailable §8(" + result.latencyMs + "ms§8)");
+                lines.add("§7Reason: §c" + failure.userReason);
+                lines.add(coreReady
+                        ? "§7Logging / lookups: §cImpacted until storage recovers"
+                        : "§7Logging / lookups: §cUnavailable");
+            }
+        }
+
+        String stableBackend = stableBackendLabel(backend);
+        boolean externalBackend = "MySQL".equals(stableBackend) || "PostgreSQL".equals(stableBackend);
+        if (serverId != null && !serverId.isBlank() && externalBackend) {
+            lines.add("§7Server ID: §f" + sanitizeStatusValue(serverId));
+        }
+        lines.addAll(compatibilityStatusLines(
+                OptionalMenuAdapterLoader.compatibilitySnapshot()));
+        lines.addAll(containerAccessStatusLines(
+                EventTrailConfig.RECORD_CONTAINER_ACCESS.get(),
+                ContainerAccessRuntimeDiagnostics.metrics()));
+        lines.addAll(itemsNotTrackedStatusLines(ItemsNotTrackedOpens.counts()));
+        lines.addAll(adapterMissStatusLines(AdapterFamilyMisses.counts()));
+        lines.addAll(commandCreditStatusLines(CommandCreditGuard.counts()));
+        lines.addAll(ownActionCreditStatusLines(OwnActionCreditGuard.counts()));
+        return List.copyOf(StatusFrame.around(lines));
+    }
+
+    /**
+     * Tracker catch-all (Owner decision A, 11-14): per adapter family, the menus it recognized whose item moves
+     * EventTrail did not record since the server started (an OPEN row may exist), by path. Nothing when there is none.
+     */
+    static List<String> adapterMissStatusLines(Map<AdapterKey, AdapterFamilyMisses.Counts> misses) {
+        if (misses == null || misses.isEmpty()) return List.of();
+        List<String> lines = new ArrayList<>(misses.size() + 1);
+        lines.add("§7Recognized menus whose item moves were not recorded since server start:");
+        misses.forEach((key, counts) -> lines.add("§8 - §f" + key.displayName() + ": " + counts.refused()
+                + " selection refused, " + counts.unresolved() + " selected then not resolved"));
+        return List.copyOf(lines);
+    }
+
+    /**
+     * Command credit guard: per reason, the kill credits withheld for damage a command built since the server started.
+     * Nothing when there is none.
+     */
+    static List<String> commandCreditStatusLines(Map<CommandCreditGuard.Reason, Long> withheld) {
+        if (withheld == null || withheld.isEmpty()) return List.of();
+        List<String> lines = new ArrayList<>(withheld.size() + 1);
+        lines.add("§7Kill credits withheld for command-made damage since server start:");
+        withheld.forEach((reason, count) -> lines.add("§8 - §f" + reason.label() + ": " + count));
+        return List.copyOf(lines);
+    }
+
+    /**
+     * Kill credit A and B (design-05c section 5): per reason, the kill credits not given because the kill was not the
+     * player's own action, since the server started. Nothing when there is none.
+     */
+    static List<String> ownActionCreditStatusLines(Map<OwnActionCreditGuard.Reason, Long> withheld) {
+        if (withheld == null || withheld.isEmpty()) return List.of();
+        List<String> lines = new ArrayList<>(withheld.size() + 1);
+        withheld.forEach((reason, count) -> {
+            if (reason != null && count != null && count > 0L) {
+                lines.add("§8 - §f" + reason.label() + ": " + count);
+            }
+        });
+        if (lines.isEmpty()) return List.of();
+        lines.addFirst("§7Kill credits not given (not the player's own action) since server start:");
+        return List.copyOf(lines);
+    }
+
+    /**
+     * Own-slot screens "opened" line (Owner decision A, 11-14): since the server started, how many screens that no
+     * adapter records got an "opened" line marked "items not tracked", and how many screens no adapter records got none,
+     * by reason (entity, item and command screens included, review-01 MINOR-1). Owner decision 32 A: how many of the
+     * written lines were kept because the clicked block's item handler could not be read, only when there were any.
+     * Nothing when there is none of these. It comes before the catch-all (adapter-miss) block; the command credit lines
+     * follow that block, and they are last before the separator.
+     */
+    static List<String> itemsNotTrackedStatusLines(ItemsNotTrackedOpens.Counts counts) {
+        if (counts == null || counts.isEmpty()) return List.of();
+        List<String> lines = new ArrayList<>(counts.refused().size() + 2);
+        lines.add("§7Screens no adapter records, since server start: " + counts.written()
+                + " opened line(s) written, items not tracked");
+        if (counts.blockItemsUnread() > 0L) {
+            lines.add("§8 - §fopened line kept, the clicked block's item handler could not be read: "
+                    + counts.blockItemsUnread());
+        }
+        counts.refused().forEach((reason, count) ->
+                lines.add("§8 - §fno opened line, " + reason.label() + ": " + count));
+        return List.copyOf(lines);
+    }
+
+    static List<String> containerAccessStatusLines(
+            boolean configured,
+            ContainerAccessMetrics metrics) {
+        return containerAccessStatusLines(configured, metrics,
+                io.github.betapetey.eventtrail.adapters.AdapterFailSafe.accessRefusals());
+    }
+
+    /**
+     * As {@link #containerAccessStatusLines(boolean, ContainerAccessMetrics)}, with the access rows (B65/B66) each
+     * adapter did not write since server start: one line naming every such adapter with its count, after the
+     * diagnostics line, and nothing when there are none. Each of them also wrote one warning line per reason and site.
+     */
+    static List<String> containerAccessStatusLines(
+            boolean configured,
+            ContainerAccessMetrics metrics,
+            Map<AdapterKey, Long> accessRefusals) {
+        if (!configured) return List.of("§7Container access audit: §8Disabled");
+        if (metrics == null) return List.of("§7Container access audit: §eEnabled; state unavailable");
+
+        List<String> lines = new ArrayList<>(4);
+        lines.add("§7Container access audit: §aEnabled §8(active §f"
+                + metrics.activeSessions() + "§8)");
+        lines.add("§7Container access lifecycle: §f"
+                + metrics.opened() + " open, " + metrics.closed() + " close");
+        if (metrics.unresolvedTargets() > 0L
+                || metrics.unmatchedCloses() > 0L
+                || metrics.abandoned() > 0L
+                || metrics.duplicateOpens() > 0L) {
+            lines.add("§7Container access diagnostics: §f"
+                    + metrics.unresolvedTargets() + " unresolved, "
+                    + metrics.unmatchedCloses() + " unmatched close, "
+                    + metrics.abandoned() + " abandoned, "
+                    + metrics.duplicateOpens() + " duplicate open");
+        }
+        if (accessRefusals != null && !accessRefusals.isEmpty()) {
+            StringBuilder named = new StringBuilder();
+            accessRefusals.forEach((key, count) -> {
+                if (key == null || count == null || count <= 0L) return;
+                if (!named.isEmpty()) named.append(", ");
+                named.append(key.displayName()).append(": ").append(count);
+            });
+            if (!named.isEmpty()) {
+                lines.add("§7Container access rows not written, since server start: §f" + named);
+            }
+        }
+        return List.copyOf(lines);
+    }
+
+    static List<String> transportSecurityStatusLines(
+            StorageTransportSecurity security, boolean connectionVerified) {
+        if (security == null) return List.of();
+        return switch (security.mode()) {
+            case LOCAL, UNKNOWN -> List.of();
+            case TLS_DISABLED -> List.of("§7TLS: §eDisabled");
+            case VERIFIED_TLS -> {
+                List<String> lines = new ArrayList<>(2);
+                lines.add(connectionVerified
+                        ? "§7TLS: §aActive; certificate and hostname verified"
+                        : "§7TLS policy: §fCertificate and hostname verification required");
+                lines.add(switch (security.trustSource()) {
+                    case CONFIGURED_CA -> "§7CA trust: §fConfigured CA file";
+                    case DRIVER_DEFAULT -> "§7CA trust: §fDriver default trust configuration";
+                    case NOT_APPLICABLE, UNKNOWN -> "§7CA trust: §fUnknown";
+                });
+                yield List.copyOf(lines);
+            }
+        };
+    }
+
+    static List<String> compatibilityStatusLines(
+            OptionalIntegrationCompatibility.Snapshot snapshot) {
+        if (snapshot == null || snapshot.integrations().isEmpty()) return List.of();
+        List<String> lines = new ArrayList<>(snapshot.integrations().size() + 1);
+        lines.add("§7Optional integration compatibility:");
+        // GF-WARNINGS (B49): the display line folds in stopped hooks, off-path adapters, an OFF base, the Sable
+        // provider and skip counts; the snapshot and the capture gate are unchanged.
+        boolean locationProviderUnavailable = AuditBlockLocations.providerUnavailable();
+        for (OptionalIntegrationCompatibility.IntegrationState state : snapshot.integrations()) {
+            lines.add("§8 - §f" + IntegrationStatusDisplay.line(state, snapshot, locationProviderUnavailable));
+        }
+        return List.copyOf(lines);
+    }
+
+    /** Beside the plain words of {@code /eventtrail mods}: the parts that are off or left something out, with the hook or the reason. */
+    static List<String> compatibilityDetailLines(OptionalIntegrationCompatibility.Snapshot snapshot) {
+        boolean locationProviderUnavailable = AuditBlockLocations.providerUnavailable();
+        List<String> found = new ArrayList<>();
+        for (OptionalIntegrationCompatibility.IntegrationState state : snapshot.integrations()) {
+            if (state.contractState() == OptionalIntegrationCompatibility.ContractState.ABSENT) continue;
+            String line = IntegrationStatusDisplay.line(state, snapshot, locationProviderUnavailable);
+            if (state.inUse() && line.equals(state.statusSummary())) continue;
+            found.add("§8 - §f" + line.replace(" (specialized adapter)", ""));
+        }
+        if (found.isEmpty()) return List.of();
+        List<String> lines = new ArrayList<>(MOST_COMPATIBILITY_DETAILS + 2);
+        lines.add("§7Optional integration compatibility:");
+        lines.addAll(found.subList(0, Math.min(found.size(), MOST_COMPATIBILITY_DETAILS)));
+        if (found.size() > MOST_COMPATIBILITY_DETAILS) {
+            lines.add("§8 - §fand " + (found.size() - MOST_COMPATIBILITY_DETAILS) + " more");
+        }
+        return List.copyOf(lines);
+    }
+
+    static StorageStatus failedStorageStatus(Throwable error, long latencyMs) {
+        return new StorageStatus(false, latencyMs, classifyStorageFailure(error));
+    }
+
+    static StorageFailureCategory classifyStorageFailure(Throwable error) {
+        if (containsRejectedExecution(error)) {
+            return StorageFailureCategory.HEALTH_CHECK_UNAVAILABLE;
+        }
+        EventTrailQueryException queryException = EventTrailQueryException.find(error);
+        if (queryException != null) {
+            return switch (queryException.getCategory()) {
+                case STORAGE_UNAVAILABLE -> StorageFailureCategory.CONNECTION_FAILED;
+                case TIMEOUT -> StorageFailureCategory.TIMEOUT;
+                case DATA_READ_FAILURE, QUERY_FAILURE -> StorageFailureCategory.INTERNAL_ERROR;
+            };
+        }
+        return switch (EventTrailDiagnostics.classifyDatabaseFailure(error)) {
+            case CONNECTION_FAILED -> StorageFailureCategory.CONNECTION_FAILED;
+            case TIMEOUT -> StorageFailureCategory.TIMEOUT;
+            case OTHER -> StorageFailureCategory.INTERNAL_ERROR;
+        };
+    }
+
+    private static boolean containsRejectedExecution(Throwable error) {
+        Throwable current = error;
+        int depth = 0;
+        while (current != null && depth++ < 30) {
+            if (current instanceof RejectedExecutionException) return true;
+            Throwable next = current.getCause();
+            if (next == current) break;
+            current = next;
+        }
+        return false;
+    }
+
+    static String stableBackendLabel(String backend) {
+        return EventTrailDiagnostics.stableStorageBackendLabel(backend);
+    }
+
+    private static String sanitizeStatusValue(String value) {
+        return EventTrailDiagnostics.sanitizeLogValue(value, EventTrailConfig.MAX_EXTERNAL_SERVER_ID_LENGTH)
+                .replace('§', '?');
+    }
+
+    private static void sendStatusLine(CommandSourceStack source, String text) {
+        EventTrailAvailabilityMessages.sendStatusIfAuthorized(
+                () -> EventTrailPermissions.hasExactPermission(source, STATUS_PERMISSION),
+                line -> StatusFrame.messages(line, source.getPlayer() != null).forEach(source::sendSystemMessage), text);
+    }
+
+    /** {@code /eventtrail page <number>}: turns a page in the player's latest results, a lookup's or an inspect's. */
+    static int turnPage(CommandContext<CommandSourceStack> context) {
+        CommandSourceStack source = context.getSource();
+        ServerPlayer player = source.getPlayer();
+        if (player == null) {
+            source.sendFailure(Component.literal(CommandTexts.PLAYERS_ONLY));
+            return 0;
+        }
+        UUID playerId = player.getUUID();
+        if (InvestigationSessions.REGISTRY.pageOwner(playerId) != PageState.Owner.LOOKUP) {
+            return BlockInspector.turnInspectPage(context);
+        }
+        return turnLookupPage(
+                InvestigationSessions.REGISTRY.lookupContext(playerId),
+                () -> BlockInspector.nothingToTurn(BlockInspector.nothingToPageReason(playerId)),
+                () -> IntegerArgumentType.getInteger(context, BlockInspector.PAGE_NUMBER),
+                session -> revalidatePageLookupState(playerId, session,
+                        permission -> EventTrailPermissions.hasExactPermission(source, permission)),
+                (session, page) -> askForLookupPage(source, player, session, page),
+                source::sendFailure);
+    }
+
+    /**
+     * Turns a page of a lookup, or sends one failure line and gives 0.
+     *
+     * @param refusal asks the lookup's permissions again; null when all of them are still there
+     */
+    static <S> int turnLookupPage(
+            Optional<S> session,
+            Supplier<Component> nothingToTurn,
+            IntSupplier number,
+            Function<S, String> refusal,
+            ToIntBiFunction<S, Integer> start,
+            Consumer<Component> sendFailure) {
+        if (session.isEmpty()) {
+            sendFailure.accept(nothingToTurn.get());
+            return 0;
+        }
+        int page;
+        try {
+            page = number.getAsInt();
+        } catch (IllegalArgumentException notANumber) {
+            sendFailure.accept(Component.literal("That isn't a valid page number."));
+            return 0;
+        }
+        String refused = refusal.apply(session.get());
+        if (refused != null) {
+            sendFailure.accept(Component.literal(refused));
+            return 0;
+        }
+        return start.applyAsInt(session.get(), Math.max(1, page));
+    }
+
+    /** Clearing this lets /eventtrail page return to inspect-mode paging after /eventtrail inspect is used. */
+    static void clearLastLookup(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player != null) invalidateLookupState(player.getUUID());
+    }
+
+    /**
+     * Tab for mod: (Owner 11-22 5:12 AM item 13): the installed mod IDs plus "minecraft", completing the member
+     * after the last ',' by prefix; members already typed are kept and not offered again.
+     */
+    static List<String> modSuggestionsForToken(String token, Collection<String> installedModIds) {
+        if (token == null || !token.regionMatches(true, 0, "mod:", 0, "mod:".length())) return List.of();
+        String value = token.substring("mod:".length());
+        int separator = value.lastIndexOf(',');
+        String completed = separator < 0 ? "" : value.substring(0, separator + 1);
+        String partial = (separator < 0 ? value : value.substring(separator + 1)).toLowerCase(Locale.ROOT);
+        Set<String> typed = new LinkedHashSet<>(List.of(completed.toLowerCase(Locale.ROOT).split(",")));
+        java.util.TreeSet<String> ids = new java.util.TreeSet<>(installedModIds);
+        ids.add("minecraft");
+        List<String> suggestions = new ArrayList<>();
+        for (String id : ids) {
+            if (id.startsWith(partial) && !typed.contains(id)) suggestions.add("mod:" + completed + id);
+        }
+        return List.copyOf(suggestions);
+    }
+
+    /** The installed mod IDs from the mod loader; empty when there is no mod list (unit tests). */
+    static List<String> installedModIds() {
+        try {
+            net.neoforged.fml.ModList mods = net.neoforged.fml.ModList.get();
+            if (mods == null) return List.of();
+            List<String> ids = new ArrayList<>();
+            for (net.neoforged.neoforgespi.language.IModInfo mod : mods.getMods()) ids.add(mod.getModId());
+            return List.copyOf(ids);
+        } catch (RuntimeException | LinkageError unavailable) {
+            return List.of();
+        }
+    }
+
+    /** Full-token replacements for the bounded comma-separated action grammar. */
+    static List<String> actionSuggestionsForToken(String token) {
+        if (token == null || !token.regionMatches(true, 0, "action:", 0, "action:".length())) {
+            return List.of();
+        }
+
+        String value = token.substring("action:".length());
+        int separator = value.lastIndexOf(',');
+        String completed = separator < 0 ? "" : value.substring(0, separator);
+        String partial = separator < 0 ? value : value.substring(separator + 1);
+        if (!partial.equals(partial.trim()) || partial.indexOf(',') >= 0) return List.of();
+
+        ActionSelection selected = ActionSelection.unrestricted();
+        if (separator >= 0) {
+            if (completed.isEmpty()) return List.of();
+            ActionFilterParseResult parsed = parseActionFilter(completed);
+            if (!parsed.successful()) return List.of();
+            selected = parsed.selection();
+        }
+
+        String normalizedPartial = partial.toLowerCase(Locale.ROOT).replace('-', '_');
+        String prefix = selected.restricted()
+                ? "action:" + canonicalActions(selected) + ","
+                : "action:";
+        List<String> suggestions = new ArrayList<>();
+        for (ActionWord action : ALL_ACTION_WORDS) {
+            if (action.isIn(selected)) continue;
+            String canonical = action.word();
+            if (canonical.startsWith(normalizedPartial)) {
+                suggestions.add(prefix + canonical);
+            }
+        }
+        return List.copyOf(suggestions);
+    }
+
+    static boolean isCompleteScope(String token) {
+        String lower = token.toLowerCase(Locale.ROOT);
+        return lower.equals("global") || (lower.startsWith("radius:") && lower.length() > 7)
+                || (lower.startsWith("world:") && lower.length() > 6);
+    }
+
+    /**
+     * The failure callback of a lookup or a lookup page (server thread), a package-visible seam: the request fails as
+     * a search that did not finish (so the page reply says so), then the one red line is sent. Nothing else is sent:
+     * no results header, count or "No match for" line, which only a lookup that finished may show (Owner 9:11 PM
+     * 12-02; pg-timeout-text-01).
+     */
+    static void handleLookupFailure(RequestTransition transition, Throwable error, AdvancedQuery query,
+            String operation, BooleanSupplier statusAuthorized, Consumer<Component> send) {
+        if (!InvestigationSessions.REGISTRY.failSearch(transition)) return;
+        if (EventTrailQueryException.find(error) == null
+                && !EventTrailQueryDispatcher.isExpectedRejection(error)) {
+            LOGGER.error("Unexpected error during {}", operation, error);
+        }
+        String message = EventTrailQueryDispatcher.isExpectedRejection(error)
+                ? EventTrailQueryDispatcher.busyMessage()
+                : EventTrailAvailabilityMessages.isUnavailable(error)
+                ? EventTrailAvailabilityMessages.unavailable(statusAuthorized.getAsBoolean())
+                : EventTrailQueryException.safeUserMessage(error);
+        send.accept(Component.literal("§c" + withAdviceFor(query, message)));
+    }
+
+    /**
+     * The advice after the time limit (Owner 10:21 PM 12-24): an {@code item:} or {@code block:} search gets quicker with
+     * one more filter, an {@code action:}, not with fewer; one that names an action already gets the time range only. Any
+     * other search and any other text stay as they are.
+     */
+    private static String withAdviceFor(AdvancedQuery query, String message) {
+        if (query.things().blocks().isEmpty() && query.things().items().isEmpty()) return message;
+        return message.replace("Try a shorter time range or fewer filters.", query.actionSelection().restricted()
+                ? "Try a shorter time range."
+                : "Try a shorter time range, or add an action, for example action:break.");
+    }
+
+    /** Asks for a page of the remembered lookup: 1 when the queue has taken the request, else 0. */
+    static int askForLookupPage(CommandSourceStack source, ServerPlayer player, RememberedLookup remembered, int page) {
+        return LookupPageRequest.ask(player.getUUID(), player, remembered, page,
+                new PageOnScreen(source, player.getUUID(), remembered, page));
+    }
+
+    /** One page request in the real game. */
+    private static final class PageOnScreen implements LookupPageRequest.Surroundings<ServerPlayer, QueryResult> {
+        /** The time shown on the page includes the wait in the queue. */
+        private final long started = System.currentTimeMillis();
+        private final CommandSourceStack source;
+        private final MinecraftServer server;
+        private final UUID playerId;
+        private final RememberedLookup remembered;
+        private final int page;
+        /** Taken off the page on screen, but kept: a page number that's too high brings them back. */
+        private ConcurrentHashMap<String, TeleportLink> linksOnScreen;
+
+        PageOnScreen(CommandSourceStack source, UUID playerId, RememberedLookup remembered, int page) {
+            this.source = source;
+            this.server = source.getServer();
+            this.playerId = playerId;
+            this.remembered = remembered;
+            this.page = page;
+        }
+
+        @Override
+        public Function<AdvancedQuery, QueryResult> search() {
+            RecordingGate gate = RecordingGate.get();
+            if (!gate.isReady() || !(gate.storage() instanceof AdvancedLogStorage storage)) return null;
+            return query -> runQuery(storage, query, started);
+        }
+
+        @Override
+        public String unavailable() {
+            return EventTrailAvailabilityMessages.unavailable(source);
+        }
+
+        @Override
+        public void refuse(String text) {
+            source.sendFailure(Component.literal(text));
+        }
+
+        @Override
+        public Executor serverThread() {
+            return server::execute;
+        }
+
+        @Override
+        public ServerPlayer playerNow() {
+            return server.getPlayerList().getPlayer(playerId);
+        }
+
+        @Override
+        public void taken(RequestTransition request) {
+            linksOnScreen = admitPageRequest(request, playerId);
+        }
+
+        @Override
+        public void answered(RequestTransition request, ServerPlayer player, QueryResult result) {
+            handlePageResult(request, remembered, playerId, page, result.totalPages(), result.searchedBackTo(),
+                    linksOnScreen,
+                    () -> revalidatePageLookupState(playerId, remembered, permission -> mayNow(player, permission)),
+                    player::sendSystemMessage,
+                    () -> show(request, player, result));
+        }
+
+        private void show(RequestTransition request, ServerPlayer player, QueryResult result) {
+            RememberedLookup shown = remembered.showing(result.query());
+            if (InvestigationSessions.REGISTRY.publishLookup(request, shown)) render(player, shown, result);
+        }
+
+        @Override
+        public void failed(RequestTransition request, ServerPlayer player, AdvancedQuery query, Throwable error) {
+            handleLookupFailure(request, error, query, "showing another page of a lookup",
+                    () -> mayNow(player, EventTrailPermissions.STATUS_PERMISSION), player::sendSystemMessage);
+        }
+
+        /** Asked afresh each time: a permission can be gone since the lookup. */
+        private static boolean mayNow(ServerPlayer player, String permission) {
+            return EventTrailPermissions.hasExactPermission(player.createCommandSourceStack(), permission);
+        }
+    }
+
+    /**
+     * The registry IDs whose normal (game) name matches a folded quoted name, whole and ignoring case, {@code *}
+     * as the wildcard: the "normal name" half of a quoted block:, item: or entity: value. Empty when the
+     * registries cannot be read (unit tests without a game); null when more than
+     * {@link #MAX_RESOLVED_FILTER_VALUES} IDs match.
+     */
+    static List<String> normalNameIds(String key, String foldedName) {
+        List<String> ids = new ArrayList<>();
+        try {
+            switch (key) {
+                case "block" -> {
+                    for (Block block : BuiltInRegistries.BLOCK) {
+                        if (!addNormalNameId(ids, foldedName, DisplayNameResolver.blockDisplayName(block),
+                                BuiltInRegistries.BLOCK.getKey(block))) return null;
+                    }
+                }
+                case "item" -> {
+                    for (Item item : BuiltInRegistries.ITEM) {
+                        if (!addNormalNameId(ids, foldedName, DisplayNameResolver.itemTypeName(item),
+                                BuiltInRegistries.ITEM.getKey(item))) return null;
+                    }
+                }
+                default -> {
+                    for (net.minecraft.world.entity.EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+                        if (!addNormalNameId(ids, foldedName, type.getDescription().getString(),
+                                BuiltInRegistries.ENTITY_TYPE.getKey(type))) return null;
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError unavailable) {
+            // No game registries (unit tests): the logged-name half still matches.
+            return List.of();
+        }
+        return List.copyOf(ids);
+    }
+
+    /** Adds the ID when its normal name matches; false once more than the cap would be added. */
+    private static boolean addNormalNameId(
+            List<String> ids, String foldedName, String normalName, net.minecraft.resources.ResourceLocation key) {
+        if (key == null || normalName == null) return true;
+        if (!ThingFilter.nameMatches(foldedName, normalName)) return true;
+        if (ids.size() >= MAX_RESOLVED_FILTER_VALUES) return false;
+        ids.add(key.toString());
+        return true;
+    }
+
+    private static boolean isQuote(char character) {
+        return character == '"' || character == '\'';
+    }
+
+    static PerPageParseResult parsePerPageValue(String value) {
+        int parsed;
+        try {
+            parsed = Integer.parseInt(value);
+        } catch (NumberFormatException invalid) {
+            return new PerPageParseResult(null, "Invalid per-page value: " + value);
+        }
+        if (parsed < 1 || parsed > MAX_PER_PAGE) {
+            return new PerPageParseResult(
+                    null, "per-page must be between 1 and " + MAX_PER_PAGE + ".");
+        }
+        return new PerPageParseResult(parsed, null);
+    }
+
+    static String revalidateLookupState(
+            UUID playerId, LookupRequest request, Predicate<String> permissionCheck) {
+        return revalidateLookupState(
+                playerId,
+                request.scope() == Scope.WORLD,
+                request.scope() == Scope.GLOBAL,
+                request.windowMillis(),
+                permissionCheck);
+    }
+
+    static String revalidateLookupState(
+            UUID playerId, RememberedLookup session, Predicate<String> permissionCheck) {
+        return revalidateLookupState(
+                playerId,
+                session.scope() == Scope.WORLD,
+                session.scope() == Scope.GLOBAL,
+                session.windowMillis(),
+                permissionCheck);
+    }
+
+    private static String revalidatePageLookupState(
+            UUID playerId, RememberedLookup session, Predicate<String> permissionCheck) {
+        return revalidatePageLookupState(
+                playerId,
+                session.scope() == Scope.WORLD,
+                session.scope() == Scope.GLOBAL,
+                session.windowMillis(),
+                EventTrailConfig.LOOKUP_MAX_DAYS.get(),
+                permissionCheck);
+    }
+
+    static String revalidatePageLookupState(
+            UUID playerId,
+            boolean worldScope,
+            boolean globalScope,
+            long durationMs,
+            int maxDaysWithoutExtendedPermission,
+            Predicate<String> permissionCheck) {
+        if (!permissionCheck.test(PAGE_PERMISSION)) {
+            invalidateLookupState(playerId);
+            return "You don't have permission to page EventTrail results.";
+        }
+        return revalidateLookupState(
+                playerId,
+                worldScope,
+                globalScope,
+                durationMs,
+                maxDaysWithoutExtendedPermission,
+                permissionCheck);
+    }
+
+    static String revalidateLookupState(
+            UUID playerId,
+            boolean worldScope,
+            boolean globalScope,
+            long durationMs,
+            Predicate<String> permissionCheck) {
+        return revalidateLookupState(
+                playerId,
+                worldScope,
+                globalScope,
+                durationMs,
+                EventTrailConfig.LOOKUP_MAX_DAYS.get(),
+                permissionCheck);
+    }
+
+    static String revalidateLookupState(
+            UUID playerId,
+            boolean worldScope,
+            boolean globalScope,
+            long durationMs,
+            int maxDaysWithoutExtendedPermission,
+            Predicate<String> permissionCheck) {
+        String denial = currentLookupPermissionDenial(
+                worldScope,
+                globalScope,
+                durationMs,
+                maxDaysWithoutExtendedPermission,
+                permissionCheck);
+        if (denial != null) invalidateLookupState(playerId);
+        return denial;
+    }
+
+    static String currentLookupPermissionDenial(
+            boolean worldScope,
+            boolean globalScope,
+            long durationMs,
+            Predicate<String> permissionCheck) {
+        return currentLookupPermissionDenial(
+                worldScope,
+                globalScope,
+                durationMs,
+                EventTrailConfig.LOOKUP_MAX_DAYS.get(),
+                permissionCheck);
+    }
+
+    static String currentLookupPermissionDenial(
+            boolean worldScope,
+            boolean globalScope,
+            long durationMs,
+            int maxDaysWithoutExtendedPermission,
+            Predicate<String> permissionCheck) {
+        if (!permissionCheck.test(LOOKUP_PERMISSION)) {
+            return "You don't have permission to use EventTrail lookups.";
+        }
+        if (worldScope && !permissionCheck.test(WORLD_PERMISSION)) {
+            return "You don't have permission to use whole-world EventTrail lookups.";
+        }
+        if (globalScope && !permissionCheck.test(GLOBAL_PERMISSION)) {
+            return "You don't have permission to use global EventTrail lookups.";
+        }
+        if (requiresExtendedHistoryPermission(durationMs, maxDaysWithoutExtendedPermission)
+                && !permissionCheck.test(EXTENDED_PERMISSION)) {
+            String unit = maxDaysWithoutExtendedPermission == 1 ? "day" : "days";
+            return "You may only search up to " + maxDaysWithoutExtendedPermission + " " + unit
+                    + " of EventTrail history.";
+        }
+        return null;
+    }
+
+    static boolean requiresExtendedHistoryPermission(
+            long durationMs, int maxDaysWithoutExtendedPermission) {
+        if (maxDaysWithoutExtendedPermission < 0
+                || maxDaysWithoutExtendedPermission
+                        > EventTrailConfig.MAX_LOOKUP_DAYS_WITHOUT_EXTENDED_PERMISSION) {
+            throw new IllegalArgumentException("Lookup history limit is outside its validated range.");
+        }
+        if (maxDaysWithoutExtendedPermission == 0) return false;
+        long ordinaryWindowMs = Math.multiplyExact(
+                (long) maxDaysWithoutExtendedPermission, MILLIS_PER_DAY);
+        return durationMs > ordinaryWindowMs;
+    }
+
+    static void invalidateLookupState(UUID playerId) {
+        InvestigationSessions.REGISTRY.revokeLookup(playerId);
+        clearTeleportLinks(playerId);
+    }
+
+    static void clearTeleportLinks(UUID playerId) {
+        TELEPORT_LINKS.remove(playerId);
+    }
+
+    /** Takes the player's teleport links away (as {@link #clearTeleportLinks} does) and hands them back, or null. */
+    static ConcurrentHashMap<String, TeleportLink> detachTeleportLinks(UUID playerId) {
+        return TELEPORT_LINKS.remove(playerId);
+    }
+
+    /**
+     * The dispatcher's admit step for a page request: the request becomes the pending one, and the shown page's
+     * teleport links are taken away but kept (returned, or null when there were none) so a page past the end can put
+     * them back. They are not cleared: that would lose them for good.
+     */
+    static ConcurrentHashMap<String, TeleportLink> admitPageRequest(RequestTransition transition, UUID playerId) {
+        InvestigationSessions.REGISTRY.admit(transition);
+        return detachTeleportLinks(playerId);
+    }
+
+    /**
+     * What a page request does with its result, in this order: a request that is no longer the pending one does
+     * nothing; then the permission recheck ({@code permissionRecheck} gives the denial text or null), and a denial is
+     * sent in red; then a page past the end keeps the shown page and says that it isn't there; otherwise
+     * {@code showRequestedPage} runs. The permission recheck comes before the past-the-end check so a player who lost
+     * the permission learns nothing about how many pages there are.
+     */
+    static void handlePageResult(
+            RequestTransition transition,
+            RememberedLookup session,
+            UUID playerId,
+            int requestedPage,
+            int totalPages,
+            ConcurrentHashMap<String, TeleportLink> detachedLinks,
+            Supplier<String> permissionRecheck,
+            Consumer<Component> send,
+            Runnable showRequestedPage) {
+        handlePageResult(transition, session, playerId, requestedPage, totalPages, null, detachedLinks,
+                permissionRecheck, send, showRequestedPage);
+    }
+
+    /**
+     * {@link #handlePageResult} for a page result that may be partial: {@code searchedBackTo} is null for a search
+     * that finished. A page past the end of a partial result is not said not to exist (older rows were not searched,
+     * so it may): the page on screen stays, as for any page past the end, and one line says the search did not reach
+     * that page, with the Owner's "searched back to <date> only; older rows NOT searched" (search-partial-f1-01).
+     */
+    static void handlePageResult(
+            RequestTransition transition,
+            RememberedLookup session,
+            UUID playerId,
+            int requestedPage,
+            int totalPages,
+            Long searchedBackTo,
+            ConcurrentHashMap<String, TeleportLink> detachedLinks,
+            Supplier<String> permissionRecheck,
+            Consumer<Component> send,
+            Runnable showRequestedPage) {
+        if (!InvestigationSessions.REGISTRY.isPending(transition)) return;
+        String denial = permissionRecheck.get();
+        if (denial != null) {
+            send.accept(Component.literal("§c" + denial));
+            return;
+        }
+        if (isPastTheEnd(requestedPage, totalPages)) {
+            // Same message as inspect; the page on screen, its session and its links stay as they were.
+            if (!keepShownPage(transition, session, playerId, detachedLinks)) return;
+            send.accept(searchedBackTo == null ? LookupMessages.noSuchPage(requestedPage)
+                    : pageNotReached(requestedPage, searchedBackTo, ZoneId.systemDefault()));
+            return;
+        }
+        showRequestedPage.run();
+    }
+
+    /**
+     * A page past the end of a partial result: {@code Page N was not reached: searched back to <date> only; older rows
+     * NOT searched}, YELLOW like the line on the results screen, in the server's zone as the rows' times are.
+     */
+    static Component pageNotReached(int requestedPage, long searchedBackTo, ZoneId displayZone) {
+        return Component.literal("Page " + requestedPage + " was not reached: "
+                + AuditResultsComponentRenderer.searchedBackToLine(searchedBackTo, displayZone))
+                .withStyle(ChatFormatting.YELLOW);
+    }
+
+    /** Whether a page request is past the last page (the storage clamps it to the last page, so the lookup checks). */
+    static boolean isPastTheEnd(int requestedPage, int totalPages) {
+        return requestedPage > totalPages;
+    }
+
+    /**
+     * A page request past the end: puts the page that was on screen back as it was. The admitted request's pending
+     * state becomes the unchanged lookup again (not a failure, which would empty the page state), and the links taken
+     * away at admission come back unless a newer page has already made its own. False when the request is no longer the
+     * pending one, and then nothing is restored.
+     */
+    static boolean keepShownPage(
+            RequestTransition transition,
+            RememberedLookup session,
+            UUID playerId,
+            ConcurrentHashMap<String, TeleportLink> detachedLinks) {
+        if (!InvestigationSessions.REGISTRY.publishLookup(transition, session)) return false;
+        if (detachedLinks != null) TELEPORT_LINKS.putIfAbsent(playerId, detachedLinks);
+        return true;
+    }
+
+    static boolean hasActiveTeleportLinks(UUID playerId) {
+        ConcurrentHashMap<String, TeleportLink> links = TELEPORT_LINKS.get(playerId);
+        return links != null && !links.isEmpty();
+    }
+
+    public static void onPlayerLogout(UUID playerId) {
+        InvestigationSessions.REGISTRY.logout(playerId);
+        clearTeleportLinks(playerId);
+        EventTrailQueryDispatcher.clearPlayer(playerId);
+    }
+
+    public static void clearRuntimeState() {
+        InvestigationSessions.REGISTRY.clearAll();
+        TELEPORT_LINKS.clear();
+    }
+
+    static boolean hasTeleportPermission(Predicate<String> permissionCheck) {
+        return permissionCheck.test(TELEPORT_PERMISSION);
+    }
+
+    static AdvancedQuery createAdvancedQuery(LookupRequest request, BlockPos capturedCenter) {
+        return new AdvancedQuery(
+                request.from(),
+                request.until(),
+                Long.MAX_VALUE,
+                request.dimension(),
+                capturedCenter,
+                request.radius(),
+                request.player(),
+                request.actions(),
+                null,
+                List.of(),
+                null,
+                List.of(),
+                null,
+                null,
+                request.perPage(),
+                1,
+                null,
+                new ThingFilters(request.blocks(), request.items(), request.entities(), request.mods()),
+                request.blocksOfItems()
+        );
+    }
+
+    /**
+     * The line shown when a lookup with a block:, item:, entity: or mod: filter finds nothing (Owner 11-22
+     * 5:12 AM item 8; mock text): {@code No match for item:diamond. Hover names for IDs.} Null when the base
+     * query has no such filter. The line points at the name hovers of the Design B rows; the lookup render shows it
+     * through {@link #noMatchLines}, which adds G16's "not installed" lines.
+     */
+    static String noMatchLine(String baseQuery) {
+        if (baseQuery == null) return null;
+        List<String> filters = new ArrayList<>();
+        for (String token : mergeLookupTokens(baseQuery.split(" "))) {
+            String lower = token.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("block:") || lower.startsWith("item:") || lower.startsWith("entity:")
+                    || lower.startsWith("mod:")) {
+                filters.add(token);
+            }
+        }
+        return filters.isEmpty() ? null : "No match for " + String.join(" ", filters) + ". Hover names for IDs.";
+    }
+
+    /**
+     * The lines shown when a lookup with a block:, item:, entity: or mod: filter finds nothing: {@link #noMatchLine},
+     * then G16 (a) (lead D-380): for each mod: ID that no installed mod has, {@code <id> is not installed.}, in the
+     * order typed. Such an ID is still searched like any other (R35: entries from a removed mod still match), so
+     * the note appears only when the search finds nothing. "minecraft" always counts as installed, as in Tab. Empty
+     * when the base query has no such filter.
+     */
+    static List<String> noMatchLines(String baseQuery, Collection<String> installedModIds) {
+        String first = noMatchLine(baseQuery);
+        if (first == null) return List.of();
+        List<String> lines = new ArrayList<>();
+        lines.add(first);
+        Set<String> installed = new LinkedHashSet<>(installedModIds == null ? List.of() : installedModIds);
+        installed.add("minecraft");
+        for (String token : mergeLookupTokens(baseQuery.split(" "))) {
+            if (!token.regionMatches(true, 0, "mod:", 0, "mod:".length())) continue;
+            for (String id : token.substring("mod:".length()).split(",")) {
+                if (!id.isEmpty() && !installed.contains(id)) {
+                    lines.add(id + " is not installed.");
+                    installed.add(id);
+                }
+            }
+        }
+        return List.copyOf(lines);
+    }
+
+    /**
+     * One more line for a search in a whole dimension that found nothing, if that dimension isn't loaded. It's no reason to
+     * refuse the search: a removed mod's dimension keeps its entries, and they're found by the full ID. Some mods load a
+     * dimension only when it's needed, so the line doesn't claim that the server hasn't got it.
+     */
+    static java.util.Optional<String> unknownDimensionLine(String baseQuery, Collection<String> dimensions) {
+        String scope = baseQuery == null ? "" : baseQuery.split(" ", 2)[0];
+        if (!scope.startsWith("world:")) return java.util.Optional.empty();
+        String id = scope.substring("world:".length());
+        if (dimensions.stream().anyMatch(id::equalsIgnoreCase)) return java.util.Optional.empty();
+        return java.util.Optional.of("No dimension called " + id
+                + " is loaded right now. Check the spelling, or search further back if it was removed.");
+    }
+
+    static QueryResult runInitialQuery(
+            AdvancedLogStorage storage, AdvancedQuery query, long started) {
+        long highWaterId = storage.captureHighWaterMark();
+        return runQuery(storage, query.withHighWaterId(highWaterId), started);
+    }
+
+    private static QueryResult runQuery(
+            AdvancedLogStorage storage, AdvancedQuery query, long started) {
+        AdvancedQueryResult result = storage.queryAdvanced(query);
+        // Explosion split (Advisor M-6 d, e): verdicts are read here, on the query thread, at the page's id mark;
+        // each read has its own guard and reads "not checked" on any failure.
+        ExplosionVerdicts verdicts = ExplosionVerdicts.read(
+                result.entries(), storage::explosionParts, query.highWaterId());
+        return new QueryResult(
+                result.total(),
+                result.entries(),
+                result.page(),
+                result.totalPages(),
+                System.currentTimeMillis() - started,
+                query.withPage(result.page()),
+                verdicts,
+                result.searchedBackTo()
+        );
+    }
+
+    static void render(ServerPlayer player, RememberedLookup session, QueryResult result) {
+        beginTeleportResultPage(player.getUUID(), System.currentTimeMillis());
+        PageWindow<TrailEntry> page = PageWindow.fromPage(
+                result.entries(), result.total(), result.page(), session.perPage());
+        // Design B header: "N results · Query: N ms", then the filter line from the search's own tokens (its click
+        // puts the search back in the chat box) with " in <world>" for a radius search. The rows' coordinate hovers
+        // name the dimension only for a global lookup, where no line on screen names it.
+        LookupSummaryView summary = new LookupSummaryView(
+                result.total(),
+                session.scope() == Scope.RADIUS ? session.radius() : null,
+                session.timeWord(),
+                session.scope() == Scope.GLOBAL ? LookupSummaryView.ALL_DIMENSIONS : session.dimension(),
+                result.elapsedMs(),
+                session.commandText(),
+                session.scope() == Scope.RADIUS ? session.dimension() : null,
+                result.searchedBackTo());
+        LookupResultsView view = ENTRY_PRESENTER.lookup(
+                summary,
+                page,
+                session.scope() == Scope.GLOBAL,
+                lookupNavigationTargets(player.getUUID(), canRunTeleportLinks(player.createCommandSourceStack())),
+                result.verdicts());
+        lookupScreen(RESULTS_RENDERER, view, session.commandText(), installedModIds(),
+                loadedWorldIds(player.createCommandSourceStack())).forEach(player::sendSystemMessage);
+        afterLookupScreen(player.getUUID(), result.total(), result.searchedBackTo());
+    }
+
+    /**
+     * After a lookup screen is sent (a package-visible seam): a complete search that found nothing has nothing to page
+     * through, so its lookup session is revoked. A partial one ({@code searchedBackTo} not null) keeps its session, even
+     * with no match so far, so "/eventtrail page" runs the search again (with a fresh time limit) instead of saying
+     * there are no results (search-partial-f1-01).
+     */
+    static void afterLookupScreen(UUID playerId, long total, Long searchedBackTo) {
+        if (total == 0L && searchedBackTo == null) InvestigationSessions.REGISTRY.revokeLookup(playerId);
+    }
+
+    /**
+     * The lookup screen's lines (a package-visible seam). The Owner's no-match lines (Q248 A) show only when the search
+     * finished and found nothing, in the rows' place inside the Design B frame. A search that ran out of time
+     * (search-partial-f1-01, Owner 9:47 PM 12-02) shows "N+ results" (or "0 results so far") and the line
+     * "searched back to <date> only; older rows NOT searched" right after the rows, never a no-match line.
+     */
+    static List<Component> lookupScreen(AuditResultsComponentRenderer renderer, LookupResultsView view,
+            String baseQuery, Collection<String> installedModIds, Collection<String> dimensions) {
+        LookupSummaryView summary = view.summary();
+        List<String> noMatch = new ArrayList<>();
+        if (summary.resultCount() == 0L && view.rows().isEmpty() && !summary.partial()) {
+            noMatch.addAll(noMatchLines(baseQuery, installedModIds));
+            unknownDimensionLine(baseQuery, dimensions).ifPresent(noMatch::add);
+        }
+        return renderer.render(view, noMatch);
+    }
+
+    /**
+     * A lookup page's row links: a teleport link per row only for a viewer who can run one ({@link
+     * #canRunTeleportLinks}), else none, so no row gets a teleport click or hover that would be refused.
+     */
+    static AuditEntryPresenter.NavigationTargetFactory lookupNavigationTargets(UUID viewerId, boolean teleportLinks) {
+        if (!teleportLinks) return record -> java.util.Optional.empty();
+        return record -> createNavigationTarget(viewerId, record, System.currentTimeMillis());
+    }
+
+    static java.util.Optional<String> createNavigationTarget(
+            UUID viewerId, TrailEntry record, long now) {
+        if (record == null || record.where() == null
+                || record.where().dimensionId() == null
+                || record.where().position() == null) {
+            return java.util.Optional.empty();
+        }
+        BlockPos position = record.where().position();
+        return java.util.Optional.of(createTeleportCommand(
+                viewerId,
+                record.where().dimensionId().toString(),
+                position.getX(), position.getY(), position.getZ(),
+                now));
+    }
+
+    /**
+     * Inspect's "@ x y z" teleport (Owner 8:15 PM 11-22): the same private link as a lookup row's coordinates, so the
+     * same {@link #handleTeleportLink} permission check runs when it is clicked. It joins the viewer's current links
+     * (capped and expiring as lookup's) without starting a new result page.
+     */
+    static java.util.Optional<String> createPositionTarget(
+            UUID viewerId, net.minecraft.resources.ResourceLocation dimensionId, BlockPos position, long now) {
+        if (viewerId == null || dimensionId == null || position == null) return java.util.Optional.empty();
+        return java.util.Optional.of(createTeleportCommand(
+                viewerId, dimensionId.toString(), position.getX(), position.getY(), position.getZ(), now));
+    }
+
+    /**
+     * Whether a teleport link can reach {@link #handleTeleportLink} and teleport this viewer: the link runs
+     * "/eventtrail lookup <token>", which Brigadier offers only with the lookup permission, and the teleport itself
+     * needs the teleport permission. Lookup rows and inspect's "@ x y z" get a click only then, so no viewer gets a
+     * click that cannot run.
+     */
+    static boolean canRunTeleportLinks(CommandSourceStack source) {
+        return source != null && canRunTeleportLinks(node -> EventTrailPermissions.hasExactPermission(source, node));
+    }
+
+    static boolean canRunTeleportLinks(Predicate<String> permissionCheck) {
+        return permissionCheck.test(LOOKUP_PERMISSION) && hasTeleportPermission(permissionCheck);
+    }
+
+    static int handleTeleportLink(CommandSourceStack source, ServerPlayer player, String query) {
+        TeleportLink link = resolveTeleportLink(player.getUUID(), query, System.currentTimeMillis());
+        if (link == null) {
+            source.sendFailure(Component.literal("§cThat EventTrail teleport link is no longer valid."));
+            return 0;
+        }
+        if (!hasTeleportPermission(
+                node -> EventTrailPermissions.hasExactPermission(source, node))) {
+            source.sendFailure(Component.literal("§cYou don't have permission to teleport to EventTrail results."));
+            return 0;
+        }
+
+        String worldId = link.worldId();
+        ServerLevel target = findLoadedWorld(source.getServer(), worldId);
+        if (target == null) {
+            source.sendFailure(Component.literal("§cThat dimension is not currently loaded: " + worldId));
+            return 0;
+        }
+
+        int x = link.x();
+        int y = link.y();
+        int z = link.z();
+        BlockPos logged = new BlockPos(x, y, z);
+        SafeTeleportSearch.Spot spot = SafeTeleportSearch.find(target, player, logged);
+        if (spot == null) {
+            source.sendFailure(Component.literal(String.format(Locale.ROOT,
+                    "§cCould not find a safe teleport position near %d,%d,%d in %s.", x, y, z, worldId)));
+            return 0;
+        }
+
+        double targetX = spot.feet().x;
+        double targetY = spot.feet().y;
+        double targetZ = spot.feet().z;
+        try {
+            player.teleportTo(target, targetX, targetY, targetZ,
+                    player.getYRot(), player.getXRot());
+        } catch (RuntimeException failure) {
+            LOGGER.warn("EventTrail result teleport did not complete ({}).",
+                    EventTrailDiagnostics.safeFailureSummary(failure));
+            source.sendFailure(Component.literal(
+                    "§cEventTrail could not complete that teleport. The link remains available."));
+            return 0;
+        }
+
+        boolean arrived = reachedTeleportDestination(
+                worldId, targetX, targetY, targetZ,
+                player.level().dimension().location().toString(),
+                player.getX(), player.getY(), player.getZ());
+        if (!completeTeleportLink(player.getUUID(), query, link, arrived)) {
+            source.sendFailure(Component.literal(
+                    "§cEventTrail could not complete that teleport. The link remains available."));
+            return 0;
+        }
+        // Someone who clicked while falling stands on a floor now; the fall before the click must not hurt them there.
+        player.resetFallDistance();
+        player.sendSystemMessage(LookupMessages.arrived(logged, spot, worldId));
+        return 1;
+    }
+
+    static boolean reachedTeleportDestination(
+            String expectedWorld,
+            double expectedX,
+            double expectedY,
+            double expectedZ,
+            String actualWorld,
+            double actualX,
+            double actualY,
+            double actualZ) {
+        return expectedWorld != null
+                && expectedWorld.equals(actualWorld)
+                && Math.abs(actualX - expectedX) <= TELEPORT_COMPLETION_TOLERANCE
+                && Math.abs(actualY - expectedY) <= TELEPORT_COMPLETION_TOLERANCE
+                && Math.abs(actualZ - expectedZ) <= TELEPORT_COMPLETION_TOLERANCE;
+    }
+
+    static boolean completeTeleportLink(
+            UUID playerId, String query, TeleportLink link, boolean arrived) {
+        if (!arrived) return false;
+        removeTeleportLink(playerId, query, link);
+        return true;
+    }
+
+    private static void beginTeleportResultPage(UUID playerId, long now) {
+        pruneExpiredTeleportLinks(now);
+        TELEPORT_LINKS.put(playerId, new ConcurrentHashMap<>());
+    }
+
+    private static String createTeleportCommand(UUID playerId, String worldId,
+                                                int x, int y, int z, long now) {
+        ConcurrentHashMap<String, TeleportLink> playerLinks =
+                TELEPORT_LINKS.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>());
+        if (playerLinks.size() >= MAX_TELEPORT_LINKS_PER_PLAYER) {
+            String oldestToken = null;
+            long oldestCreation = Long.MAX_VALUE;
+            for (var entry : playerLinks.entrySet()) {
+                if (entry.getValue().createdAt() < oldestCreation) {
+                    oldestCreation = entry.getValue().createdAt();
+                    oldestToken = entry.getKey();
+                }
+            }
+            if (oldestToken != null) playerLinks.remove(oldestToken);
+        }
+
+        String token;
+        TeleportLink link = new TeleportLink(playerId, worldId, x, y, z,
+                now, now + TELEPORT_LINK_TTL_MS);
+        do {
+            token = UUID.randomUUID().toString();
+        } while (playerLinks.putIfAbsent(token, link) != null);
+        return EventTrailCommands.CANONICAL_PREFIX + " lookup " + INTERNAL_TELEPORT_PREFIX + token;
+    }
+
+    static TeleportLink resolveTeleportLink(UUID playerId, String query, long now) {
+        pruneExpiredTeleportLinks(now);
+        String token = teleportToken(query);
+        if (token == null) return null;
+
+        ConcurrentHashMap<String, TeleportLink> playerLinks = TELEPORT_LINKS.get(playerId);
+        if (playerLinks == null) return null;
+        TeleportLink link = playerLinks.get(token);
+        if (link == null || !playerId.equals(link.playerId()) || now >= link.expiresAt()) {
+            if (link != null) playerLinks.remove(token, link);
+            return null;
+        }
+        return link;
+    }
+
+    private static String teleportToken(String query) {
+        if (query == null || !query.startsWith(INTERNAL_TELEPORT_PREFIX)) return null;
+        String token = query.substring(INTERNAL_TELEPORT_PREFIX.length());
+        if (token.isBlank() || token.chars().anyMatch(Character::isWhitespace)) return null;
+        try {
+            UUID parsed = UUID.fromString(token);
+            return parsed.toString().equals(token) ? token : null;
+        } catch (IllegalArgumentException invalidToken) {
+            return null;
+        }
+    }
+
+    private static void removeTeleportLink(UUID playerId, String query, TeleportLink link) {
+        String token = teleportToken(query);
+        if (token == null) return;
+        ConcurrentHashMap<String, TeleportLink> playerLinks = TELEPORT_LINKS.get(playerId);
+        if (playerLinks == null) return;
+        playerLinks.remove(token, link);
+        if (playerLinks.isEmpty()) TELEPORT_LINKS.remove(playerId, playerLinks);
+    }
+
+    private static void pruneExpiredTeleportLinks(long now) {
+        for (var playerEntry : TELEPORT_LINKS.entrySet()) {
+            ConcurrentHashMap<String, TeleportLink> playerLinks = playerEntry.getValue();
+            playerLinks.entrySet().removeIf(entry -> now >= entry.getValue().expiresAt());
+            if (playerLinks.isEmpty()) TELEPORT_LINKS.remove(playerEntry.getKey(), playerLinks);
+        }
+    }
+
+    private static ServerLevel findLoadedWorld(MinecraftServer server, String worldId) {
+        if (server == null || worldId == null) return null;
+        for (ServerLevel level : server.getAllLevels()) {
+            if (worldId.equalsIgnoreCase(level.dimension().location().toString())) return level;
+        }
+        return null;
+    }
+
+    static String currentWorld(ServerPlayer player) {
+        return player.level().dimension().location().toString();
+    }
+
+    static String resolveWorld(String value, CommandSourceStack source) {
+        return chooseWorld(value, loadedWorldIds(source));
+    }
+
+    /** The one dimension that a typed name means, or null for none and for more than one. */
+    static String chooseWorld(String value, List<String> worlds) {
+        String v = value.toLowerCase(Locale.ROOT);
+        if (v.equals("overworld") || v.equals("minecraft:overworld")) return "minecraft:overworld";
+        if (v.equals("nether") || v.equals("the_nether") || v.equals("minecraft:nether")) return "minecraft:the_nether";
+        if (v.equals("end") || v.equals("the_end") || v.equals("minecraft:end")) return "minecraft:the_end";
+
+        if (v.contains(":")) {
+            for (String id : worlds) if (id.equalsIgnoreCase(v)) return id;
+            // A namespaced dimension may be valid even if it is lazily loaded, so keep it usable.
+            return v;
+        }
+
+        List<String> alike = dimensionsNamed(v, worlds);
+        return alike.size() == 1 ? alike.getFirst() : null;
+    }
+
+    /** The dimensions whose ID ends with this name behind the colon. Two mods can use the same one. */
+    static List<String> dimensionsNamed(String name, Collection<String> dimensions) {
+        return dimensions.stream().filter(id -> id.substring(id.indexOf(':') + 1).equalsIgnoreCase(name)).toList();
+    }
+
+    static List<String> loadedWorldIds(CommandSourceStack source) {
+        LinkedHashSet<String> ids = new LinkedHashSet<>();
+        source.getServer().levelKeys().forEach(key -> ids.add(key.location().toString()));
+        if (ids.isEmpty()) {
+            ids.add("minecraft:overworld");
+            ids.add("minecraft:the_nether");
+            ids.add("minecraft:the_end");
+        }
+        List<String> out = new ArrayList<>(ids);
+        out.sort(String.CASE_INSENSITIVE_ORDER);
+        return out;
+    }
+
+    /**
+     * Joins the words of a block:, item:, entity: or mod: value, so that quoted names keep their spaces and
+     * quotes, e.g. item:"Lucky Pick" or block:"Vault: North".
+     *
+     * <ul>
+     *   <li>Inside a quoted comma member ("..." or '...'), every word joins, even one holding ':'.</li>
+     *   <li>After a trailing ',' the next word joins (the next member).</li>
+     *   <li>After the key alone (block: "Vault: North"), a word that opens a quote joins, even one holding ':'.</li>
+     *   <li>Otherwise a word holding ':' starts a new filter; a word without one joins a value that holds no quote
+     *   yet (an unquoted multi-word value, which parse refuses with the quote hint), and is its own token after a
+     *   closed quoted value. A quote opens a quoted value only at the start of a comma member, so an apostrophe
+     *   inside a word is a plain character.</li>
+     * </ul>
+     */
+    static String[] mergeLookupTokens(String[] raw) {
+        if (raw == null || raw.length <= 2) return raw == null ? new String[0] : raw;
+
+        List<StringBuilder> merged = new ArrayList<>();
+        merged.add(new StringBuilder(raw[0]));
+        if (raw.length > 1) merged.add(new StringBuilder(raw[1]));
+        StringBuilder continuation = null;
+
+        for (int i = 2; i < raw.length; i++) {
+            String token = raw[i];
+            if (token == null || token.isBlank()) continue;
+
+            if (continuation != null && (insideQuotes(continuation) || endsWithComma(continuation)
+                    || (valueIsEmpty(continuation) && isQuote(token.charAt(0))))) {
+                continuation.append(' ').append(token);
+                continue;
+            }
+
+            if (token.indexOf(':') > 0) {
+                StringBuilder next = new StringBuilder(token);
+                merged.add(next);
+                String key = token.substring(0, token.indexOf(':')).toLowerCase(Locale.ROOT);
+                continuation = THING_FILTER_KEYS.contains(key) ? next : null;
+                continue;
+            }
+
+            if (continuation != null && !holdsQuote(continuation)) {
+                continuation.append(' ').append(token);
+                continue;
+            }
+
+            merged.add(new StringBuilder(token));
+            continuation = null;
+        }
+
+        String[] result = new String[merged.size()];
+        for (int i = 0; i < merged.size(); i++) result[i] = merged.get(i).toString();
+        return result;
+    }
+
+    /** The filters whose values may hold spaces (quoted names, and unquoted words that parse then refuses). */
+    private static final Set<String> THING_FILTER_KEYS = Set.of("block", "item", "entity", "mod");
+
+    private static final int NO_QUOTE = 0;
+    private static final int CLOSED_QUOTE = 1;
+    private static final int OPEN_QUOTE = 2;
+
+    /**
+     * Whether the filter token's value holds a quoted member: none, one that is closed, or one that is still open
+     * at the end. A quote ("..." or '...') opens a member only at the start of a comma member, so an apostrophe
+     * inside an unquoted word is a plain character.
+     */
+    private static int quoteState(CharSequence filterToken) {
+        String token = filterToken.toString();
+        char open = 0;
+        boolean held = false;
+        boolean memberStart = true;
+        for (int i = token.indexOf(':') + 1; i < token.length(); i++) {
+            char character = token.charAt(i);
+            if (open != 0) {
+                if (character == open) open = 0;
+            } else if (character == ',') {
+                memberStart = true;
+            } else if (character != ' ') {
+                if (memberStart && isQuote(character)) {
+                    open = character;
+                    held = true;
+                }
+                memberStart = false;
+            }
+        }
+        return open != 0 ? OPEN_QUOTE : held ? CLOSED_QUOTE : NO_QUOTE;
+    }
+
+    /** True when the filter token's value ends inside a quoted member. */
+    private static boolean insideQuotes(CharSequence filterToken) {
+        return quoteState(filterToken) == OPEN_QUOTE;
+    }
+
+    /** True when the filter token is only its key and ':' (spaces may follow), so its value has not started. */
+    private static boolean valueIsEmpty(CharSequence filterToken) {
+        String token = filterToken.toString();
+        return token.substring(token.indexOf(':') + 1).isBlank();
+    }
+
+    private static boolean endsWithComma(CharSequence filterToken) {
+        return filterToken.length() > 0 && filterToken.charAt(filterToken.length() - 1) == ',';
+    }
+
+    private static boolean holdsQuote(CharSequence filterToken) {
+        return quoteState(filterToken) != NO_QUOTE;
+    }
+
+    static String validateLookupInput(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        if (raw.length() > MAX_LOOKUP_INPUT_LENGTH) {
+            return "That EventTrail lookup is too large or complex. Narrow the search and try again.";
+        }
+
+        int tokens = 0;
+        boolean inToken = false;
+        for (int i = 0; i < raw.length(); i++) {
+            boolean whitespace = WordGaps.isGap(raw.charAt(i));
+            if (!whitespace && !inToken) {
+                tokens++;
+                if (tokens > MAX_LOOKUP_TOKENS) {
+                    return "That EventTrail lookup is too large or complex. Narrow the search and try again.";
+                }
+            }
+            inToken = !whitespace;
+        }
+        return null;
+    }
+
+    static String validateMergedLookupTokens(String[] tokens) {
+        int filters = 0;
+        for (int i = 0; i < tokens.length; i++) {
+            String token = tokens[i];
+            int colon = token.indexOf(':');
+            if (colon > 0) {
+                if (i >= 2 && ++filters > MAX_LOOKUP_FILTERS) {
+                    return "That EventTrail lookup is too large or complex. Narrow the search and try again.";
+                }
+                if (token.length() - colon - 1 > MAX_FILTER_VALUE_LENGTH) {
+                    return "That EventTrail lookup is too large or complex. Narrow the search and try again.";
+                }
+            }
+        }
+        return null;
+    }
+
+    static boolean isSupportedLookupFilter(String key) {
+        return key != null && SUPPORTED_LOOKUP_FILTERS.contains(key.toLowerCase(Locale.ROOT));
+    }
+
+    static List<ActionWord> activeActionTypes() {
+        return ALL_ACTION_WORDS;
+    }
+
+    static List<String> activeActionSuggestions() {
+        return ACTIVE_ACTION_SUGGESTIONS;
+    }
+
+    static ActionWord parseAction(String value) {
+        return ActionWord.read(value);
+    }
+
+    static ActionFilterParseResult parseActionFilter(String value) {
+        if (value == null || value.isEmpty()) {
+            return ActionFilterParseResult.failure("action: requires at least one action.");
+        }
+        String[] members = value.split(",", -1);
+        if (members.length > ALL_ACTION_WORDS.size()) {
+            return ActionFilterParseResult.failure(
+                    "action: contains too many values; choose at most "
+                            + ALL_ACTION_WORDS.size() + ".");
+        }
+
+        LinkedHashSet<ActionWord> selected = new LinkedHashSet<>();
+        for (String member : members) {
+            if (member.isEmpty() || !member.equals(member.trim())) {
+                return ActionFilterParseResult.failure(
+                        "action: contains an empty or whitespace-separated value.");
+            }
+            ActionWord action = parseAction(member);
+            if (action == null || !ALL_ACTION_WORDS.contains(action)) {
+                return ActionFilterParseResult.failure("Unknown action: " + member);
+            }
+            selected.add(action);
+        }
+
+        List<ActionWord> canonical = ALL_ACTION_WORDS.stream()
+                .filter(selected::contains)
+                .toList();
+        return ActionFilterParseResult.success(ActionWord.choose(canonical));
+    }
+
+    static String actionLabel(ActionKind action) {
+        return ACTION_PRESENTATIONS.label(action);
+    }
+
+    static String canonicalActions(ActionSelection selection) {
+        return ActionWord.write(selection);
+    }
+
+    record ActionFilterParseResult(ActionSelection selection, String error) {
+        static ActionFilterParseResult success(ActionSelection selection) {
+            return new ActionFilterParseResult(selection, null);
+        }
+
+        static ActionFilterParseResult failure(String error) {
+            return new ActionFilterParseResult(ActionSelection.unrestricted(), error);
+        }
+
+        boolean successful() {
+            return error == null && selection.restricted();
+        }
+    }
+
+    record TeleportLink(UUID playerId, String worldId, int x, int y, int z,
+                        long createdAt, long expiresAt) {}
+    record StorageStatus(boolean healthy, long latencyMs, StorageFailureCategory failure) {}
+
+    enum StorageFailureCategory {
+        STORAGE_NOT_READY("Storage is not ready"),
+        CONNECTION_FAILED("Connection failed"),
+        TIMEOUT("Health check timed out"),
+        HEALTH_CHECK_UNAVAILABLE("Health check is unavailable"),
+        INTERNAL_ERROR("Internal health-check error");
+
+        private final String userReason;
+
+        StorageFailureCategory(String userReason) {
+            this.userReason = userReason;
+        }
+    }
+
+    enum Scope { RADIUS, WORLD, GLOBAL }
+
+    /** {@code searchedBackTo}: null for a complete search, else the partial result's last checked row timestamp. */
+    record QueryResult(long total, List<TrailEntry> entries, int page, int totalPages,
+                               long elapsedMs, AdvancedQuery query, ExplosionVerdicts verdicts,
+                               Long searchedBackTo) {}
+
+    static record PerPageParseResult(Integer perPage, String error) {
+        boolean successful() {
+            return perPage != null && error == null;
+        }
+    }
+}
