@@ -25,6 +25,8 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import org.apache.logging.log4j.LogManager;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,7 +63,10 @@ public final class SnowySpiritWreathActions {
             }
 
             BlockPos door = pos.immutable();
-            var frame = AuditBlockLocations.capture(serverLevel, door);
+            // The mod hangs the wreath on the door's upper half, also when the lower one is clicked.
+            boolean lower = serverLevel.getBlockState(door).getOptionalValue(DoorBlock.HALF).orElse(null)
+                    == DoubleBlockHalf.LOWER;
+            var frame = AuditBlockLocations.capture(serverLevel, lower ? door.above() : door);
             if (frame.isEmpty() || !frame.get().isCurrent()
                     || !RecordingGate.get().admitCapture()) return null;
 
