@@ -58,6 +58,7 @@ import org.apache.logging.log4j.LogManager;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -168,6 +169,8 @@ public final class DirectStoreActions {
     private static final Map<CreativeStoreMoves.Outcome, LongAdder> CREATIVE_REFUSALS =
             new EnumMap<>(CreativeStoreMoves.Outcome.class);
     private static final LongAdder CREATIVE_NOT_AUDITED = new LongAdder();
+    /** Gives that were still noted as their click closed ({@link Watch#gives}); each was thrown away. */
+    private static final LongAdder GIVES_LEFT_OPEN = new LongAdder();
 
     static {
         for (CreativeStoreMoves.Outcome outcome : CreativeStoreMoves.Outcome.values()) {
@@ -434,6 +437,10 @@ public final class DirectStoreActions {
         private boolean keptBack;
         /** One of the block's stores lost a kind of item that also fell, and no row says so. */
         private boolean fallenLost;
+        /** The game's own calls that are giving a player an item right now, the innermost first. */
+        private final ArrayDeque<Give> gives = new ArrayDeque<>(2);
+        /** Something fell where he and another player both stand, and nothing says out of whom ({@link #handedOver}). */
+        private boolean sharedPlace;
         /** More than one store of the block changed, or the one that did is not proven to be the block's own. */
         private boolean storeUnproven;
         /** Creative: a store gained the held item and his inventory kept it, so no row says that he put it there. */
@@ -2102,10 +2109,49 @@ public final class DirectStoreActions {
     /** Reads who makes an item fall: only the game's own ways of giving a player what his inventory has no room for. */
     private static final StackWalker GIVER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
+    /** One call that is giving {@code player} an item; {@code item} is what falls for lack of room, once that is known. */
+    private static final class Give {
+        private final Player player;
+        private ItemEntity item;
+
+        private Give(Player player, ItemEntity item) {
+            this.player = player;
+            this.item = item;
+        }
+    }
+
+    /**
+     * The game's Player.drop, or NeoForge's giveItemToPlayer, begins to give {@code player} an item inside this click.
+     * {@code item} is null while the item is not made yet ({@link #giveFalls} tells it). {@link #giveEnds} ends the note
+     * with the call, also one that failed; {@link #finish} throws away what is still noted.
+     */
+    static void giveBegins(Watch watch, Player player, ItemEntity item) {
+        if (!watch.ended) watch.gives.push(new Give(player, item));
+    }
+
+    /** {@code item} is what the innermost of those calls lets fall for {@code player}; it has not joined the level yet. */
+    static void giveFalls(Watch watch, Player player, ItemEntity item) {
+        Give give = watch.gives.peek();
+        if (give != null && give.player == player && give.item == null) give.item = item;
+    }
+
+    static void giveEnds(Watch watch, Player player) {
+        Give give = watch.gives.peek();
+        if (give != null && give.player == player) watch.gives.pop();
+    }
+
+    /** The player one of those calls is giving this very {@code item}; null when none is. */
+    private static Player givenTo(Watch watch, ItemEntity item) {
+        for (Give give : watch.gives) if (give.item == item) return give.player;
+        return null;
+    }
+
     /**
      * Whether the falling {@code item} is this click's hand-over to the clicking player, read while it joins the level.
-     * Both must hold: it falls out of that very player, at his exact place between his feet and his eyes (no other
-     * player stands in the same place), and either the game's own give or drop call makes it fall ({@link #givesPlayer})
+     * When the call that gives it is noted ({@link #giveBegins}), its player alone decides, wherever anyone stands. A mod
+     * that drops it in its own way leaves no note. Then both must hold: it falls out of that very player, at his exact
+     * place between his feet and his eyes, and out of no other player there (a spectator may be looking through his eyes
+     * and does not count), and either the game's own give or drop call makes it fall ({@link #givesPlayer})
      * or it is the very stack object the clicked store held when he clicked. An equal item that something else drops
      * beside him is neither. A failed read is "no", so the rule for the block's own drops still stands. A Placed Item can
      * throw its own stack out at that same place, so there the mod's own give must make it fall ({@link #placedItemGiven}).
@@ -2113,15 +2159,20 @@ public final class DirectStoreActions {
     private static boolean handedOver(Watch watch, ItemEntity item, Object level) {
         try {
             ServerPlayer player = watch.player;
-            if (!plainStore(watch) || player == null || level != watch.level || player.level() != level
-                    || !fallsFrom(item.getX(), item.getY(), item.getZ(), player.getX(), player.getY(), player.getEyeY(),
-                    player.getZ())) return false;
-            if (!wasStored(watch.before, item.getItem()) && !GIVER.walk(DirectStoreActions::givesPlayer)) return false;
+            if (!plainStore(watch) || player == null || level != watch.level || player.level() != level) return false;
             if (DirectStoreSources.placedItem(watch.blockEntity) && !GIVER.walk(DirectStoreActions::placedItemGiven)) return false;
+            Player given = givenTo(watch, item);
+            if (given != null) return given == player;
+            if (!fallsFrom(item.getX(), item.getY(), item.getZ(), player.getX(), player.getY(), player.getEyeY(),
+                    player.getZ())) return false;
             for (ServerPlayer other : watch.level.players()) {
-                if (other != player && other.getX() == player.getX() && other.getZ() == player.getZ()) return false;
+                if (other != player && fallsFrom(item.getX(), item.getY(), item.getZ(), other.getX(), other.getY(),
+                        other.getEyeY(), other.getZ()) && !other.isSpectator()) {
+                    watch.sharedPlace = true;
+                    return false;
+                }
             }
-            return true;
+            return wasStored(watch.before, item.getItem()) || GIVER.walk(DirectStoreActions::givesPlayer);
         } catch (RuntimeException | LinkageError failure) {
             failed("hand-over", failure);
             return false;
@@ -2409,7 +2460,7 @@ public final class DirectStoreActions {
         return LISTENERS.stream().anyMatch(className::startsWith);
     }
 
-    private static boolean hookFrame(String className) {
+    static boolean hookFrame(String className) {
         return className.startsWith("com.llamalad7.mixinextras.") || className.startsWith("io.github.betapetey.eventtrail.");
     }
 
@@ -2468,6 +2519,8 @@ public final class DirectStoreActions {
         if (watch.creative != null) watch.creative.close();
         Refusal refusal;
         try {
+            GIVES_LEFT_OPEN.add(watch.gives.size());
+            watch.gives.clear();
             boolean claimed = DirectStoreClaims.endWatch(watch.claims)
                     || DirectStoreClaims.claimed(watch.level, watch.position)
                     || (!watch.position.equals(watch.clicked) && DirectStoreClaims.claimed(watch.level, watch.clicked))
@@ -3421,8 +3474,11 @@ public final class DirectStoreActions {
         // Every "dropped" row sets the scope's item-row guard, so none can reach this path.
         var all = UnverifiedMoves.net(before, withFallen, Map.of());
         // A kind of item that also fell and is not proven his: the inventory alone cannot say how many of it he moved.
-        var transfers = counted ? all
+        var known = counted ? all
                 : all.stream().filter(transfer -> !watch.spills.holds(transfer.item())).toList();
+        // Nobody can tell whether the serving fell to him or to the player beside him. The bowl it used up is no put.
+        var transfers = !watch.sharedPlace ? known
+                : known.stream().filter(transfer -> !usedUpVessel(watch, transfer)).toList();
         if (!blockMovedIt(watch, transfers)) {
             watch.commandGap = true;
             UniversalContainerTracker.reportUnattributableAction(null, "Items moved in a click that the drawer did not move");
@@ -3531,6 +3587,14 @@ public final class DirectStoreActions {
                     || after.getOrDefault(became, 0L) < before.getOrDefault(became, 0L)) return true;
         }
         return false;
+    }
+
+    /** Whether {@code transfer} is one listed vessel gone from the clicking hand that no store of the block gained. */
+    private static boolean usedUpVessel(Watch watch, PhysicalInventoryActionCorrelator.Transfer transfer) {
+        return watch.useOn && transfer.direction() == TransactionDirection.DEPOSIT && transfer.quantity() == 1
+                && !watch.held.isEmpty() && SERVING_VESSELS.contains(watch.held.getItem())
+                && transfer.item().equals(InventoryItemIdentity.of(watch.held))
+                && !throughStore(watch, transfer.item(), transfer.item());
     }
 
     /** A copy of every inventory slot, in order. */
@@ -3821,6 +3885,11 @@ public final class DirectStoreActions {
     /** Creative store-side proofs refused because the watch saw no recorded skip. */
     static long countedCreativeNotAudited() {
         return CREATIVE_NOT_AUDITED.sum();
+    }
+
+    /** Gives still noted at the end of their click, all thrown away. */
+    static long countedGivesLeftOpen() {
+        return GIVES_LEFT_OPEN.sum();
     }
 
     /** Counts one outcome; also LecternTakes' begin and watchLectern (FU-398). */

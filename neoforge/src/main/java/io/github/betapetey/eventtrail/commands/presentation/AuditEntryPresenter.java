@@ -105,10 +105,11 @@ public final class AuditEntryPresenter {
         List<AuditRowView> rows = new ArrayList<>(page.items().size());
         for (int index = 0; index < page.items().size(); index++) {
             TrailEntry record = page.items().get(index);
+            if (SelfTurnedRows.hides(record)) continue;
             Optional<String> target = navigationTargets.commandFor(record);
             rows.add(row(page.ordinal(index), record, showDimensions, target, verdicts));
         }
-        return new LookupResultsView(summary, rows, navigation(page));
+        return new LookupResultsView(summary, rows, navigation(page), page.items().size() - rows.size());
     }
 
     public InspectResultsView inspect(

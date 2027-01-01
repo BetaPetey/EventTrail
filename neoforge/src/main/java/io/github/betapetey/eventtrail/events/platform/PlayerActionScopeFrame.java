@@ -1,7 +1,10 @@
 package io.github.betapetey.eventtrail.events.platform;
 
+import io.github.betapetey.eventtrail.events.block.NaturalGround;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayList;
@@ -83,6 +86,17 @@ final class PlayerActionScopeFrame {
         boolean quarkPlaceWritten;
         /** A Digital Miner's side block: its break has no row of its own (the machine's main block has it). */
         boolean minerSide;
+        /**
+         * Every write here so far was the block's own doing: it changed its shape because of a neighbour, or it grew out
+         * of the block that the player is breaking. Or a mod put it back here, because a machine came apart
+         * ({@link BlockMovers#putsBack}). One write of the player's ends this for good.
+         */
+        boolean byItself;
+        /**
+         * The block that stands here now was set by the mod that it comes from, on its own ({@link BlockWriter#isOwnMod}).
+         * Asked only at the clicked place, and again with every block that replaces another one there.
+         */
+        boolean setByItsMod;
 
         Touch(Key key, BlockState before) {
             this.key = key;
@@ -144,6 +158,12 @@ final class PlayerActionScopeFrame {
     // A scope opened by the native payload boundary only observes its proven crop resets.
     boolean quarkHarvestOnly;
     private boolean breakSession;
+    /** The hand that the player clicked with held nothing, so the click can't have placed anything out of it. */
+    boolean emptyHand;
+    /** The player put something out of the hand into the one block that the click changed; known at its end. */
+    boolean putIn;
+    /** Something other than an item or experience appeared in the world: an item frame, a boat, a rocket. */
+    boolean entityJoined;
     private int touchesNotChecked;
     /**
      * GF-DIRECTSTORE: first touches seen while a mask was on (read only by {@link #touchedOnlyAt}). G-BONEMEAL: a
@@ -154,6 +174,11 @@ final class PlayerActionScopeFrame {
     private int outsideTicket;
     /** supplementaries#12: the top of the straight-down line an impact's own call is working along, or null. */
     private BlockPos lineTop;
+    /** The block that has just asked for another shape, and that shape, until the game writes it ({@link #turning}). */
+    private Key turningAt;
+    private BlockState turningInto;
+    /** Where a mod has put a block back ({@link #putBack}); each has its touch, so there are no more than those. */
+    private final Set<Key> putBackAt = new HashSet<>();
     /** GF-SCOPE-TICKET: the positions counted in {@link #outsideTicket} (each once; bounded by MAX_TOUCHES). */
     private final Set<Key> outsideTicketSeen = new HashSet<>();
     /** GF-SCOPE-TICKET: a mod's later-tick ticket work running inside this scope, refused (never shares a scope). */
@@ -403,15 +428,27 @@ final class PlayerActionScopeFrame {
      * taints a growth touch (one kept after it); every other mask does.
      */
     void rewrite(Key key, boolean externallyMasked, BlockState current) {
+        rewrite(key, externallyMasked, current, false);
+    }
+
+    /** {@code byItself}: this write is the block's own doing ({@link Touch#byItself}). */
+    void rewrite(Key key, boolean externallyMasked, BlockState current, boolean byItself) {
         Touch touch = touches.get(key);
         if (touch == null || current == null) return;
         if (destroying.containsKey(key)) touch.destroyTarget = true;
         boolean masked = externallyMasked || suspended > 0 || foreign > 0 || (boneMeal && !touch.growth);
+        if (!masked && !byItself) touch.byItself = false;
         if (!touch.tainted()) {
             if (masked) touch.partAfter = current;
         } else if (!masked) {
             touch.mixed = true;
         }
+    }
+
+    /** Another block now replaces the one at {@code key}. A masked write changes nothing about the player's own part. */
+    void replaced(Key key, boolean byItsMod) {
+        Touch touch = touches.get(key);
+        if (touch != null && !touch.tainted()) touch.setByItsMod = byItsMod;
     }
 
     Touch touch(Key key, BlockState before) {
@@ -420,6 +457,86 @@ final class PlayerActionScopeFrame {
         touch.growth = boneMeal;
         touches.put(key, touch);
         return touch;
+    }
+
+    /**
+     * Whether this is natural ground that became other ground while the player grew a plant with bone meal. It's meant for
+     * trees: Dirt under the trunk, Podzol around a big Spruce, Rooted Dirt under an Azalea. The trunk and the leaves are the
+     * player's, the ground isn't. Nothing here asks for a tree, only for this: bone meal was used, no script wrote here,
+     * natural ground stood here ({@link NaturalGround}), it isn't the clicked place, and the clicked plant changed and isn't
+     * ground itself. A block that somebody made keeps its line, and so do Muddy Mangrove Roots, a part of the tree.
+     */
+    boolean groundOfATree(Planned planned) {
+        Touch touch = planned.touch();
+        if (!touch.growth || touch.script != null || clicked == null || isClicked(touch.key)
+                || !NaturalGround.has(touch.before.getBlock())) return false;
+        BlockState plant = firstState(new Key(clickedLevel, clicked));
+        return plant != null && !plant.is(BlockTags.DIRT)
+                && planned.after().is(BlockTags.DIRT) && !planned.after().is(Blocks.MUDDY_MANGROVE_ROOTS);
+    }
+
+    /**
+     * The game told the block at {@code key} that a neighbour changed, and the block answered that it wants to be
+     * {@code into} now. The game writes exactly that next, and nothing comes in between.
+     */
+    void turning(Key key, BlockState into) {
+        turningAt = key;
+        turningInto = into;
+    }
+
+    /** Whether this write is the shape that the block itself asked for. Any write uses the answer up. */
+    boolean takeTurn(Key key, BlockState written) {
+        boolean asked = turningInto != null && turningInto == written && key.equals(turningAt);
+        turningAt = null;
+        turningInto = null;
+        return asked;
+    }
+
+    /**
+     * Whether {@code written} grows out of a mod's block that a player is breaking: another one of the same kind appears at
+     * another place before the break is over, as with the Twilight Forest's thorns. Nobody places a block by breaking one
+     * of its kind.
+     *
+     * @param now the state that is at a position now, for a broken block that still stands
+     */
+    boolean growsFromBroken(Key key, BlockState written, Function<Key, BlockState> now) {
+        if (destroying.isEmpty() || written == null || written.isAir() || destroying.containsKey(key)) return false;
+        for (Key broken : destroying.keySet()) {
+            if (broken.level() != key.level()) continue;
+            BlockState was = firstState(broken);
+            if (was == null) was = now.apply(broken);
+            if (was != null && !was.isAir() && sameKind(was.getBlock(), written.getBlock())) return true;
+        }
+        return false;
+    }
+
+    /** Blocks for which a mod wrote one class of its own, such as brown and green thorns. Minecraft's own never are. */
+    static boolean sameKind(Block one, Block other) {
+        return one.getClass() == other.getClass() && !one.getClass().getName().startsWith("net.minecraft.");
+    }
+
+    /**
+     * Whether nobody gets a line for this planned place or swap, because the block did it by itself, or because a mod
+     * swapped in its own version of the block on its own. The plan still holds it, so everything that asks what changed in
+     * the click hears the same as before.
+     */
+    boolean nobodyPlaced(Planned planned) {
+        if (planned.outcome() != PlayerActionScopeRules.Outcome.PLACE
+                && planned.outcome() != PlayerActionScopeRules.Outcome.SWAP) return false;
+        Touch touch = planned.touch();
+        // A mod swaps only the block that was clicked. What a server script sets, there or elsewhere, is the player's.
+        return touch.byItself || touch.setByItsMod && isClicked(touch.key) && touch.script == null
+                && PlayerActionScopeRules.ownVersion(touch.before, planned.after(), kind, emptyHand, putIn);
+    }
+
+    /**
+     * Whether this write only puts a machine's block back: the mod does it now ({@code byTheMod}), or it did it here before
+     * and the block only changes its own state, such as a hopper that switches itself off or a fence that joins its
+     * neighbour. Another block in its place is somebody's.
+     */
+    boolean putBack(Key key, BlockState old, BlockState written, boolean byTheMod) {
+        if (byTheMod) putBackAt.add(key);
+        return byTheMod || putBackAt.contains(key) && old.getBlock() == written.getBlock();
     }
 
     /** The state a position had before its first kept change; null when no change was kept there. */
@@ -453,6 +570,11 @@ final class PlayerActionScopeFrame {
 
     boolean owns(Key key) {
         return owned.contains(key);
+    }
+
+    /** Whether an item that left the hand can have become something else than a part of the clicked block. */
+    boolean madeSomethingElse() {
+        return entityJoined || !owned.isEmpty();
     }
 
     /** An item entity joined the level in this cell while the scope was open. */

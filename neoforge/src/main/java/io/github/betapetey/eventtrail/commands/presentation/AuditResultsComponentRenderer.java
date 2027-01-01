@@ -90,6 +90,9 @@ public final class AuditResultsComponentRenderer {
         lines.add(filterLine(summary));
         lines.add(ChatRule.solid());
         for (AuditRowView row : view.rows()) lines.add(row(row, true, displayZone));
+        if (view.hidden() > 0) {
+            lines.add(Component.literal(SelfTurnedRows.note(view.hidden())).withStyle(ChatFormatting.GRAY));
+        }
         if (view.rows().isEmpty() && noMatchLines != null && !summary.partial()) {
             for (String note : noMatchLines) lines.add(Component.literal(note).withStyle(ChatFormatting.GRAY));
         }

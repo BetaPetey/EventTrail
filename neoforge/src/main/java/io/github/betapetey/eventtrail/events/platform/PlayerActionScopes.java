@@ -72,6 +72,7 @@ import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -125,7 +126,8 @@ import java.util.stream.Stream;
  * the player as an immediate-secondary actor with the held item, clicked block or steered vehicle as detail.</p>
  *
  * <p>Masks (no touch is kept): neighbour-changed callbacks of blocks other than the clicked one (never shape
- * updates, which remove a door's or bed's partner half in a survival break), chunk tasks run
+ * updates, which remove a door's or bed's partner half in a survival break), the blocks that a mod only moves
+ * ({@link BlockMovers}), chunk tasks run
  * inside the call, everything after bone meal is used (R2-1) except the blocks that grow in his own USE_ON click
  * with no other mask on (G-BONEMEAL: those growth touches write place and swap rows only), any command execution
  * (Q4), any explosion removing
@@ -719,6 +721,39 @@ public final class PlayerActionScopes {
             }
         } catch (Throwable failure) {
             report("block use listeners", failure);
+        }
+    }
+
+    /**
+     * A call that gives {@code player} an item begins: the game's Player.drop, whose item is not made yet (null), or
+     * NeoForge's giveItemToPlayer as it adds {@code item}. Only a block click that is open on this thread keeps it.
+     */
+    public static void giveBegins(Player player, ItemEntity item) {
+        try {
+            Open open = active();
+            if (open != null && open.directStore != null) DirectStoreActions.giveBegins(open.directStore, player, item);
+        } catch (Throwable failure) {
+            report("give begins", failure);
+        }
+    }
+
+    /** What that Player.drop lets fall, before it joins the level. */
+    public static void giveFalls(Player player, ItemEntity item) {
+        try {
+            Open open = active();
+            if (open != null && open.directStore != null) DirectStoreActions.giveFalls(open.directStore, player, item);
+        } catch (Throwable failure) {
+            report("give falls", failure);
+        }
+    }
+
+    /** That call is over, with a result or with a failure. */
+    public static void giveEnds(Player player) {
+        try {
+            Open open = active();
+            if (open != null && open.directStore != null) DirectStoreActions.giveEnds(open.directStore, player);
+        } catch (Throwable failure) {
+            report("give ends", failure);
         }
     }
 
@@ -2150,6 +2185,7 @@ public final class PlayerActionScopes {
         Open open = new Open(new PlayerActionScopeFrame(kind, level, clicked, Thread.currentThread(), pulled), player,
                 detail, inventoryBefore);
         open.frameActionCommandCount = frameCommandCount;
+        open.frame.emptyHand = hand != null && player.getItemInHand(hand).isEmpty();
         open.frameActionInCommand = frameInCommand;
         open.commandsBefore = commandsEntered();
         open.begunInCommand = CommandPresence.inCommand();
@@ -2714,6 +2750,7 @@ public final class PlayerActionScopes {
                         open.frame.foreign() || CommandCreditGuard.active());
             }
             PlayerActionScopeFrame.Key key = new PlayerActionScopeFrame.Key(level, position);
+            boolean asked = open.frame.takeTurn(key, newState);
             if (key.equals(open.quarkReset)) {
                 if ((open.frame.foreign() || open.frame.suspended() || externallyMasked(level))
                         && level.getBlockState(position) != newState) {
@@ -2734,7 +2771,11 @@ public final class PlayerActionScopes {
                 BlockState current = level.getBlockState(position);
                 if (current == newState) return;
                 if (foreign) open.frame.foreignWrite();
-                if (touched) open.frame.rewrite(key, foreign || externallyMasked(level), current);
+                if (touched) open.frame.rewrite(key, foreign || externallyMasked(level), current,
+                        asked || growsFromBroken(open, key, newState) || putBack(open, key, current, newState));
+                if (touched && current.getBlock() != newState.getBlock()) {
+                    open.frame.replaced(key, setByItsMod(open, key, newState));
+                }
                 return;
             }
             if (!open.frame.wantsTouch(key)) return;
@@ -2744,9 +2785,53 @@ public final class PlayerActionScopes {
             boolean minerSide = minerSide(open, level, position, before);
             PlayerActionScopeFrame.Touch touch = open.frame.touch(key, before);
             touch.minerSide = minerSide;
+            touch.byItself = asked || growsFromBroken(open, key, newState) || putBack(open, key, before, newState);
+            touch.setByItsMod = setByItsMod(open, key, newState);
             captureTouch(open, level, position, touch);
         } catch (Throwable failure) {
             report("touch", failure);
+        }
+    }
+
+    /**
+     * Only while the block's own code runs: a tool or a server script that sets such a block during the break does it for
+     * the player. The call stack is read only when a block of the broken one's kind is written.
+     */
+    private static boolean growsFromBroken(Open open, PlayerActionScopeFrame.Key key, BlockState written) {
+        if (!open.frame.growsFromBroken(key, written, at -> ((Level) at.level()).getBlockState(at.position()))) return false;
+        String type = written.getBlock().getClass().getName();
+        return WALKER.walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(type)));
+    }
+
+    private static boolean putBack(Open open, PlayerActionScopeFrame.Key key, BlockState old, BlockState written) {
+        return open.frame.putBack(key, old, written, BlockMovers.putsBack(old, written));
+    }
+
+    /**
+     * Whether a mod is putting its own version in the place of the clicked block right now, as Visual Workbench does with a
+     * Crafting Table. The call stack is read only for a block that looks like such a version.
+     */
+    private static boolean setByItsMod(Open open, PlayerActionScopeFrame.Key key, BlockState now) {
+        BlockState first = open.frame.firstState(key);
+        return open.frame.isClicked(key) && PlayerActionScopeRules.ownVersion(first, now, open.frame.kind,
+                open.frame.emptyHand, false) && BlockWriter.isOwnMod(PlayerActionScopeRules.modsOwn(first, now));
+    }
+
+    /**
+     * A block was told that a neighbour changed, and it wants to be {@code into} now: a stem whose melon is gone, or a fire
+     * that has soul soil under it now. The game asks blocks that aren't in the world yet, too, so only the block that
+     * really stands there counts. A block that wants to be air falls off, which is a break as before.
+     */
+    public static void turnsInto(LevelAccessor world, BlockPos position, BlockState now, BlockState into) {
+        if (OPEN.get() == 0) return;
+        try {
+            Open open = ACTIVE.get();
+            if (open == null || open.closed) return;
+            if (!(world instanceof ServerLevel level) || position == null || into == null || into.isAir()) return;
+            if (level.getBlockState(position) != now) return;
+            open.frame.turning(new PlayerActionScopeFrame.Key(level, position), into);
+        } catch (Throwable failure) {
+            report("turn", failure);
         }
     }
 
@@ -2784,8 +2869,12 @@ public final class PlayerActionScopes {
         touch.script = scriptDetail();
     }
 
-    /** Masks the frame cannot see itself: a command running (Q4), or an explosion removing blocks in that level. */
+    /**
+     * Masks the frame cannot see itself: a mod that is moving this block, a command running (Q4), or an explosion
+     * removing blocks in that level.
+     */
     private static boolean externallyMasked(Level level) {
+        if (BlockMovers.movingNow()) return true;
         return CommandCreditGuard.active() || ExplosionRemovalAudit.removingBlocksNow(level);
     }
 
@@ -3119,6 +3208,9 @@ public final class PlayerActionScopes {
         if (open == null) return;
         try {
             Entity entity = event.getEntity();
+            if (!(entity instanceof ItemEntity) && !(entity instanceof net.minecraft.world.entity.ExperienceOrb)) {
+                open.frame.entityJoined = true;
+            }
             if (!(entity instanceof ItemEntity) && !(entity instanceof net.minecraft.world.entity.ExperienceOrb) && open.directStore != null) open.directStore.otherJoined = true;
             if (entity instanceof ItemEntity item) {
                 open.fallen.add(item);
@@ -3416,6 +3508,7 @@ public final class PlayerActionScopes {
                 key -> ((Level) key.level()).getBlockState(key.position()),
                 touch -> alreadyWritten(open, touch),
                 !gains.isEmpty());
+        frame.putIn = putIn(open, plan);
         boolean clickedRow = plan.rowAt(watchedKey(open));
         if (plan.harvestRefused() > 0) {
             RIGHT_CLICK_HARVESTS_REFUSED.add(plan.harvestRefused());
@@ -3457,6 +3550,7 @@ public final class PlayerActionScopes {
             PlayerActionScopeFrame.Touch touch = planned.touch();
             if (touch.minerSide && planned.outcome() == PlayerActionScopeRules.Outcome.BREAK) continue;
             if (placedMinerSide(planned)) continue;
+            if (frame.nobodyPlaced(planned) || frame.groundOfATree(planned)) continue;
             if (quarkPlantingRefuses(open, touch.key)) continue;
             Optional<AuditLocation> location = location(touch);
             if (location.isEmpty() || !(touch.preimage instanceof BlockAuditPreimage preimage)) {
@@ -3914,6 +4008,19 @@ public final class PlayerActionScopes {
         if (!open.restockGap) UniversalContainerTracker.reportUnattributableAction(null, "Items came in a click with Restock on");
         open.restockGap = true;
         return true;
+    }
+
+    /**
+     * Whether the player put something into the one block that the click changed: the hand holds fewer items now, and
+     * nothing else in the click shows where they went. A torch or an item frame that's set against the block leaves the
+     * hand, too. Then a mod's swap of the block, which Quark does in the same click, is still not the player's.
+     */
+    private static boolean putIn(Open open, PlayerActionScopeFrame.Plan plan) {
+        if (open.useOnHand == null || open.inventoryBefore == null || plan.rows().size() != 1
+                || open.frame.madeSomethingElse()) return false;
+        Inventory inventory = open.player.getInventory();
+        int hand = open.useOnHand == InteractionHand.OFF_HAND ? Inventory.SLOT_OFFHAND : inventory.selected;
+        return inventory.getItem(hand).getCount() < open.inventoryBefore.get(hand).getCount();
     }
 
     private static boolean commandRan(Open open) {

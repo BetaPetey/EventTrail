@@ -494,6 +494,7 @@ public final class UniversalContainerTracker {
     @SubscribeEvent(priority = EventPriority.HIGHEST, receiveCanceled = true)
     public static void onItemTossFirst(ItemTossEvent event) {
         countInputBefore(event::getPlayer);
+        PlayerActionScopes.giveFalls(event.getPlayer(), event.getEntity());
         if (event.getPlayer() instanceof ServerPlayer player) rememberPacketToss(player, event);
     }
 

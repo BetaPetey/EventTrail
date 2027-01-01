@@ -6,6 +6,7 @@ import io.github.betapetey.eventtrail.commands.investigation.PlayerInvestigation
 import io.github.betapetey.eventtrail.commands.presentation.AuditEntryPresenter;
 import io.github.betapetey.eventtrail.commands.presentation.ExplosionVerdicts;
 import io.github.betapetey.eventtrail.commands.presentation.InspectResultsView;
+import io.github.betapetey.eventtrail.commands.presentation.SelfTurnedRows;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 
@@ -25,6 +26,11 @@ final class InspectUseCase {
      * stays quick. Whoever needs older rows asks with a lookup, which can narrow them down.
      */
     static final int ROW_CAP = 100;
+    /**
+     * How far back an inspect reads when entries that aren't shown ({@link SelfTurnedRows}) take up the newest ones. A melon
+     * stem gets one with every harvest, and whoever planted it should still be found.
+     */
+    static final int READ_CAP = 6_400;
 
     private final PlayerInvestigationRegistry<InspectSnapshot, ?> sessions;
     private final AuditEntryPresenter presenter;
@@ -79,7 +85,13 @@ final class InspectUseCase {
 
     /** "Showing the newest 100 entries; ...": the line after the entries when the block has more than the cap. */
     static String olderEntriesNote() {
-        return "Showing the newest " + ROW_CAP + " entries; older entries exist. "
+        return olderEntriesNote(ROW_CAP);
+    }
+
+    /** Fewer than the cap only if {@link #READ_CAP} was reached among entries that aren't shown. */
+    private static String olderEntriesNote(int shown) {
+        return (shown == 0 ? "The newest entries aren't shown" : "Showing the newest " + shown + " entries")
+                + "; older entries exist. "
                 + "Use /eventtrail lookup for the full history.";
     }
 
@@ -108,9 +120,16 @@ final class InspectUseCase {
                 idMark = null;
             }
         }
+        int limit = ROW_CAP + 1;
         List<TrailEntry> read = execute(request, query);
-        boolean olderEntriesExist = read.size() > ROW_CAP;
-        List<TrailEntry> records = olderEntriesExist ? read.subList(0, ROW_CAP) : read;
+        List<TrailEntry> shown = SelfTurnedRows.shown(read);
+        while (shown.size() <= ROW_CAP && read.size() >= limit && limit < READ_CAP) {
+            limit = Math.min(READ_CAP, limit * 4);
+            read = query.query(request.position(), request.dimensionId(), limit);
+            shown = SelfTurnedRows.shown(read);
+        }
+        boolean olderEntriesExist = shown.size() > ROW_CAP || read.size() >= limit;
+        List<TrailEntry> records = shown.size() > ROW_CAP ? shown.subList(0, ROW_CAP) : shown;
         ExplosionVerdicts verdicts = idMark == null
                 ? ExplosionVerdicts.none()
                 : ExplosionVerdicts.read(records, reader, idMark);
@@ -153,7 +172,8 @@ final class InspectUseCase {
         }
         boolean older = olderEntriesExist || records.size() > ROW_CAP;
         List<TrailEntry> snapshotRows = List.copyOf(records.size() > ROW_CAP ? records.subList(0, ROW_CAP) : records);
-        if (snapshotRows.isEmpty()) {
+        // With older entries unread, nobody can say that there's nothing about this block.
+        if (snapshotRows.isEmpty() && !older) {
             if (!sessions.fail(current.transition())) return Completion.stale();
             return Completion.failure(CompletionStatus.EMPTY);
         }
@@ -169,7 +189,7 @@ final class InspectUseCase {
                 snapshot.dimensionId(), snapshot.position(), snapshot.records(), requestedPage, perPage,
                 snapshot.verdicts(), snapshot.queryMillis());
         return snapshot.olderEntriesExist()
-                ? view.withOlderEntriesNote(Optional.of(olderEntriesNote()))
+                ? view.withOlderEntriesNote(Optional.of(olderEntriesNote(snapshot.records().size())))
                 : view;
     }
 
@@ -180,7 +200,7 @@ final class InspectUseCase {
             return Completion.failure(CompletionStatus.PERMISSION_DENIED);
         }
         InspectSnapshot snapshot = sessions.inspectSnapshot(playerId).orElse(null);
-        if (snapshot == null || snapshot.records().isEmpty()) {
+        if (snapshot == null || snapshot.records().isEmpty() && !snapshot.olderEntriesExist()) {
             return Completion.failure(CompletionStatus.EMPTY);
         }
         try {

@@ -7,8 +7,8 @@ import io.github.betapetey.eventtrail.adapters.AdapterKey;
 import io.github.betapetey.eventtrail.audit.ActionRecordBatch;
 import io.github.betapetey.eventtrail.audit.TrailEntry;
 import io.github.betapetey.eventtrail.core.RecordingGate;
+import io.github.betapetey.eventtrail.events.UniversalContainerTracker;
 import io.github.betapetey.eventtrail.events.platform.CommandPresence;
-import io.github.betapetey.eventtrail.inventory.core.BackingContextKind;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTarget;
 import io.github.betapetey.eventtrail.inventory.core.ContainerTransactionRecordingPolicy;
 import io.github.betapetey.eventtrail.inventory.core.EvidenceKind;
@@ -16,12 +16,12 @@ import io.github.betapetey.eventtrail.inventory.core.InventoryItemIdentity;
 import io.github.betapetey.eventtrail.inventory.core.InventorySlotRole;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionEvidence;
 import io.github.betapetey.eventtrail.inventory.core.InventoryTransactionNormalizer;
-import io.github.betapetey.eventtrail.inventory.core.PhysicalContainerLocationBinding;
 import io.github.betapetey.eventtrail.inventory.core.TransactionDirection;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.NbtUtils;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.capabilities.Capabilities;
@@ -29,9 +29,12 @@ import net.neoforged.neoforge.items.IItemHandler;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Records changes to Create's toolbox stores during a synchronous toolbox packet. */
@@ -90,7 +93,7 @@ public final class CreateToolboxActions {
         Packet packet = new Packet();
         CURRENT.set(packet);
         try {
-            List<Snapshot> before = begin(player, candidates);
+            List<Snapshot> before = begin(packet, player, candidates);
             original.run();
             if (!packet.interrupted && !before.isEmpty()) finish(packet, player, before);
         } finally {
@@ -98,7 +101,7 @@ public final class CreateToolboxActions {
         }
     }
 
-    private static List<Snapshot> begin(ServerPlayer player, Supplier<List<Toolbox>> candidates) {
+    private static List<Snapshot> begin(Packet packet, ServerPlayer player, Supplier<List<Toolbox>> candidates) {
         try {
             if (CommandPresence.inCommand() || !CreateOpeningScope.human(player)
                     || !RecordingGate.get().admitCapture()
@@ -112,6 +115,12 @@ public final class CreateToolboxActions {
             for (Toolbox toolbox : candidates.get()) {
                 if (seen.add(new Address(toolbox.level(), toolbox.pos()))) {
                     snapshots.add(new Snapshot(toolbox, counts(toolbox)));
+                }
+            }
+            if (!snapshots.isEmpty()) {
+                Inventory inventory = player.getInventory();
+                for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+                    packet.carried.add(inventory.getItem(slot).copy());
                 }
             }
             return snapshots;
@@ -129,47 +138,104 @@ public final class CreateToolboxActions {
             if (stack.isEmpty()) continue;
 
             KindCount count = find(counts, stack, toolbox.sameKind());
-            if (count == null) counts.add(new KindCount(stack.copyWithCount(1), stack.getCount()));
-            else count.amount += stack.getCount();
+            if (count == null) counts.add(count = new KindCount(stack.copyWithCount(1), new LinkedHashMap<>()));
+            count.forms().merge(InventoryItemIdentity.of(stack), (long) stack.getCount(), Long::sum);
         }
         return counts;
     }
 
     private static KindCount find(List<KindCount> counts, ItemStack kind, BiPredicate<ItemStack, ItemStack> sameKind) {
         for (KindCount count : counts) {
-            if (sameKind.test(count.kind, kind)) return count;
+            if (sameKind.test(count.kind(), kind)) return count;
         }
         return null;
     }
 
-    private static List<KindCount> differences(Snapshot before) {
-        var deltas = new ArrayList<KindCount>();
+    private static List<Delta> differences(Snapshot before) {
+        var deltas = new ArrayList<Delta>();
         List<KindCount> after = counts(before.toolbox());
         var sameKind = before.toolbox().sameKind();
         for (KindCount old : before.counts()) {
-            KindCount now = find(after, old.kind, sameKind);
-            if (now == null) deltas.add(new KindCount(old.kind, -old.amount));
-            else {
-                long delta = now.amount - old.amount;
-                deltas.add(new KindCount(delta > 0 ? now.kind : old.kind, delta));
-            }
+            KindCount now = find(after, old.kind(), sameKind);
+            deltas.add(new Delta(old.kind(), old.forms(), now == null ? Map.of() : now.forms()));
         }
         for (KindCount now : after) {
-            if (find(before.counts(), now.kind, sameKind) == null) deltas.add(now);
+            if (find(before.counts(), now.kind(), sameKind) != null) continue;
+            deltas.add(new Delta(now.kind(), Map.of(), now.forms()));
         }
         return deltas;
     }
 
-    private static ContainerTarget bind(Toolbox toolbox) {
-        ServerLevel level = toolbox.level();
-        BlockPos pos = toolbox.pos();
-        String dimension = level.dimension().location().toString();
-        String label = level.getBlockState(pos).getBlock().getName().getString();
-        if (label.isBlank()) label = AdapterKey.CREATE.displayName();
-        String key = dimension + "|" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + "|" + PROVIDER;
-        ContainerTarget nativeTarget = ContainerTarget.block(dimension, pos, label, BackingContextKind.WORLD_BLOCK, key);
-        return PhysicalContainerLocationBinding.capture(level, nativeTarget, List.of(toolbox.owner()), () -> true)
-                .flatMap(PhysicalContainerLocationBinding::currentTarget).orElse(null);
+    /**
+     * One change as the player's own slots show it, or nothing. A row never says more than the player gave or got: the
+     * Toolboxes' changes of one kind all go the same way, and the player's slots changed by at least their sum.
+     *
+     * <p>Belts share a compartment whatever their names are, and Create then often gives the whole compartment the name of
+     * the last ones, so the Toolbox can't tell which belts came in. The player's slots can. If they gave one name only, that
+     * is the name, whatever else lies in the Toolbox. If they gave several, they must have lost exactly what one Toolbox
+     * got. Either way, the belts with these names must account for all that is new in the Toolbox.</p>
+     */
+    private static List<Moved> named(List<ItemStack> carried, Inventory inventory, List<Change> changes, Change change) {
+        Delta delta = change.delta();
+        int way = delta.amount() > 0 ? 1 : -1;
+        // What the player's slots lost; for a take, what they got.
+        var slots = new LinkedHashMap<InventoryItemIdentity, Long>();
+        for (int slot = 0; slot < carried.size(); slot++) {
+            ItemStack was = carried.get(slot);
+            ItemStack now = inventory.getItem(slot);
+            if (shares(change, was)) slots.merge(InventoryItemIdentity.of(was), (long) way * was.getCount(), Long::sum);
+            if (shares(change, now)) slots.merge(InventoryItemIdentity.of(now), (long) -way * now.getCount(), Long::sum);
+        }
+        // By name only: Create takes a half-laid belt's mark off before a part of the stack comes back.
+        var names = new LinkedHashMap<String, Long>();
+        slots.forEach((form, amount) -> names.merge(form.displayName(), amount, Long::sum));
+        names.values().removeIf(amount -> amount == 0);
+
+        long put = 0;
+        int toolboxes = 0;
+        for (Change other : changes) {
+            if (!shares(change, other.delta().kind())) continue;
+            if ((other.delta().amount() > 0) != (way > 0)) return List.of();
+            put += Math.abs(other.delta().amount());
+            toolboxes++;
+        }
+        long given = names.values().stream().mapToLong(Long::longValue).sum();
+        if (given < put) return List.of();
+        if (names.values().stream().anyMatch(amount -> amount < 0)) return List.of();
+        boolean several = names.size() > 1;
+        if (several && (given != put || toolboxes > 1)) return List.of();
+
+        long accounted = 0;
+        for (var name : names.entrySet()) {
+            long moved = way * delta.amount(name.getKey());
+            // No packet takes two names out. Should one do so, each name has to have left the Toolbox just as it came.
+            if (several && way < 0 && moved != name.getValue()) return List.of();
+            accounted += moved;
+        }
+        if (accounted < Math.abs(delta.amount())) return List.of();
+
+        var inside = (way > 0 ? delta.now() : delta.was()).keySet();
+        var rows = new ArrayList<Moved>(names.size());
+        names.forEach((name, amount) ->
+                rows.add(new Moved(form(name, inside, slots), several ? amount : Math.abs(delta.amount()))));
+        return rows;
+    }
+
+    /** The stack that a row shows for a name: as it lies in the Toolbox, or the player's own if Create renamed it there. */
+    private static InventoryItemIdentity form(String name, Iterable<InventoryItemIdentity> inside,
+            Map<InventoryItemIdentity, Long> slots) {
+        InventoryItemIdentity found = null;
+        for (InventoryItemIdentity form : inside) {
+            if (form.displayName().equals(name) && (found == null || slots.getOrDefault(form, 0L) > 0)) found = form;
+        }
+        if (found != null) return found;
+        return slots.entrySet().stream().filter(own -> own.getValue() > 0 && own.getKey().displayName().equals(name))
+                .findFirst().orElseThrow().getKey();
+    }
+
+    private static boolean shares(Change change, ItemStack stack) {
+        ItemStack kind = change.delta().kind();
+        return stack.is(kind.getItem()) && change.toolbox().sameKind().test(kind, stack);
     }
 
     private static void finish(Packet packet, ServerPlayer player, List<Snapshot> before) {
@@ -178,22 +244,33 @@ public final class CreateToolboxActions {
             RecordingGate manager = RecordingGate.get();
             if (!manager.admitCapture()) return;
 
-            var rows = new ArrayList<TrailEntry>();
-            long sequence = 0;
+            var changes = new ArrayList<Change>();
             for (Snapshot snapshot : before) {
                 Toolbox toolbox = snapshot.toolbox();
                 if (toolbox.level().getBlockEntity(toolbox.pos()) != toolbox.owner()) continue;
-                ContainerTarget target = bind(toolbox);
+                ContainerTarget target = CreateBlockTargets.of(toolbox.level(), toolbox.pos(), toolbox.owner(), PROVIDER);
                 if (target == null) continue;
-                for (KindCount delta : differences(snapshot)) {
-                    if (delta.amount == 0) continue;
-                    TransactionDirection direction = delta.amount > 0
-                            ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL;
-                    if (!ContainerTransactionRecordingPolicy.enabled(direction)) continue;
+                for (Delta delta : differences(snapshot)) {
+                    if (delta.amount() != 0) changes.add(new Change(toolbox, target, delta));
+                }
+            }
 
+            var rows = new ArrayList<TrailEntry>();
+            long sequence = 0;
+            for (Change change : changes) {
+                TransactionDirection direction = change.delta().amount() > 0
+                        ? TransactionDirection.DEPOSIT : TransactionDirection.WITHDRAWAL;
+                if (!ContainerTransactionRecordingPolicy.enabled(direction)) continue;
+
+                List<Moved> named = named(packet.carried, player.getInventory(), changes, change);
+                if (named.isEmpty()) {
+                    UniversalContainerTracker.reportUnattributableAction(null,
+                            "Create Toolbox: not what the player gave or got");
+                }
+                for (Moved moved : named) {
                     var evidence = new InventoryTransactionEvidence(packet.when, player.getUUID(),
                             player.getGameProfile().getName(), false, packet.id, ++sequence, direction,
-                            InventoryItemIdentity.of(delta.kind), Math.abs(delta.amount), target, PROVIDER,
+                            moved.form(), moved.amount(), change.target(), PROVIDER,
                             EvidenceKind.AUTHORITATIVE_MOD_OPERATION, InventorySlotRole.STORAGE);
                     rows.addAll(InventoryTransactionNormalizer.toAuditRecords(evidence, manager.canAcceptAuditWrite()));
                 }
@@ -215,20 +292,32 @@ public final class CreateToolboxActions {
             BiPredicate<ItemStack, ItemStack> sameKind) {}
     private record Address(ServerLevel level, BlockPos pos) {}
     private record Snapshot(Toolbox toolbox, List<KindCount> counts) {}
+    private record Change(Toolbox toolbox, ContainerTarget target, Delta delta) {}
+    private record Moved(InventoryItemIdentity form, long amount) {}
+
+    /** All that a Toolbox holds of one kind, by its exact forms: belts of one kind can have several names. */
+    private record KindCount(ItemStack kind, Map<InventoryItemIdentity, Long> forms) {}
+
+    /** One kind in one Toolbox before and after the packet. */
+    private record Delta(ItemStack kind, Map<InventoryItemIdentity, Long> was, Map<InventoryItemIdentity, Long> now) {
+        long amount() {
+            return count(now, form -> true) - count(was, form -> true);
+        }
+
+        long amount(String name) {
+            return count(now, form -> form.displayName().equals(name)) - count(was, form -> form.displayName().equals(name));
+        }
+
+        private static long count(Map<InventoryItemIdentity, Long> forms, Predicate<InventoryItemIdentity> wanted) {
+            return forms.entrySet().stream().filter(form -> wanted.test(form.getKey())).mapToLong(Map.Entry::getValue).sum();
+        }
+    }
 
     private static final class Packet {
         final long when = System.currentTimeMillis();
         final long id = NEXT_ID.incrementAndGet();
+        /** The player's own slots before the packet. */
+        final List<ItemStack> carried = new ArrayList<>();
         boolean interrupted;
-    }
-
-    private static final class KindCount {
-        final ItemStack kind;
-        long amount;
-
-        KindCount(ItemStack kind, long amount) {
-            this.kind = kind;
-            this.amount = amount;
-        }
     }
 }

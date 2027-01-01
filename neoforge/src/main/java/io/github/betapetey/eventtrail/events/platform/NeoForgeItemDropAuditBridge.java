@@ -812,8 +812,17 @@ public final class NeoForgeItemDropAuditBridge {
         return boundary;
     }
 
+    /**
+     * The toss is about to begin. The note of who is given the item comes last: when the correlation fails, the toss is
+     * never made and nothing would end the note.
+     */
+    public static void observeTossCandidate(Player player, ItemStack candidateStack) {
+        correlateToss(player, candidateStack);
+        PlayerActionScopes.giveBegins(player, null);
+    }
+
     /** Correlates the exact pre-hook candidate before a listener can mutate it. */
-    public static void observeTossCandidate(
+    private static void correlateToss(
             Player player,
             ItemStack candidateStack) {
         RollingMillDelivery delivery = MILL_DELIVERY.get();
@@ -885,6 +894,7 @@ public final class NeoForgeItemDropAuditBridge {
      * is still written only once the new entity is in the world.</p>
      */
     public static void observeTossResult(Player player, ItemEntity entity) {
+        PlayerActionScopes.giveEnds(player);
         CannonBoatThrow boat = ACTIVE_CANNON_BOAT_THROW.get();
         if (boat != null) boat.returned(player, entity);
         NeoForgeItemPickupAuditBridge.observeCommandToss(entity);
@@ -961,6 +971,7 @@ public final class NeoForgeItemDropAuditBridge {
      * explicit discard is left to its own rules, as before (its one candidate never gets an observation).
      */
     public static void observeTossFailure(Player player) {
+        PlayerActionScopes.giveEnds(player);
         finishRollingMillToss(player, null);
         var take = PlayerActionScopes.activeAmendmentsTake();
         if (take != null) take.invalidate();

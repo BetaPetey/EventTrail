@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.mojang.serialization.JsonOps;
 import io.github.betapetey.eventtrail.events.evidence.BlockIdentity;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.HoneycombItem;
 import net.minecraft.world.level.block.AbstractCauldronBlock;
@@ -28,6 +29,9 @@ import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.material.FluidState;
 import net.neoforged.neoforge.common.DataMapHooks;
+
+import java.util.Set;
+import java.util.function.Function;
 
 /**
  * GF-SCOPE: what one position's first preimage and its state at scope close mean (plain rules, no world access).
@@ -185,6 +189,68 @@ final class PlayerActionScopeRules {
      */
     static boolean pulledHarvest(BlockState before, BlockState after, boolean produceAbove) {
         return produceAbove && lowerAge(before, after);
+    }
+
+    /**
+     * The mods whose own code swaps a clicked block for their version of it, each read in its file. What any other mod does
+     * keeps its line until somebody finds such a swap in a real mod. Then that mod gets one line here and one test.
+     */
+    static final Set<String> SWAP_BY_THEMSELVES = Set.of(
+            "visualworkbench", // 21.1.2: a Crafting Table, with the first click
+            "quark", // 4.1-488 and 4.1-489: an Enchanting Table becomes a Matrix Enchanter, with the first click
+            "snowrealmagic", // 12.2.3 and 12.2.8: a layer of snow, there and back, with each click of an empty hand
+            "amendments"); // 2.2.0, 2.2.7 and 2.3.5: a cake, there and back, when somebody eats from it
+    /** One cake on another. Amendments gives the two together the name of one, but somebody put the second one there. */
+    private static final ResourceLocation DOUBLE_CAKE = ResourceLocation.fromNamespaceAndPath("amendments", "double_cake");
+
+    /**
+     * Whether a click only swapped a block for a mod's own version of it: Visual Workbench does that with a Crafting Table,
+     * and Quark with an Enchanting Table, the first time anybody clicks one. Such a mod gives its version the very name
+     * of the old block, not just the same words, so the log would say "placed Crafting Table" about a table that
+     * somebody else had placed.
+     *
+     * <p>That's only what the two blocks look like. A tool that exchanges them gives the same picture, so who set the new
+     * one is asked, too ({@link BlockWriter#isOwnMod}), and only the mods in {@link #SWAP_BY_THEMSELVES} count. The way
+     * back counts as well: Snow! Real Magic puts Minecraft's snow back with the next click of an empty hand.
+     *
+     * <p>Three kinds of blocks stay out of this, because the click itself does something to them: a cauldron that is filled
+     * or emptied, a block that another one can be placed into, such as a layer of snow, unless the hand is empty, and a
+     * cake that gets a second one on top.
+     *
+     * <p>These mods swap the block in a click on it (USE_ON). A click without a block is a tool's own work: Create's
+     * Creative Worldshaper puts a plain Crafting Table in the place of Visual Workbench's, and that's the player's doing.
+     *
+     * @param putIn the player put something out of the hand into the block, so the new block is their doing
+     */
+    static boolean ownVersion(BlockState before, BlockState after, Kind kind, boolean emptyHand, boolean putIn) {
+        return ownVersion(before, after, kind, emptyHand, putIn, BuiltInRegistries.BLOCK::getKey);
+    }
+
+    /** As above; {@code ids} gives a block's ID. */
+    static boolean ownVersion(BlockState before, BlockState after, Kind kind, boolean emptyHand, boolean putIn,
+                              Function<Block, ResourceLocation> ids) {
+        if (before == null || after == null || kind != Kind.USE_ON || putIn) return false;
+        Block old = before.getBlock();
+        Block now = after.getBlock();
+        if (old == now || before.isAir() || after.isAir()) return false;
+        if (old instanceof AbstractCauldronBlock || before.canBeReplaced() && !emptyHand) return false;
+        String from = ids.apply(old).getNamespace();
+        String to = ids.apply(now).getNamespace();
+        if (from.equals(to) || ids.apply(now).equals(DOUBLE_CAKE)) return false;
+        if (!SWAP_BY_THEMSELVES.contains(to.equals(ResourceLocation.DEFAULT_NAMESPACE) ? from : to)) return false;
+        try {
+            Component name = old.getName();
+            return name != null && name.equals(now.getName());
+        } catch (RuntimeException | LinkageError unreadable) {
+            return false;
+        }
+    }
+
+    /** Which of the two is the mod's own version: the new one, or the old one if Minecraft's block comes back. */
+    static Block modsOwn(BlockState before, BlockState after) {
+        boolean back = BuiltInRegistries.BLOCK.getKey(after.getBlock()).getNamespace()
+                .equals(ResourceLocation.DEFAULT_NAMESPACE);
+        return (back ? before : after).getBlock();
     }
 
     /** Review-02 MAJOR-1: {@code after} is exactly the fluid {@code before} held, as its own block. */
